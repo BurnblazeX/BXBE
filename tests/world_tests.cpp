@@ -71,7 +71,8 @@ TEST_CASE("layers are a byte a cell, made on first write, and keep their chunk")
 }
 
 TEST_CASE("exits from files are checked as WebBXB checks them") {
-  for (const JsonValue& c : golden::json("exits.json").asArray()) {
+  const JsonValue exits = golden::json("exits.json");
+  for (const JsonValue& c : exits.asArray()) {
     const std::string label = writeJson(*c.get("in"));
     CAPTURE(label);
     const auto e = validExit(*c.get("in"));

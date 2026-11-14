@@ -10,9 +10,12 @@
 // Models are kept as the rows the file has, [name, x, y, z, yaw, wall?, n?],
 // until they're placed in the world with their boxes (Blockbench import, B3).
 #include <array>
+#include <cstdint>
 #include <optional>
 #include <string>
 #include <string_view>
+#include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 #include "engine/json.h"
@@ -26,6 +29,44 @@ namespace bxbe {
 struct Spawn {
   std::string name;
   std::array<int, 3> at{};  // the cell stood on
+};
+
+// A tile's cell; for an entity, the cell of the block it stands on.
+struct Cell {
+  int x = 0, y = 0, z = 0;
+  bool operator==(const Cell&) const = default;
+};
+
+// Who stands where: an entity's id, 0 for none.
+using EntityId = uint32_t;
+
+// --- The Grid cells models take (collision.h's bodyFits reads them) ---
+//
+// A placed model's bounding boxes (Blockbench bounding_box elements) take
+// every Grid cell (0.5 m) they reach into, not the whole tile, so a fence
+// along a tile's edge blocks crossing that edge and nothing else. Grid cell
+// g along an axis spans [g, g + 1) x 0.5 m from the floor of tile 0's cell,
+// a tile's three being 3t .. 3t + 2.
+class GridSolids {
+ public:
+  // A box in world metres takes every Grid cell it reaches into; touching a face isn't reaching in.
+  void addBox(const std::array<double, 3>& min, const std::array<double, 3>& max);
+  void clear();
+  bool empty() const { return cells_.empty(); }
+  size_t size() const { return cells_.size(); }
+  bool has(int gx, int gy, int gz) const { return cells_.contains(key(gx, gy, gz)); }
+  // Whether any taken cell is in tile column (tx, tz).
+  bool tileHas(int tx, int tz) const { return tiles_.contains(key(tx, 0, tz)); }
+  // Every taken cell (for tests and the hitbox view).
+  std::vector<std::array<int, 3>> cells() const;
+
+ private:
+  static int64_t key(int x, int y, int z) {
+    return (static_cast<int64_t>(x + (1 << 20)) << 42) | (static_cast<int64_t>(z + (1 << 20)) << 21) |
+           static_cast<int64_t>(y + (1 << 20));
+  }
+  std::unordered_set<int64_t> cells_;
+  std::unordered_set<int64_t> tiles_;
 };
 
 class World {
@@ -55,8 +96,28 @@ class World {
   // A spawn by name, else the zone's start, else nullptr.
   const Spawn* spawn(std::string_view spawnName = "start") const;
 
+  // A block set or emptied in play. Emptying a cell takes its occupant with
+  // it. (blocks() changes cells without that, for loading and tools.)
+  bool setBlock(int x, int y, int z, const Block& block) { return blocks_.set(x, y, z, block); }
+  bool eraseBlock(int x, int y, int z);
+  const Block* block(int x, int y, int z) const { return blocks_.get(x, y, z); }
+
+  // --- Who stands where: a few entries, by cell ---
+  EntityId occupant(int x, int y, int z) const;
+  void setOccupant(int x, int y, int z, EntityId id);  // 0 clears it
+  // Off a cell, only if it's the occupant there.
+  void vacate(int x, int y, int z, EntityId id);
+
+  // The Grid cells placed models take; empty until models are placed (B3).
+  GridSolids solids;
+
  private:
+  static int64_t cellKey(int x, int y, int z) {
+    return (static_cast<int64_t>(x + (1 << 20)) << 42) | (static_cast<int64_t>(z + (1 << 20)) << 21) |
+           static_cast<int64_t>(y + (1 << 20));
+  }
   ChunkWorld blocks_;
+  std::unordered_map<int64_t, EntityId> occupants_;
 };
 
 // "dev_level: 4056 blocks in 26 chunks, 37 kinds of block, 70 models, 2 spawns, 1 exit"

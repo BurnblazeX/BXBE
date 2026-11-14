@@ -1,10 +1,11 @@
 #include "engine/world/world_commands.h"
 
+#include <charconv>
 #include <format>
 #include <fstream>
 #include <iterator>
 
-#include "engine/log.h"
+#include "engine/world/path.h"
 
 namespace bxbe {
 namespace {
@@ -20,6 +21,11 @@ std::string pathText(const fs::path& p) {
 // A path rather than a zone's name: it has a folder or an extension.
 bool isPath(std::string_view s) {
   return s.find_first_of("/\\:") != std::string_view::npos || utf8Path(s).has_extension();
+}
+
+bool parseInt(std::string_view s, int* v) {
+  const auto r = std::from_chars(s.data(), s.data() + s.size(), *v);
+  return r.ec == std::errc() && r.ptr == s.data() + s.size();
 }
 
 std::vector<uint8_t> readBytes(const fs::path& file) {
@@ -100,6 +106,30 @@ void addWorldCommands(Console& console, World& world, LevelPaths paths) {
                             e.cells[2], e.cells[3], e.cells[4], e.cells[5]));
     }
   });
+  console.addCommand("stand", "stand <x> <z>", "where a column is stood on: its top standable level and surface",
+                     [&world](const CommandArgs& a, CommandOutput& out) {
+                       int x = 0, z = 0;
+                       if (a.size() != 3 || !parseInt(a[1], &x) || !parseInt(a[2], &z)) return out.fail("usage: stand <x> <z>");
+                       const auto y = columnTop(world, x, z);
+                       if (!y) return out.fail(std::format("nothing stands at {} {}", x, z));
+                       out.print(std::format("{} {} {}: surface level {:.4g}, {:.4g} m", x, *y, z,
+                                             surfaceLevel(world, x, *y, z), surfaceHeight(world, x, *y, z)));
+                     });
+  console.addCommand("path", "path <x> <y> <z> <x> <y> <z> [diag]",
+                     "A* from one standing cell to another; diag allows diagonal steps",
+                     [&world](const CommandArgs& a, CommandOutput& out) {
+                       int v[6] = {};
+                       bool ok = (a.size() == 7 || (a.size() == 8 && a[7] == "diag"));
+                       for (int i = 0; ok && i < 6; ++i) ok = parseInt(a[1 + i], &v[i]);
+                       if (!ok) return out.fail("usage: path <x> <y> <z> <x> <y> <z> [diag]");
+                       PathOptions options;
+                       options.diagonals = a.size() == 8;
+                       const auto path = findPath(world, {v[0], v[1], v[2]}, {v[3], v[4], v[5]}, options);
+                       if (path.empty()) return out.fail("no path");
+                       std::string steps;
+                       for (const Cell& c : path) steps += std::format(" {},{},{}", c.x, c.y, c.z);
+                       out.print(std::format("{} steps:{}", path.size(), steps));
+                     });
 }
 
 }  // namespace bxbe

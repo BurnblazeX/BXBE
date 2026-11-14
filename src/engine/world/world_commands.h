@@ -1,11 +1,13 @@
 #pragma once
 
-// --- The world's console commands: load, save, zone ---
+// --- The world's console commands: load, save, zone, stand, path ---
 //
 //   load <zone|file>   a zone by name, or a .bxz (or v1 .json) by path
 //   save [zone|file]   the world as a .bxz: by name into the store's levels
 //                      folder (the loaded zone's name if none is given), or to a path
 //   zone               what the loaded zone holds
+//   stand <x> <z>      a column's top standable level and its surface
+//   path <x y z> <x y z> [diag]   A* between two standing cells
 //
 // A zone by name is looked for in the store's levels folder first (saves),
 // then in the levels shipped beside the program.

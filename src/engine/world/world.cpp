@@ -1,5 +1,6 @@
 #include "engine/world/world.h"
 
+#include <cmath>
 #include <format>
 #include <unordered_map>
 
@@ -67,8 +68,64 @@ Level World::save() const {
   return level;
 }
 
+void GridSolids::addBox(const std::array<double, 3>& min, const std::array<double, 3>& max) {
+  // A tile's Grid cells start half a tile below its middle.
+  int lo[3], hi[3];
+  for (int a = 0; a < 3; ++a) {
+    lo[a] = static_cast<int>(std::floor((min[a] + kBlockMetres / 2) / kBoxMetres));
+    hi[a] = static_cast<int>(std::ceil((max[a] + kBlockMetres / 2) / kBoxMetres)) - 1;
+  }
+  for (int x = lo[0]; x <= hi[0]; ++x) {
+    for (int y = lo[1]; y <= hi[1]; ++y) {
+      for (int z = lo[2]; z <= hi[2]; ++z) {
+        cells_.insert(key(x, y, z));
+        tiles_.insert(key(floorDivBy(x, kBoxCells), 0, floorDivBy(z, kBoxCells)));
+      }
+    }
+  }
+}
+
+void GridSolids::clear() {
+  cells_.clear();
+  tiles_.clear();
+}
+
+std::vector<std::array<int, 3>> GridSolids::cells() const {
+  std::vector<std::array<int, 3>> out;
+  for (int64_t k : cells_) {
+    out.push_back({static_cast<int>(k >> 42) - (1 << 20), static_cast<int>(k & ((1 << 21) - 1)) - (1 << 20),
+                   static_cast<int>((k >> 21) & ((1 << 21) - 1)) - (1 << 20)});
+  }
+  return out;
+}
+
+bool World::eraseBlock(int x, int y, int z) {
+  occupants_.erase(cellKey(x, y, z));
+  return blocks_.erase(x, y, z);
+}
+
+EntityId World::occupant(int x, int y, int z) const {
+  auto it = occupants_.find(cellKey(x, y, z));
+  return it == occupants_.end() ? 0 : it->second;
+}
+
+void World::setOccupant(int x, int y, int z, EntityId id) {
+  if (id) {
+    occupants_[cellKey(x, y, z)] = id;
+  } else {
+    occupants_.erase(cellKey(x, y, z));
+  }
+}
+
+void World::vacate(int x, int y, int z, EntityId id) {
+  auto it = occupants_.find(cellKey(x, y, z));
+  if (it != occupants_.end() && it->second == id) occupants_.erase(it);
+}
+
 void World::clear() {
   blocks_.clear();
+  occupants_.clear();
+  solids.clear();
   name.reset();
   bounds.reset();
   seaLevel.reset();

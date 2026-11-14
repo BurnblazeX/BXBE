@@ -63,7 +63,8 @@ TEST_CASE("glass takes only the one-box shapes") {
 }
 
 TEST_CASE("v1 and v2 halves become parts as WebBXB makes them") {
-  for (const JsonValue& c : golden::json("legacy.json").asArray()) {
+  const JsonValue legacy = golden::json("legacy.json");
+  for (const JsonValue& c : legacy.asArray()) {
     const std::string label = writeJson(*c.get("in"));
     CAPTURE(label);
     CHECK(writeJson(legacyParts(*c.get("in"))) == writeJson(*c.get("parts")));
