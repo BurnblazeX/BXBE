@@ -20,6 +20,7 @@ find_package(imgui CONFIG REQUIRED)
 find_package(Tracy CONFIG REQUIRED)
 find_package(doctest CONFIG REQUIRED)
 find_package(Stb REQUIRED)
+find_package(libdeflate CONFIG REQUIRED)
 
 if(MSVC)
   add_compile_options(/W4 /permissive- /utf-8)
@@ -62,11 +63,19 @@ add_library(bxbe_engine STATIC
   src/engine/net.cpp
   src/engine/control.cpp
   src/engine/renderdoc.cpp
-  src/engine/stb.cpp)
+  src/engine/stb.cpp
+  src/engine/world/materials.cpp
+  src/engine/world/block.cpp
+  src/engine/world/chunks.cpp
+  src/engine/world/zone.cpp
+  src/engine/world/exits.cpp
+  src/engine/world/world.cpp
+  src/engine/world/world_commands.cpp)
 target_include_directories(bxbe_engine PUBLIC src)
 target_include_directories(bxbe_engine PRIVATE ${Stb_INCLUDE_DIR} third_party/renderdoc)
 target_link_libraries(bxbe_engine PUBLIC SDL3::SDL3 volk::volk GPUOpen::VulkanMemoryAllocator imgui::imgui imgui_vulkan
-                                         Tracy::TracyClient)
+                                         Tracy::TracyClient
+                                         $<IF:$<TARGET_EXISTS:libdeflate::libdeflate_shared>,libdeflate::libdeflate_shared,libdeflate::libdeflate_static>)
 if(WIN32)
   target_link_libraries(bxbe_engine PUBLIC ws2_32)
 endif()
@@ -124,6 +133,23 @@ foreach(line IN LISTS SHADER_LINES)
 endforeach()
 add_custom_target(bxbe_shaders DEPENDS ${SHADER_OUTPUTS})
 add_dependencies(bxbe bxbe_shaders)
+
+# --- Levels: levels/*.bxz next to the program (`load <zone>` looks there) ---
+#
+# levels/ holds the zones made in WebBXB (tools/golden/make_golden.mjs copies
+# them across); saves go to the store's levels folder instead.
+file(GLOB LEVEL_FILES CONFIGURE_DEPENDS "${CMAKE_SOURCE_DIR}/levels/*.bxz")
+set(LEVEL_OUTPUTS)
+foreach(level IN LISTS LEVEL_FILES)
+  get_filename_component(level_name "${level}" NAME)
+  add_custom_command(OUTPUT "${CMAKE_BINARY_DIR}/$<CONFIG>/levels/${level_name}"
+    COMMAND ${CMAKE_COMMAND} -E make_directory "${CMAKE_BINARY_DIR}/$<CONFIG>/levels"
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different "${level}" "${CMAKE_BINARY_DIR}/$<CONFIG>/levels/${level_name}"
+    DEPENDS "${level}" VERBATIM)
+  list(APPEND LEVEL_OUTPUTS "${CMAKE_BINARY_DIR}/$<CONFIG>/levels/${level_name}")
+endforeach()
+add_custom_target(bxbe_levels DEPENDS ${LEVEL_OUTPUTS})
+add_dependencies(bxbe bxbe_levels)
 if(BXBE_DEV)
   target_compile_definitions(bxbe PRIVATE BXBE_DEV BXBE_SHADER_SOURCE_DIR="${SHADER_DIR}" BXBE_SLANGC="${SLANGC}")
   # Tracy's capture tool, from vcpkg's tracy[cli-tools]: `trace` runs it.
@@ -137,7 +163,8 @@ endif()
 
 enable_testing()
 add_executable(bxbe_tests tests/main.cpp tests/tier_tests.cpp tests/store_tests.cpp tests/console_tests.cpp
-                          tests/render_tests.cpp tests/control_tests.cpp)
+                          tests/render_tests.cpp tests/control_tests.cpp tests/zone_tests.cpp tests/block_tests.cpp
+                          tests/world_tests.cpp)
 target_link_libraries(bxbe_tests PRIVATE bxbe_engine doctest::doctest)
 target_compile_definitions(bxbe_tests PRIVATE BXBE_SOURCE_DIR="${CMAKE_SOURCE_DIR}")
 add_test(NAME bxbe_tests COMMAND bxbe_tests)

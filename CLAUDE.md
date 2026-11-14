@@ -42,4 +42,6 @@ BXBE is the native rewrite of the BoxBlade engine. The old engine, **WebBXB**, i
 - `bxbe --hidden ...`: a real window, not shown, with the dev UI; `after N <line>` delays a line by frames, `type <text>` types into the console through SDL.
 - `screenshot <file.png>` (read the PNG to check by eye), `capture <name>` (needs `--renderdoc`), `trace <seconds>` (Tracy, dev builds), `gpuprofile`, `modules`, `tiers`, `warmup` (+ `warmup_delay` to see the progress screen).
 - `bxbe-ctl [--port N] [--json] "<line>"` drives a running game (control channel, 127.0.0.1:27350 by default). Use another `control_port` when the user's game may be running.
+- Zones: `load <zone|file>`, `save [zone|file]`, `zone`. Names look in the store's `levels/`, then the shipped `levels/` (copied from WebBXB).
+- Golden data: `node tools/golden/make_golden.mjs B:\GitHub\Project-BoxBlade` reruns WebBXB's own code into `tests/golden/` and copies its levels; rerun it when WebBXB changes.
 - Shaders: `shaders/shaders.list`; SPIR-V 1.3 with no optional capabilities (typed storage images, `SV_VulkanVertexID`, no `-g`), since the Adreno 610 may lack them.

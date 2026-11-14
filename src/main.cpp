@@ -45,6 +45,8 @@
 #include "engine/store.h"
 #include "engine/swapchain.h"
 #include "engine/tier.h"
+#include "engine/world/world.h"
+#include "engine/world/world_commands.h"
 #include "version.h"
 
 namespace {
@@ -221,6 +223,12 @@ int run(const Args& args, const Store& store) {
   CvarRegistry cvars;
   Console console(cvars);
   console.scriptDir = store.dir();
+  // The world: empty until a zone loads (load dev_level).
+  World world;
+  {
+    const char* base = SDL_GetBasePath();
+    addWorldCommands(console, world, {store.dir() / "levels", utf8Path(base ? base : "") / "levels"});
+  }
   ModuleRegistry modules(cvars);
   modules.add(std::make_unique<OverlayModule>());
   DevUi devui;

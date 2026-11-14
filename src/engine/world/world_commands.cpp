@@ -1,0 +1,105 @@
+#include "engine/world/world_commands.h"
+
+#include <format>
+#include <fstream>
+#include <iterator>
+
+#include "engine/log.h"
+
+namespace bxbe {
+namespace {
+
+namespace fs = std::filesystem;
+
+fs::path utf8Path(std::string_view s) { return fs::path(std::u8string(reinterpret_cast<const char8_t*>(s.data()), s.size())); }
+std::string pathText(const fs::path& p) {
+  const std::u8string s = p.u8string();
+  return std::string(reinterpret_cast<const char*>(s.data()), s.size());
+}
+
+// A path rather than a zone's name: it has a folder or an extension.
+bool isPath(std::string_view s) {
+  return s.find_first_of("/\\:") != std::string_view::npos || utf8Path(s).has_extension();
+}
+
+std::vector<uint8_t> readBytes(const fs::path& file) {
+  std::ifstream in(file, std::ios::binary);
+  if (!in) throw ZoneError(std::format("can't read {}", pathText(file)));
+  return {std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>()};
+}
+
+}  // namespace
+
+fs::path findLevel(const LevelPaths& paths, std::string_view nameOrPath) {
+  std::error_code ec;
+  if (isPath(nameOrPath)) {
+    const fs::path p = utf8Path(nameOrPath);
+    return fs::exists(p, ec) ? p : fs::path{};
+  }
+  for (const fs::path& dir : {paths.saved, paths.shipped}) {
+    if (dir.empty()) continue;
+    const fs::path p = dir / utf8Path(std::string(nameOrPath) + ".bxz");
+    if (fs::exists(p, ec)) return p;
+  }
+  return {};
+}
+
+Level readLevelFile(const fs::path& file) {
+  const std::vector<uint8_t> bytes = readBytes(file);
+  if (file.extension() == ".json") {
+    const auto doc = parseJson(std::string_view(reinterpret_cast<const char*>(bytes.data()), bytes.size()));
+    if (!doc) throw ZoneError(std::format("{} isn't JSON", pathText(file)));
+    return levelFromJson(*doc);
+  }
+  return decodeZone(bytes);
+}
+
+void addWorldCommands(Console& console, World& world, LevelPaths paths) {
+  console.addCommand("load", "load <zone|file>",
+                     "loads a zone by name (saved, then shipped levels) or a .bxz or v1 .json by path",
+                     [&world, paths](const CommandArgs& a, CommandOutput& out) {
+                       if (a.size() != 2) return out.fail("usage: load <zone|file>");
+                       const fs::path file = findLevel(paths, a[1]);
+                       if (file.empty()) return out.fail(std::format("no zone {}", a[1]));
+                       try {
+                         world.load(readLevelFile(file), pathText(file.stem()));
+                       } catch (const ZoneError& e) {
+                         return out.fail(std::format("{}: {}", pathText(file), e.what()));
+                       }
+                       out.print(zoneSummary(world));
+                     });
+  console.addCommand("save", "save [zone|file]",
+                     "saves the world as a .bxz: by name into the store's levels folder, or to a path",
+                     [&world, paths](const CommandArgs& a, CommandOutput& out) {
+                       if (a.size() > 2) return out.fail("usage: save [zone|file]");
+                       const std::string target = a.size() == 2 ? a[1] : world.name.value_or("");
+                       if (target.empty()) return out.fail("the zone has no name: save <zone|file>");
+                       fs::path file = isPath(target) ? utf8Path(target) : paths.saved / utf8Path(target + ".bxz");
+                       std::vector<uint8_t> bytes;
+                       try {
+                         bytes = encodeZone(world.save());
+                       } catch (const ZoneError& e) {
+                         return out.fail(e.what());
+                       }
+                       std::error_code ec;
+                       if (file.has_parent_path()) fs::create_directories(file.parent_path(), ec);
+                       std::ofstream f(file, std::ios::binary | std::ios::trunc);
+                       f.write(reinterpret_cast<const char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
+                       if (!f) return out.fail(std::format("can't write {}", pathText(file)));
+                       out.print(std::format("saved {} ({} bytes)", pathText(file), bytes.size()));
+                     });
+  console.addCommand("zone", "zone", "what the loaded zone holds", [&world](const CommandArgs&, CommandOutput& out) {
+    out.print(zoneSummary(world));
+    if (world.bounds) {
+      const Bounds& b = *world.bounds;
+      out.print(std::format("  bounds x {}..{}, z {}..{}", b[0], b[1], b[2], b[3]));
+    }
+    for (const Spawn& s : world.spawns) out.print(std::format("  spawn {} at {} {} {}", s.name, s.at[0], s.at[1], s.at[2]));
+    for (const Exit& e : world.exits) {
+      out.print(std::format("  exit to {} ({}) over {} {} {} .. {} {} {}", e.target, e.spawn, e.cells[0], e.cells[1],
+                            e.cells[2], e.cells[3], e.cells[4], e.cells[5]));
+    }
+  });
+}
+
+}  // namespace bxbe

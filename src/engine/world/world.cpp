@@ -1,0 +1,113 @@
+#include "engine/world/world.h"
+
+#include <format>
+#include <unordered_map>
+
+namespace bxbe {
+
+void World::load(const Level& source, std::optional<std::string> fallbackName) {
+  const Level level = migrateLevel(source, blocks_.shape());
+  std::vector<std::optional<Block>> types;
+  types.reserve(level.palette.size());
+  for (const JsonValue& row : level.palette) {
+    types.push_back(types.empty() || row.falsy() ? std::nullopt : blockFromRows(row));
+  }
+  clear();
+  for (const LevelChunk& c : level.chunks) {
+    if (!blocks_.putChunk(c.cx, c.cz, c.cells, types)) throw ZoneError("zone chunk is corrupt");
+  }
+  name = level.name ? level.name : std::move(fallbackName);
+  bounds = level.bounds;
+  seaLevel = level.seaLevel;
+  if (level.spawns.isObject()) {
+    for (const auto& [key, at] : level.spawns.asObject()) {
+      // One that isn't three whole numbers is dropped, not tripped on.
+      if (!at.isArray() || at.asArray().size() != 3) continue;
+      const auto& a = at.asArray();
+      if (!a[0].isInteger() || !a[1].isInteger() || !a[2].isInteger()) continue;
+      spawns.push_back({key, {static_cast<int>(a[0].asNumber()), static_cast<int>(a[1].asNumber()),
+                              static_cast<int>(a[2].asNumber())}});
+    }
+  }
+  if (level.exits.isArray()) {
+    for (const JsonValue& e : level.exits.asArray()) {
+      if (auto exit = validExit(e)) exits.push_back(std::move(*exit));
+    }
+  }
+  models = level.models;
+}
+
+Level World::save() const {
+  Level level;
+  level.name = name;
+  level.seaLevel = seaLevel;
+  level.spawns = JsonValue::object();
+  for (const Spawn& s : spawns) level.spawns.set(s.name, JsonValue::array({s.at[0], s.at[1], s.at[2]}));
+  level.exits = JsonValue::array();
+  for (const Exit& e : exits) level.exits.push(exitJson(e));
+  level.models = models;
+  level.chunk = blocks_.shape();
+  level.palette.push_back(nullptr);
+  std::unordered_map<uint16_t, uint16_t> fileType;  // the world's type -> the file's
+  blocks_.forEachChunk([&](int cx, int cz, std::span<const uint16_t> cells, std::span<const Block> palette) {
+    LevelChunk out{cx, cz, std::vector<uint16_t>(cells.size(), 0)};
+    for (size_t i = 0; i < cells.size(); ++i) {
+      const uint16_t t = cells[i];
+      if (!t) continue;
+      auto f = fileType.find(t);
+      if (f == fileType.end()) {
+        f = fileType.emplace(t, static_cast<uint16_t>(level.palette.size())).first;
+        level.palette.push_back(blockRows(palette[t]));
+      }
+      out.cells[i] = f->second;
+    }
+    level.chunks.push_back(std::move(out));
+  });
+  level.bounds = unionBounds(bounds, chunkBounds(level.chunks, blocks_.shape()));
+  return level;
+}
+
+void World::clear() {
+  blocks_.clear();
+  name.reset();
+  bounds.reset();
+  seaLevel.reset();
+  spawns.clear();
+  exits.clear();
+  models = JsonValue::array();
+}
+
+const Spawn* World::spawn(std::string_view spawnName) const {
+  for (const Spawn& s : spawns) {
+    if (s.name == spawnName) return &s;
+  }
+  for (const Spawn& s : spawns) {
+    if (s.name == "start") return &s;
+  }
+  return nullptr;
+}
+
+std::string zoneSummary(const World& world) {
+  const auto stats = world.blocks().stats();
+  // Kinds of block in use, not every type the store has interned.
+  std::vector<bool> used(stats.types + 1, false);
+  size_t kinds = 0;
+  world.blocks().forEachChunk([&](int, int, std::span<const uint16_t> cells, std::span<const Block>) {
+    for (uint16_t t : cells) {
+      if (t && !used[t]) {
+        used[t] = true;
+        ++kinds;
+      }
+    }
+  });
+  const size_t models = world.models.isArray() ? world.models.asArray().size() : 0;
+  auto n = [](size_t count, std::string_view one, std::string_view many) {
+    return std::format("{} {}", count, count == 1 ? one : many);
+  };
+  return std::format("{}: {} in {}, {}, {}, {}, {}", world.name.value_or("(unnamed)"), n(stats.blocks, "block", "blocks"),
+                     n(stats.chunks, "chunk", "chunks"), n(kinds, "kind of block", "kinds of block"),
+                     n(models, "model", "models"), n(world.spawns.size(), "spawn", "spawns"),
+                     n(world.exits.size(), "exit", "exits"));
+}
+
+}  // namespace bxbe
