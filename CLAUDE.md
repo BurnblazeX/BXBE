@@ -1,0 +1,33 @@
+# BXBE — notes for Claude
+
+BXBE is the native rewrite of the BoxBlade engine. The old engine, **WebBXB**, is `B:\GitHub\Project-BoxBlade` (JS, three.js, WebGPU, TSL); it stays the visual and test reference until BXBE reaches parity (B4) and still gets occasional updates.
+
+## Docs (outside the repo, CRLF line endings)
+
+- **The plan:** `B:\Game Development\Boxblade\Engine\Docs\BoxBlade_BXBE_Plan.md` — decisions, tiers, stack, phases B0–B8, open questions. Read it before starting a phase.
+- **The game:** `B:\Game Development\Boxblade\Web\Docs\` — `BoxBlade_Gameplay.md`, `BoxBlade_Rendering_Architecture.md` (how texel tracing works), `BoxBlade_World_Plan.md`, `BoxBlade_Lore.md`. §0 of each is the current state of WebBXB.
+- **Edit the docs with Python** (read, normalise to `\n`, write back `\r\n`) or the Edit tool. `sed -i` in Git Bash strips the CRs. Check with `file`.
+- Research is in `Web\Research`, maps (the terrain master `.pdn`) in `Web\Maps`.
+
+## How the user works
+
+- **Concise answers.** Each point once; no recap table plus the same in prose.
+- **Never end on a choice box** (no `wrap_up` ask/actions): reasoning and options go in the reply text.
+- **Work on `main`, uncommitted.** Commit and push only when the user says, one commit per finished feature.
+- **Versions:** `src/version.h`, A##//##a (starts A00//00). Each commit bumps it and leads the subject with it, e.g. `A00//01: window, device and tiers`. Perf work takes a hotfix letter. Remind the user before a major bump.
+- **Testing is headless:** tests, `--headless` runs, the control channel and screenshots. Don't drive the user's live window; the user tests by eye. Their eye is the bar: invisible precision loss is fine, a visible regression isn't.
+- **Run only the relevant tests per change; the full suite before a push.** Plan first, then build without backtracking.
+- **The user makes all art** (models, textures). Never make placeholder art; the code reads what they author.
+- **Benchmarks:** several spots and every camera rotation (Q/E); judge by the worst view.
+- **Ask which GPU/driver** when a bug could be driver-specific.
+
+## Terms
+
+- **Tile:** a 1.5 m block cell. **Grid** (BoxGrid): 3×3×3 cells of 0.5 m in a tile.
+- **Texel density:** 24 texels a block in BXBE (6.25 cm); WebBXB was 12.
+- **Tiers:** Potato (box light, voxel AO, no effects), Software (every WebBXB shader, tracing in compute), Hardware (Software on RT cores, plus whatever Software can't do).
+- **Zone** = what loads behind a loading screen; **region** = storage (32×32 chunks); **area** = camera settings.
+
+## Building
+
+`cmake --preset windows`, `cmake --build --preset debug`, `ctest --preset debug` (needs `VCPKG_ROOT`; vcpkg is at `C:\vcpkg`, the Vulkan SDK at `B:\Programs\VulkanSDK`). Dev box: RTX 5060 Ti, Ryzen 9 5950X. Phone target: Snapdragon 6s 4G Gen 2 (Cortex-A73s, Adreno 610), 30 fps.

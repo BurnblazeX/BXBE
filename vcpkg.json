@@ -1,0 +1,13 @@
+{
+  "name": "bxbe",
+  "version-string": "A00-00",
+  "builtin-baseline": "91f0baffae4e06a68a961d7f6493e8a1ca6775eb",
+  "dependencies": [
+    { "name": "sdl3", "features": ["vulkan"] },
+    "volk",
+    "vulkan-memory-allocator",
+    { "name": "imgui", "features": ["docking-experimental", "sdl3-binding", "vulkan-binding"] },
+    { "name": "tracy", "default-features": false, "features": ["on-demand"] },
+    "doctest"
+  ]
+}
