@@ -1,7 +1,8 @@
 // --- BoxBlade: the program on BXBE ---
 //
-// A00//02: the window, the hardware check, the tier and the device, with the
-// console, cvars and modules on top. Options come first, then console lines:
+// A00//03: the window, the hardware check, the tier and the device; the
+// console, cvars and modules; the renderer (frame graph, Slang shaders with
+// hot reload, the test pattern) under the dev UI. Options come first, then console lines:
 //   --frames N        run N frames, then exit (tests)
 //   --hidden          don't show the window (tests)
 //   --tier a|b|c      the tier for this run (A hardware RT, B software, C neither); never saved
@@ -23,6 +24,8 @@
 #include <string_view>
 #include <vector>
 
+#include <tracy/Tracy.hpp>
+
 #include "engine/caps.h"
 #include "engine/console.h"
 #include "engine/cvar.h"
@@ -30,6 +33,7 @@
 #include "engine/gpu.h"
 #include "engine/log.h"
 #include "engine/module.h"
+#include "engine/renderer.h"
 #include "engine/store.h"
 #include "engine/swapchain.h"
 #include "engine/tier.h"
@@ -116,12 +120,30 @@ class OverlayModule : public Module {
 #endif
 };
 
+// The built shaders sit next to the program. Dev builds also know the source
+// folder and slangc, for hot reload; shipped builds don't.
+ShaderLibrary::Paths shaderPaths() {
+  ShaderLibrary::Paths p;
+  const char* base = SDL_GetBasePath();
+  p.spirvDir = std::filesystem::path(std::u8string(reinterpret_cast<const char8_t*>(base ? base : ""))) / "shaders";
+#ifdef BXBE_DEV
+  p.sourceDir = BXBE_SHADER_SOURCE_DIR;
+  p.slangc = BXBE_SLANGC;
+  std::error_code ec;
+  if (!std::filesystem::exists(p.sourceDir, ec) || !std::filesystem::exists(p.slangc, ec)) p.sourceDir.clear();
+#endif
+  return p;
+}
+
 // Everything the GPU side owns, rebuilt together when the tier changes.
 struct GpuStack {
   Gpu& gpu;
   Swapchain& swapchain;
   DevUi& devui;
   ModuleRegistry& modules;
+  Renderer& renderer;
+  ShaderLibrary::Paths shaderPaths;
+  std::filesystem::path storeDir;
   VkSurfaceKHR surface;
   size_t device;
 
@@ -129,12 +151,14 @@ struct GpuStack {
     if (!gpu.createDevice(device, tier)) return false;
     if (!swapchain.create(gpu, surface, static_cast<uint32_t>(w), static_cast<uint32_t>(h))) return false;
     if (!devui.initGpu(gpu, swapchain)) return false;
+    if (!renderer.create(gpu, swapchain, shaderPaths, storeDir)) return false;
     modules.resolve(tier, gpu.caps);
     return true;
   }
   void tearDown() {
     modules.disableAll();
     if (gpu.device) vkDeviceWaitIdle(gpu.device);
+    renderer.destroy();
     devui.shutdownGpu();
     swapchain.destroy();
     gpu.destroyDevice();
@@ -152,6 +176,10 @@ int run(const Args& args, const Store& store) {
   console.scriptDir = store.dir();
   ModuleRegistry modules(cvars);
   modules.add(std::make_unique<OverlayModule>());
+  DevUi devui;
+  Renderer renderer(modules, [&devui](VkCommandBuffer cmd, const PassContext&) { devui.render(cmd); });
+  Cvar& shaderWatch =
+      cvars.addBool("shader_watch", true, "recompile shaders as their sources change (dev builds; reload does it by hand)");
 
   const std::filesystem::path configFile = store.dir() / "config.cfg";
   if (std::filesystem::exists(configFile)) console.execFile(configFile);
@@ -228,13 +256,12 @@ int run(const Args& args, const Store& store) {
     pendingTier = t;  // rebuilt between frames
   });
 
-  DevUi devui;
   if (!devui.init(window, store.dir() / "imgui.ini")) {
     log::error("the dev UI didn't start");
     return 1;
   }
   Swapchain swapchain;
-  GpuStack stack{gpu, swapchain, devui, modules, surface, *picked};
+  GpuStack stack{gpu, swapchain, devui, modules, renderer, shaderPaths(), store.dir(), surface, *picked};
   int w = 0, h = 0;
   SDL_GetWindowSizeInPixels(window, &w, &h);
   if (!stack.build(choice.tier, w, h)) return 1;
@@ -261,6 +288,15 @@ int run(const Args& args, const Store& store) {
                                 : std::format("{}: no, needs {}", tierName(t), joined(missing)));
     }
   });
+  console.addCommand("reload", "reload", "recompiles every shader (dev builds)", [&](const CommandArgs&, CommandOutput& out) {
+    if (!renderer.canReloadShaders()) return out.fail("this build can't recompile shaders");
+    if (!renderer.reloadShaders()) out.fail("some shaders didn't compile; they keep their last good version");
+  });
+  console.addCommand("gpuprofile", "gpuprofile", "GPU time per pass, averaged over half a second",
+                     [&](const CommandArgs&, CommandOutput& out) {
+                       if (renderer.timings().empty()) return out.fail("no GPU timers on this device (yet)");
+                       for (const auto& t : renderer.timings()) out.print(std::format("{:>12}  {:.3f} ms", t.name, t.ms));
+                     });
   console.addCommand("device", "device", "prints the device's capabilities record",
                      [&](const CommandArgs&, CommandOutput& out) {
                        std::string_view json = caps.toJson();
@@ -375,6 +411,7 @@ int run(const Args& args, const Store& store) {
         break;
       }
       devui.swapchainRebuilt(swapchain);
+      renderer.swapchainChanged(swapchain);
       stale = false;
     }
 
@@ -388,15 +425,21 @@ int run(const Args& args, const Store& store) {
       statsFrames = 0;
     }
     overlay.tier = tierName(*parseTier(tierCvar.getString()));
+    overlay.gpu.clear();
+    for (const auto& t : renderer.timings()) overlay.gpu.emplace_back(t.name, t.ms);
 
     devui.newFrame();
     devui.drawConsole(console);
     if (modules.active("overlay")) devui.drawOverlay(overlay);
-    switch (swapchain.draw(clear, [&](VkCommandBuffer cmd) { devui.render(cmd); })) {
+    renderer.update(shaderWatch.getBool());
+    const auto before = [&](VkCommandBuffer cmd, uint32_t f) { renderer.recordOffscreen(cmd, f); };
+    const auto inPass = [&](VkCommandBuffer cmd, uint32_t f) { renderer.recordInPass(cmd, f); };
+    switch (swapchain.draw(clear, before, inPass)) {
       case Swapchain::Frame::Drawn: ++drawn; break;
       case Swapchain::Frame::Stale: stale = true; break;
       case Swapchain::Frame::Failed: running = false; exitCode = 1; break;
     }
+    FrameMark;
   }
   log::info("{} frames drawn", drawn);
   if (cvars.dirty()) store.saveText("config.cfg", cvars.configText());

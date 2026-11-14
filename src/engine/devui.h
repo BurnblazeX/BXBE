@@ -30,6 +30,7 @@ struct OverlayInfo {
   std::string tier;
   double frameMs = 0;
   double fps = 0;
+  std::vector<std::pair<std::string, double>> gpu;  // pass, ms; "gpu" is the frame
 };
 
 class DevUi {

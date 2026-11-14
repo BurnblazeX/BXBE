@@ -51,9 +51,14 @@ add_library(bxbe_engine STATIC
   src/engine/cvar.cpp
   src/engine/console.cpp
   src/engine/module.cpp
-  src/engine/devui.cpp)
+  src/engine/devui.cpp
+  src/engine/shaders.cpp
+  src/engine/pipecache.cpp
+  src/engine/framegraph.cpp
+  src/engine/renderer.cpp)
 target_include_directories(bxbe_engine PUBLIC src)
-target_link_libraries(bxbe_engine PUBLIC SDL3::SDL3 volk::volk GPUOpen::VulkanMemoryAllocator imgui::imgui imgui_vulkan)
+target_link_libraries(bxbe_engine PUBLIC SDL3::SDL3 volk::volk GPUOpen::VulkanMemoryAllocator imgui::imgui imgui_vulkan
+                                         Tracy::TracyClient)
 # VMA's implementation is third-party code; keep its warnings out of ours.
 if(MSVC)
   set_source_files_properties(src/engine/vma.cpp PROPERTIES COMPILE_OPTIONS "/W0")
@@ -62,9 +67,55 @@ else()
 endif()
 
 add_executable(bxbe src/main.cpp)
-target_link_libraries(bxbe PRIVATE bxbe_engine Tracy::TracyClient)
+target_link_libraries(bxbe PRIVATE bxbe_engine)
+
+# --- Shaders: Slang to SPIR-V at build time (plan §9) ---
+#
+# shaders/shaders.list names each entry; every one becomes <name>.spv in
+# shaders/ next to the program, with the list copied beside them. Any .slang
+# change rebuilds them all (one may import another). The flags must match
+# slangcArgs() in src/engine/shaders.cpp, which hot reload uses.
+find_program(SLANGC slangc HINTS "$ENV{VULKAN_SDK}/Bin" "$ENV{VULKAN_SDK}/bin" REQUIRED)
+option(BXBE_DEV "A dev build: shader hot reload (and, from A00//04, the control channel)" ON)
+
+set(SHADER_DIR "${CMAKE_SOURCE_DIR}/shaders")
+set(SHADER_OUT "${CMAKE_BINARY_DIR}/$<CONFIG>/shaders")
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${SHADER_DIR}/shaders.list")
+file(GLOB SHADER_SOURCES CONFIGURE_DEPENDS "${SHADER_DIR}/*.slang")
+file(STRINGS "${SHADER_DIR}/shaders.list" SHADER_LINES)
+set(SHADER_OUTPUTS "${SHADER_OUT}/shaders.list")
+add_custom_command(OUTPUT "${SHADER_OUT}/shaders.list"
+  COMMAND ${CMAKE_COMMAND} -E make_directory "${SHADER_OUT}"
+  COMMAND ${CMAKE_COMMAND} -E copy_if_different "${SHADER_DIR}/shaders.list" "${SHADER_OUT}/shaders.list"
+  DEPENDS "${SHADER_DIR}/shaders.list" VERBATIM)
+foreach(line IN LISTS SHADER_LINES)
+  string(STRIP "${line}" line)
+  if(line STREQUAL "" OR line MATCHES "^#")
+    continue()
+  endif()
+  string(REGEX REPLACE "[ \t]+" ";" fields "${line}")
+  list(GET fields 0 name)
+  list(GET fields 1 source)
+  list(GET fields 2 entry)
+  list(GET fields 3 stage)
+  add_custom_command(OUTPUT "${SHADER_OUT}/${name}.spv"
+    COMMAND ${CMAKE_COMMAND} -E make_directory "${SHADER_OUT}"
+    COMMAND "${SLANGC}" "${SHADER_DIR}/${source}" -target spirv -profile spirv_1_3 -entry ${entry} -stage ${stage}
+            -I "${SHADER_DIR}" -o "${SHADER_OUT}/${name}.spv"
+    DEPENDS ${SHADER_SOURCES}
+    COMMENT "slangc ${name}"
+    VERBATIM)
+  list(APPEND SHADER_OUTPUTS "${SHADER_OUT}/${name}.spv")
+endforeach()
+add_custom_target(bxbe_shaders DEPENDS ${SHADER_OUTPUTS})
+add_dependencies(bxbe bxbe_shaders)
+if(BXBE_DEV)
+  target_compile_definitions(bxbe PRIVATE BXBE_DEV BXBE_SHADER_SOURCE_DIR="${SHADER_DIR}" BXBE_SLANGC="${SLANGC}")
+endif()
 
 enable_testing()
-add_executable(bxbe_tests tests/main.cpp tests/tier_tests.cpp tests/store_tests.cpp tests/console_tests.cpp)
+add_executable(bxbe_tests tests/main.cpp tests/tier_tests.cpp tests/store_tests.cpp tests/console_tests.cpp
+                          tests/render_tests.cpp)
 target_link_libraries(bxbe_tests PRIVATE bxbe_engine doctest::doctest)
+target_compile_definitions(bxbe_tests PRIVATE BXBE_SOURCE_DIR="${CMAKE_SOURCE_DIR}")
 add_test(NAME bxbe_tests COMMAND bxbe_tests)

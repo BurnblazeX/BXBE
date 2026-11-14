@@ -260,6 +260,8 @@ void DevUi::drawOverlay(const OverlayInfo& info) {
     ImGui::Text("BXBE %s", info.version.c_str());
     ImGui::Text("%.0f fps  %.2f ms", info.fps, info.frameMs);
     ImGui::Text("%s, %s", info.device.c_str(), info.tier.c_str());
+    if (!info.gpu.empty()) ImGui::Separator();
+    for (const auto& [name, ms] : info.gpu) ImGui::Text("%-12s %6.3f ms", name.c_str(), ms);
   }
   ImGui::End();
 }

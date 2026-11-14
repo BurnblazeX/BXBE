@@ -23,9 +23,11 @@ class Swapchain {
   void destroy();
 
   enum class Frame { Drawn, Stale, Failed };  // Stale: recreate, then draw again
-  // Clears, then lets `inPass` record into the same render pass (the dev UI).
-  using PassFn = std::function<void(VkCommandBuffer)>;
-  Frame draw(const std::array<float, 4>& clear, const PassFn& inPass = {});
+  // `before` records ahead of the render pass (compute, barriers); the pass
+  // then clears the image and `inPass` records into it. `frame` is the
+  // frame-in-flight slot, whose fence has passed when they run.
+  using PassFn = std::function<void(VkCommandBuffer cmd, uint32_t frame)>;
+  Frame draw(const std::array<float, 4>& clear, const PassFn& before = {}, const PassFn& inPass = {});
 
   VkExtent2D extent() const { return extent_; }
   VkFormat format() const { return format_; }

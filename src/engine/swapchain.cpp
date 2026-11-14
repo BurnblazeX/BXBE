@@ -212,7 +212,7 @@ void Swapchain::destroy() {
   gpu_ = nullptr;
 }
 
-Swapchain::Frame Swapchain::draw(const std::array<float, 4>& clear, const PassFn& inPass) {
+Swapchain::Frame Swapchain::draw(const std::array<float, 4>& clear, const PassFn& before, const PassFn& inPass) {
   if (images_.empty()) return Frame::Stale;  // minimised
   VkDevice dev = gpu_->device;
   const uint32_t f = frame_;
@@ -232,6 +232,7 @@ Swapchain::Frame Swapchain::draw(const std::array<float, 4>& clear, const PassFn
   VkCommandBufferBeginInfo begin{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
   begin.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
   vkBeginCommandBuffer(cmd, &begin);
+  if (before) before(cmd, f);
   VkClearValue value{};
   std::copy(clear.begin(), clear.end(), value.color.float32);
   VkRenderPassBeginInfo pass{VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO};
@@ -241,7 +242,7 @@ Swapchain::Frame Swapchain::draw(const std::array<float, 4>& clear, const PassFn
   pass.clearValueCount = 1;
   pass.pClearValues = &value;
   vkCmdBeginRenderPass(cmd, &pass, VK_SUBPASS_CONTENTS_INLINE);
-  if (inPass) inPass(cmd);
+  if (inPass) inPass(cmd, f);
   vkCmdEndRenderPass(cmd);
   vkEndCommandBuffer(cmd);
 

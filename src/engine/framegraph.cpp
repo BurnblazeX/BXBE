@@ -1,0 +1,277 @@
+#include "engine/framegraph.h"
+
+#include <SDL3/SDL.h>
+#include <tracy/TracyVulkan.hpp>
+
+#include <algorithm>
+
+#include "engine/gpu.h"
+#include "engine/log.h"
+#include "engine/module.h"
+
+namespace bxbe {
+namespace {
+
+struct AccessInfo {
+  VkImageLayout layout;
+  VkPipelineStageFlags stage;
+  VkAccessFlags access;
+  bool write;
+};
+
+AccessInfo info(Access a) {
+  switch (a) {
+    case Access::ComputeWrite:
+      return {VK_IMAGE_LAYOUT_GENERAL, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_WRITE_BIT, true};
+    case Access::ComputeRead:
+      return {VK_IMAGE_LAYOUT_GENERAL, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_READ_BIT, false};
+    case Access::FragmentSample:
+      return {VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
+              VK_ACCESS_SHADER_READ_BIT, false};
+    default:
+      return {VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT, true};
+  }
+}
+
+constexpr uint64_t kAverageMs = 500;
+
+}  // namespace
+
+ImageHandle FrameGraph::addImage(std::string name, VkFormat format, VkImageUsageFlags usage) {
+  Image img;
+  img.name = std::move(name);
+  img.format = format;
+  img.usage = usage;
+  images_.push_back(std::move(img));
+  return ImageHandle{static_cast<uint32_t>(images_.size() - 1)};
+}
+
+void FrameGraph::addPass(PassDesc pass) { passes_.push_back(std::move(pass)); }
+
+bool FrameGraph::createGpu(Gpu& gpu, uint32_t framesInFlight) {
+  gpu_ = &gpu;
+  queries_.clear();
+  sums_.clear();
+  timings_.clear();
+  if (gpu.caps.timestampValidBits == 0 || gpu.caps.timestampPeriod <= 0) {
+    log::info("frame graph: this queue has no timestamps; no GPU timers");
+    return true;
+  }
+  tickMs_ = static_cast<double>(gpu.caps.timestampPeriod) / 1e6;
+  timestampMask_ = gpu.caps.timestampValidBits >= 64 ? ~0ull : (1ull << gpu.caps.timestampValidBits) - 1;
+  queryCapacity_ = 2 + 2 * static_cast<uint32_t>(passes_.size());
+  queries_.resize(framesInFlight);
+  for (FrameQueries& q : queries_) {
+    VkQueryPoolCreateInfo qi{VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO};
+    qi.queryType = VK_QUERY_TYPE_TIMESTAMP;
+    qi.queryCount = queryCapacity_;
+    if (vkCreateQueryPool(gpu.device, &qi, nullptr, &q.pool) != VK_SUCCESS) return false;
+  }
+
+  // Tracy's GPU context calibrates with one command buffer of its own.
+  VkCommandPoolCreateInfo pi{VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO};
+  pi.flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;  // Tracy records it more than once
+  pi.queueFamilyIndex = gpu.queueFamily;
+  VkCommandPool pool = VK_NULL_HANDLE;
+  if (vkCreateCommandPool(gpu.device, &pi, nullptr, &pool) == VK_SUCCESS) {
+    VkCommandBufferAllocateInfo ai{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
+    ai.commandPool = pool;
+    ai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+    ai.commandBufferCount = 1;
+    VkCommandBuffer cmd = VK_NULL_HANDLE;
+    if (vkAllocateCommandBuffers(gpu.device, &ai, &cmd) == VK_SUCCESS) {
+      tracy_ = TracyVkContext(gpu.physical, gpu.device, gpu.queue, cmd);
+      const char name[] = "BXBE";
+      TracyVkContextName(tracy_, name, sizeof(name) - 1);
+    }
+    vkDestroyCommandPool(gpu.device, pool, nullptr);
+  }
+  return true;
+}
+
+bool FrameGraph::resize(VkExtent2D extent) {
+  if (extent.width == 0 || extent.height == 0) return true;
+  if (extent.width == extent_.width && extent.height == extent_.height && !images_.empty() && images_.front().image) {
+    return true;
+  }
+  vkDeviceWaitIdle(gpu_->device);
+  freeImages();
+  extent_ = extent;
+  for (Image& img : images_) {
+    VkImageCreateInfo ci{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
+    ci.imageType = VK_IMAGE_TYPE_2D;
+    ci.format = img.format;
+    ci.extent = {extent.width, extent.height, 1};
+    ci.mipLevels = 1;
+    ci.arrayLayers = 1;
+    ci.samples = VK_SAMPLE_COUNT_1_BIT;
+    ci.tiling = VK_IMAGE_TILING_OPTIMAL;
+    ci.usage = img.usage;
+    ci.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+    VmaAllocationCreateInfo ai{};
+    ai.usage = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE;
+    if (vmaCreateImage(gpu_->allocator, &ci, &ai, &img.image, &img.allocation, nullptr) != VK_SUCCESS) {
+      log::error("frame graph: can't allocate {} ({}x{})", img.name, extent.width, extent.height);
+      return false;
+    }
+    VkImageViewCreateInfo vi{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
+    vi.image = img.image;
+    vi.viewType = VK_IMAGE_VIEW_TYPE_2D;
+    vi.format = img.format;
+    vi.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+    if (vkCreateImageView(gpu_->device, &vi, nullptr, &img.view) != VK_SUCCESS) return false;
+    img.layout = VK_IMAGE_LAYOUT_UNDEFINED;
+    img.stage = VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT;
+    img.access = 0;
+  }
+  ++imageGeneration_;
+  return true;
+}
+
+void FrameGraph::freeImages() {
+  for (Image& img : images_) {
+    if (img.view) vkDestroyImageView(gpu_->device, img.view, nullptr);
+    if (img.image) vmaDestroyImage(gpu_->allocator, img.image, img.allocation);
+    img.view = VK_NULL_HANDLE;
+    img.image = VK_NULL_HANDLE;
+    img.allocation = VK_NULL_HANDLE;
+  }
+  extent_ = {};
+}
+
+void FrameGraph::destroyGpu() {
+  if (!gpu_) return;
+  if (tracy_) TracyVkDestroy(tracy_);
+  tracy_ = nullptr;
+  for (FrameQueries& q : queries_) {
+    if (q.pool) vkDestroyQueryPool(gpu_->device, q.pool, nullptr);
+  }
+  queries_.clear();
+  freeImages();
+  gpu_ = nullptr;
+}
+
+void FrameGraph::transition(VkCommandBuffer cmd, ImageHandle h, Access access) {
+  Image& img = images_[h.index];
+  const AccessInfo to = info(access);
+  const bool readAfterRead = img.layout == to.layout && !to.write &&
+                             !(img.access & (VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT));
+  if (readAfterRead) {
+    img.stage |= to.stage;
+    img.access |= to.access;
+    return;
+  }
+  VkImageMemoryBarrier b{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
+  b.srcAccessMask = img.access;
+  b.dstAccessMask = to.access;
+  b.oldLayout = img.layout;
+  b.newLayout = to.layout;
+  b.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+  b.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+  b.image = img.image;
+  b.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+  vkCmdPipelineBarrier(cmd, img.stage, to.stage, 0, 0, nullptr, 0, nullptr, 1, &b);
+  img.layout = to.layout;
+  img.stage = to.stage;
+  img.access = to.access;
+}
+
+void FrameGraph::readTimers(FrameQueries& q) {
+  if (!q.pending || q.written < 2) return;
+  q.pending = false;
+  std::vector<uint64_t> t(q.written);
+  if (vkGetQueryPoolResults(gpu_->device, q.pool, 0, q.written, t.size() * sizeof(uint64_t), t.data(),
+                            sizeof(uint64_t), VK_QUERY_RESULT_64_BIT) != VK_SUCCESS) {
+    return;
+  }
+  auto ms = [&](uint32_t a, uint32_t b) {
+    return static_cast<double>(((t[b] & timestampMask_) - (t[a] & timestampMask_)) & timestampMask_) * tickMs_;
+  };
+  for (size_t i = 0; i < q.names.size(); ++i) {
+    auto& [sum, count] = sums_[q.names[i]];
+    sum += ms(static_cast<uint32_t>(1 + 2 * i), static_cast<uint32_t>(2 + 2 * i));
+    ++count;
+  }
+  auto& [sum, count] = sums_["gpu"];
+  sum += ms(0, q.written - 1);
+  ++count;
+  order_ = q.names;
+
+  const uint64_t now = SDL_GetTicks();
+  if (now - sumsStartMs_ >= kAverageMs) {
+    timings_.clear();
+    for (const std::string& name : order_) {
+      const auto& [s, c] = sums_[name];
+      if (c) timings_.push_back({name, s / c});
+    }
+    const auto& [s, c] = sums_["gpu"];
+    if (c) timings_.push_back({"gpu", s / c});
+    sums_.clear();
+    sumsStartMs_ = now;
+  }
+}
+
+void FrameGraph::runPass(VkCommandBuffer cmd, const Chosen& c, const PassContext& ctx, FrameQueries* q) {
+  const uint32_t first = q ? 1 + 2 * static_cast<uint32_t>(q->names.size()) : 0;
+  if (q) {
+    vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, q->pool, first);
+    q->names.push_back(c.fallback ? c.pass->name + " (off)" : c.pass->name);
+  }
+  {
+    TracyVkZoneTransient(tracy_, zone, cmd, c.pass->name.c_str(), tracy_ != nullptr);
+    (*c.record)(cmd, ctx);
+  }
+  if (q) {
+    vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, q->pool, first + 1);
+    q->written = first + 2;
+  }
+}
+
+void FrameGraph::recordOffscreen(VkCommandBuffer cmd, uint32_t frame, double time, const ModuleRegistry& modules) {
+  FrameQueries* q = queries_.empty() ? nullptr : &queries_[frame];
+  if (q) {
+    readTimers(*q);  // this slot's fence has passed, so last time's results are in
+    vkCmdResetQueryPool(cmd, q->pool, 0, queryCapacity_);
+    vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, q->pool, 0);
+    q->names.clear();
+    q->written = 1;
+    q->pending = true;
+  }
+  if (tracy_) TracyVkCollect(tracy_, cmd);
+
+  chosen_.clear();
+  for (const PassDesc& p : passes_) {
+    if (p.module.empty() || modules.active(p.module)) {
+      chosen_.push_back({&p, &p.uses, &p.record, false});
+    } else if (p.fallback) {
+      chosen_.push_back({&p, &p.fallbackUses, &p.fallback, true});
+    }
+  }
+
+  const PassContext ctx{extent_, time, frame};
+  for (const Chosen& c : chosen_) {
+    if (c.pass->stage != Stage::Offscreen) continue;
+    for (const auto& [h, a] : *c.uses) transition(cmd, h, a);
+    runPass(cmd, c, ctx, q);
+  }
+  // Barriers can't go inside the render pass: move the swapchain passes'
+  // images into place now.
+  for (const Chosen& c : chosen_) {
+    if (c.pass->stage != Stage::Swapchain) continue;
+    for (const auto& [h, a] : *c.uses) transition(cmd, h, a);
+  }
+}
+
+void FrameGraph::recordSwapchain(VkCommandBuffer cmd, uint32_t frame, double time) {
+  FrameQueries* q = queries_.empty() ? nullptr : &queries_[frame];
+  const PassContext ctx{extent_, time, frame};
+  for (const Chosen& c : chosen_) {
+    if (c.pass->stage == Stage::Swapchain) runPass(cmd, c, ctx, q);
+  }
+  if (q) {
+    vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, q->pool, q->written);
+    ++q->written;
+  }
+}
+
+}  // namespace bxbe

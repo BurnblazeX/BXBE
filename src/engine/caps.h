@@ -9,6 +9,7 @@
 // code change. The record is logged and saved (toJson).
 #include <volk.h>
 
+#include <array>
 #include <cstdint>
 #include <optional>
 #include <string>
@@ -59,6 +60,12 @@ struct DeviceCaps {
   uint32_t maxStorageBufferRange = 0;
   uint32_t maxImageDimension3D = 0;
   uint64_t deviceLocalBytes = 0;
+
+  // GPU timers: valid bits on the queue family (0: none) and ns per tick.
+  uint32_t timestampValidBits = 0;
+  float timestampPeriod = 0;
+  // Identifies the driver's pipeline cache format; a new driver changes it.
+  std::array<uint8_t, 16> pipelineCacheUuid{};
 
   std::vector<std::string> extensions;  // sorted
 

@@ -1,0 +1,6 @@
+# The shaders BXBE builds: name, source, entry point, stage (compute, vertex
+# or fragment). CMake compiles each to <name>.spv with slangc; the program
+# reads this list (copied next to the .spv files) to load and hot-reload them.
+testpattern  testpattern.slang  main    compute
+output.vert  output.slang       vsMain  vertex
+output.frag  output.slang       fsMain  fragment

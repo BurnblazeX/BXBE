@@ -80,6 +80,8 @@ DeviceCaps probeDevice(VkPhysicalDevice pd, VkSurfaceKHR surface) {
   c.maxComputeInvocations = props.limits.maxComputeWorkGroupInvocations;
   c.maxStorageBufferRange = props.limits.maxStorageBufferRange;
   c.maxImageDimension3D = props.limits.maxImageDimension3D;
+  c.timestampPeriod = props.limits.timestampPeriod;
+  std::copy(std::begin(props.pipelineCacheUUID), std::end(props.pipelineCacheUUID), c.pipelineCacheUuid.begin());
 
   uint32_t count = 0;
   vkEnumerateDeviceExtensionProperties(pd, nullptr, &count, nullptr);
@@ -106,6 +108,7 @@ DeviceCaps probeDevice(VkPhysicalDevice pd, VkSurfaceKHR surface) {
     if (c.queueFamily < 0 || (canPresent && !c.present)) {
       c.queueFamily = static_cast<int>(i);
       c.present = canPresent == VK_TRUE;
+      c.timestampValidBits = families[i].timestampValidBits;
     }
   }
 
@@ -244,7 +247,9 @@ std::string DeviceCaps::toJson() const {
                    maxComputeInvocations);
   j += std::format("    \"maxStorageBufferRange\": {},\n    \"maxImageDimension3D\": {},\n", maxStorageBufferRange,
                    maxImageDimension3D);
-  j += std::format("    \"deviceLocalBytes\": {}\n  }},\n", deviceLocalBytes);
+  j += std::format("    \"deviceLocalBytes\": {},\n", deviceLocalBytes);
+  j += std::format("    \"timestampValidBits\": {},\n    \"timestampPeriod\": {}\n  }},\n", timestampValidBits,
+                   timestampPeriod);
   j += "  \"extensions\": [";
   for (size_t i = 0; i < extensions.size(); ++i) j += (i ? ", " : "") + jsonString(extensions[i]);
   j += "]\n}\n";
