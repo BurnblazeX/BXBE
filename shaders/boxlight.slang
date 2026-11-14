@@ -8,7 +8,8 @@
 //         b 1 - "a surface cell", so a filtered read can drop the rest.
 //         When the sun moves (or the world changes).
 // The texel goes in its block's brick, and in the border of each neighbour's
-// brick it lies against, so a filtered read stays in one brick.
+// brick it lies against, so a filtered read stays in one brick. A walk
+// crosses a block with no solid cell in one step (boxRaySkipping).
 // Glass lets light through untinted until its textures are in.
 
 struct Params {
@@ -24,6 +25,7 @@ struct Params {
 [[vk::binding(2, 0)]] RWStructuredBuffer<float> sky;
 [[vk::binding(3, 0)]] [[vk::image_format("rgba8")]] RWTexture3D<float4> lit;
 [[vk::binding(4, 0)]] StructuredBuffer<uint> bricks;  // per block: its brick, or none
+[[vk::binding(5, 0)]] StructuredBuffer<uint> solidBlocks;  // a bit a block: any solid cell
 
 static const int kSkyRays = 13;
 static const uint kNoBrick = 0xFFFFFFFFu;
@@ -75,17 +77,40 @@ void store(int3 c, float4 v) {
 int stepOf(float v) { return v > 0.0 ? 1 : (v < 0.0 ? -1 : 0); }
 float deltaOf(float v) { return abs(v) > 1e-6 ? 1.0 / abs(v) : 1e30; }
 
-// The walk from cell c's centre along dir: 1 if it gets out, 0 at anything solid.
+// The walk from cell c's centre along dir: 1 if it gets out, 0 at anything
+// solid. In a block with no solid cell it jumps to where the ray leaves it:
+// the first cell past the face it leaves by, the other axes' cells where the
+// ray is then (cell boundaries along an axis are crossed at td/2 + k td).
 float walk(int3 c, float3 dir, float maxT) {
   int3 p = c;
   const int3 s = int3(stepOf(dir.x), stepOf(dir.y), stepOf(dir.z));
   const float3 td = float3(deltaOf(dir.x), deltaOf(dir.y), deltaOf(dir.z));
   float3 tm = td * 0.5;
   const int3 d = params.dims.xyz;
+  const int n = params.grid.x;
   const int steps = d.x + d.y + d.z + 3;
-  for (int n = 0; n < steps; ++n) {
+  for (int i = 0; i < steps; ++i) {
     float t;
-    if (tm.x <= tm.y && tm.x <= tm.z) {
+    const int3 b = p / n;
+    const uint block = uint(blockIndex(b));
+    if (((solidBlocks[block >> 5] >> (block & 31u)) & 1u) == 0u) {
+      const float3 face = float3(select(s > 0, b * n + n, b * n)) - 0.5;
+      const float3 exits = float3(s.x != 0 ? abs(face.x - float(c.x)) * td.x : 1e30,
+                                  s.y != 0 ? abs(face.y - float(c.y)) * td.y : 1e30,
+                                  s.z != 0 ? abs(face.z - float(c.z)) * td.z : 1e30);
+      const int m = exits.x <= exits.y && exits.x <= exits.z ? 0 : (exits.y <= exits.z ? 1 : 2);
+      t = exits[m];
+      for (int a = 0; a < 3; ++a) {
+        if (s[a] == 0) continue;
+        if (a == m) {
+          p[a] = s[a] > 0 ? b[a] * n + n : b[a] * n - 1;
+        } else {
+          const int k = t > td[a] * 0.5 ? int(ceil((t - td[a] * 0.5) / td[a])) : 0;
+          p[a] = clamp(c[a] + s[a] * k, b[a] * n, b[a] * n + n - 1);
+        }
+        tm[a] = td[a] * 0.5 + float(abs(p[a] - c[a])) * td[a];
+      }
+    } else if (tm.x <= tm.y && tm.x <= tm.z) {
       t = tm.x; p.x += s.x; tm.x += td.x;
     } else if (tm.y <= tm.z) {
       t = tm.y; p.y += s.y; tm.y += td.y;

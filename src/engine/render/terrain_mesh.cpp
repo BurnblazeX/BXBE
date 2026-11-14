@@ -2,8 +2,10 @@
 
 #include <algorithm>
 #include <cmath>
+#include <numeric>
 #include <unordered_map>
 
+#include "engine/render/textures.h"
 #include "engine/world/faces.h"
 
 namespace bxbe {
@@ -25,18 +27,30 @@ uint32_t pack(const std::array<float, 3>& n, const std::array<int, 4>& ao) {
   return p;
 }
 
+// The face d whose normal is n (axis-aligned).
+int faceOf(const std::array<int, 3>& n) {
+  for (int d = 0; d < 6; ++d) {
+    if (kFaceSteps[d][0] == n[0] && kFaceSteps[d][1] == n[1] && kFaceSteps[d][2] == n[2]) return d;
+  }
+  return 2;
+}
+
 class Builder {
  public:
-  Builder(const World& world, TerrainMesh& out) : world_(world), out_(out) {}
+  Builder(const World& world, TerrainMesh& out, const TerrainArt* art) : world_(world), out_(out), art_(art) {}
 
   void block(int x, int y, int z, const Block& b) {
     for (const Part& part : b.view()) {
+      material_ = part.material;
       if (isSlope(part)) {
         slope(x, y, z, part);
         continue;
       }
+      // Translucent art is hidden by the same material beside it too, so a
+      // wall of glass shows its outside, not a pane between every block.
+      const bool blend = art_ && art_->lookOf(part.material) == Look::Translucent;
       for (const Box36& box : partBoxes(part)) {
-        const int mask = exposedFaceMask(x, y, z, box, false, boxesAt_);
+        const int mask = exposedFaceMask(x, y, z, box, false, blend ? sameAt_ : boxesAt_);
         for (int d = 0; d < 6; ++d) {
           if (mask & (1 << d)) boxFace(x, y, z, box, d);
         }
@@ -136,6 +150,11 @@ class Builder {
     const auto ao = faceCornerAO(world_, x, y, z, aoNormal);
     const uint32_t packed = pack(normal, ao);
     const auto [t1, t2] = tangents(aoNormal);
+    const int d = faceOf(aoNormal);
+    const uint32_t look = packLook(art_ ? art_->layerFor(material_, d) : 0, d);
+    const bool blend = art_ && art_->lookOf(material_) == Look::Translucent;
+    std::vector<uint32_t>& indices = blend ? out_.blendIndices : out_.indices;
+    const auto first = static_cast<uint32_t>(indices.size());
     const auto base = static_cast<uint32_t>(out_.vertices.size());
     const int cellXyz[3] = {x, y, z};
     for (int i = 0; i < count; ++i) {
@@ -146,6 +165,7 @@ class Builder {
       v.ab[0] = c[i][t1] / 36.0f;
       v.ab[1] = c[i][t2] / 36.0f;
       v.packed = packed;
+      v.look = look;
       out_.vertices.push_back(v);
     }
     // Wound counter-clockwise seen from outside: the first triangle's cross
@@ -158,16 +178,48 @@ class Builder {
     const float cx = e1[1] * e2[2] - e1[2] * e2[1], cy = e1[2] * e2[0] - e1[0] * e2[2], cz = e1[0] * e2[1] - e1[1] * e2[0];
     const bool flip = cx * normal[0] + cy * normal[1] + cz * normal[2] < 0;
     auto tri = [&](uint32_t i, uint32_t j, uint32_t k) {
-      out_.indices.push_back(base + i);
-      out_.indices.push_back(base + (flip ? k : j));
-      out_.indices.push_back(base + (flip ? j : k));
+      indices.push_back(base + i);
+      indices.push_back(base + (flip ? k : j));
+      indices.push_back(base + (flip ? j : k));
     };
     tri(0, 1, 2);
     if (count == 4) tri(0, 2, 3);
+    if (blend) {
+      TerrainMesh::BlendFace f{{0, 0, 0}, first, static_cast<uint32_t>(indices.size()) - first};
+      for (int i = 0; i < count; ++i) {
+        for (int k = 0; k < 3; ++k) f.centre[k] += out_.vertices[base + i].pos[k] / count;
+      }
+      out_.blendFaces.push_back(f);
+    }
+  }
+
+  // What hides a face of material_: the opaque boxes, and the boxes of parts of material_.
+  const std::vector<Box36>& sameMaterialAt(int x, int y, int z) {
+    const int64_t k = (static_cast<int64_t>(x + (1 << 20)) << 42) | (static_cast<int64_t>(z + (1 << 20)) << 21) |
+                      static_cast<int64_t>(y + (1 << 20));
+    auto& cache = same_[material_];
+    auto it = cache.find(k);
+    if (it == cache.end()) {
+      const Block* b = world_.block(x, y, z);
+      std::vector<Box36> boxes = opaqueBoxes(b);
+      if (b) {
+        for (const Part& p : b->view()) {
+          if (p.material != material_ || isSlope(p)) continue;
+          const auto pb = partBoxes(p);
+          boxes.insert(boxes.end(), pb.begin(), pb.end());
+        }
+      }
+      it = cache.emplace(k, std::move(boxes)).first;
+    }
+    return it->second;
   }
 
   const World& world_;
   TerrainMesh& out_;
+  const TerrainArt* art_;
+  MaterialId material_ = kNoMaterial;
+  std::unordered_map<MaterialId, std::unordered_map<int64_t, std::vector<Box36>>> same_;
+  BoxesAt sameAt_ = [this](int x, int y, int z) -> const std::vector<Box36>& { return sameMaterialAt(x, y, z); };
   std::unordered_map<int64_t, std::vector<Box36>> hiding_;
   BoxesAt boxesAt_ = [this](int x, int y, int z) -> const std::vector<Box36>& { return opaqueAt(x, y, z); };
 };
@@ -188,17 +240,34 @@ std::array<int, 4> faceCornerAO(const World& world, int x, int y, int z, const s
   return {corner(l, d, occ(-1, -1)), corner(r, d, occ(1, -1)), corner(l, u, occ(-1, 1)), corner(r, u, occ(1, 1))};
 }
 
-void meshChunk(const World& world, int cx, int cz, TerrainMesh& out) {
-  Builder b(world, out);
+void meshChunk(const World& world, int cx, int cz, TerrainMesh& out, const TerrainArt* art) {
+  Builder b(world, out, art);
   const int s = world.blocks().shape().size;
   world.blocks().forEachBlockIn(cx * s, cx * s + s - 1, cz * s, cz * s + s - 1,
                                 [&](int x, int y, int z, const Block& block) { b.block(x, y, z, block); });
 }
 
-TerrainMesh meshWorld(const World& world) {
+TerrainMesh meshWorld(const World& world, const TerrainArt* art) {
   TerrainMesh out;
   world.blocks().forEachChunk(
-      [&](int cx, int cz, std::span<const uint16_t>, std::span<const Block>) { meshChunk(world, cx, cz, out); });
+      [&](int cx, int cz, std::span<const uint16_t>, std::span<const Block>) { meshChunk(world, cx, cz, out, art); });
+  return out;
+}
+
+std::vector<uint32_t> sortedBlendIndices(const TerrainMesh& mesh, const float forward[3]) {
+  std::vector<uint32_t> order(mesh.blendFaces.size());
+  std::iota(order.begin(), order.end(), 0u);
+  auto depth = [&](uint32_t i) {
+    const float* c = mesh.blendFaces[i].centre;
+    return c[0] * forward[0] + c[1] * forward[1] + c[2] * forward[2];
+  };
+  std::stable_sort(order.begin(), order.end(), [&](uint32_t a, uint32_t b) { return depth(a) > depth(b); });
+  std::vector<uint32_t> out;
+  out.reserve(mesh.blendIndices.size());
+  for (uint32_t i : order) {
+    const auto& f = mesh.blendFaces[i];
+    out.insert(out.end(), mesh.blendIndices.begin() + f.first, mesh.blendIndices.begin() + f.first + f.count);
+  }
   return out;
 }
 

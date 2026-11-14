@@ -49,7 +49,7 @@ std::vector<Box36> opaqueBoxes(const Block* block) {
   std::vector<Box36> out;
   if (!block) return out;
   for (const Part& part : block->view()) {
-    if (isGlassMaterial(part.material)) continue;
+    if (isGlassMaterial(part.material) || isSeeThroughMaterial(part.material)) continue;
     if (isSlope(part)) {
       const auto y = static_cast<int8_t>(atCell(part.at)[1] * (kTile36 / kGrid));
       out.push_back({0, kTile36, y, y, 0, kTile36});

@@ -3,11 +3,23 @@
 // --- The terrain pass: the world's blocks, drawn (Tier C) ---
 //
 // The terrain mesh (terrain_mesh.h) in one vertex and index buffer, rebuilt
-// when the world changes, drawn into the scene image with a depth buffer of
-// its own (reversed Z). Until the art is in, every surface is white: the
-// whiteworld. Its light is WebBXB's basic material: the ambient darkened by
-// the voxel AO and the box light's sky, the sun by N.L and the box light's
-// shadow, both irradiance / pi as three.js counts it.
+// when the world or its art changes, drawn into the scene image with a depth
+// buffer of its own (reversed Z). Each face shows its material's art
+// (render/textures.h) at the texel, white where there's none. Its light is
+// WebBXB's basic material: the ambient darkened by the voxel AO and the box
+// light's sky, the sun by N.L and the box light's shadow, both irradiance /
+// pi as three.js counts it.
+//
+// Three draws in one render pass: the solid and cut-out faces; the sprites
+// (camera-facing cards, render/sprites.h), cut out, lit by the box light at
+// their feet; then the translucent faces, blended, farthest first along the
+// camera's settled view (re-sorted when it turns).
+//
+// Sprites cast sun shadows through cards (WebBXB gpu/cards.js): each stands
+// upright at the sprite's feet turned to face the sun, showing the frame the
+// sun sees (shadowRow), and a face's sun is tested against every card at its
+// texel. A hard silhouette in whole texels, moving with the sprite every
+// frame; the cards go up with an inline buffer update before the pass.
 //
 // The box light (render/boxlight.h): rebuilt with the mesh, its masks and
 // surface cells go up to the GPU, where two kernels walk them - the sky's
@@ -21,9 +33,11 @@
 
 #include <cstdint>
 #include <string>
+#include <vector>
 
 #include "engine/mat.h"
 #include "engine/render/boxlight.h"
+#include "engine/render/image_array.h"
 #include "engine/vec.h"
 
 namespace bxbe {
@@ -32,10 +46,23 @@ class Gpu;
 class PipelineCache;
 class ShaderLibrary;
 class World;
+struct TerrainArt;
+struct SpriteSet;
+
+// A sprite this frame: its feet, and the frame of its set's sheets.
+struct SpriteDraw {
+  Vec3 feet;
+  int layer = 0, column = 0, row = 0;
+  int shadowRow = 0;  // the row the sun sees, for its shadow card
+};
+inline constexpr int kMaxSpriteCards = 64;  // sprites casting shadows in a frame
 
 // What a frame draws the terrain with.
 struct TerrainFrame {
   Mat4 viewProjection;
+  Vec3 forward{0, -1, 0};  // the camera's settled view direction: the translucent faces' order
+  double heading = 0;      // the camera's heading now: the sprites face it
+  std::vector<SpriteDraw> sprites;
   Vec3 sunDir{0, 1, 0};  // toward the sun
   double sun = 1.2;       // the sun's light (WebBXB's DirectionalLight)
   double ambient = 0.6;   // the ambient's (its AmbientLight)
@@ -55,6 +82,11 @@ class TerrainPass {
 
   void setWorld(const World* world) { world_ = world; }
   void setFrame(const TerrainFrame& frame) { frame_ = frame; }
+  // The art, and a count that changes when it does (a reload); null for none.
+  void setArt(const TerrainArt* art, uint64_t generation) { art_ = art, artGeneration_ = generation; }
+  void setSprites(const SpriteSet* set, uint64_t generation) { sprites_ = set, spriteGeneration_ = generation; }
+  // For measuring: walks again every frame, 1 the sun's, 2 the sky's too (gpuprofile's terrain then includes them).
+  void setWalkEveryFrame(int which) { walkEveryFrame_ = which; }
   // Before recording: remeshes and uploads if the world changed.
   void update();
   void record(VkCommandBuffer cmd, VkExtent2D extent);
@@ -69,6 +101,10 @@ class TerrainPass {
   void freeLight();
   bool buildLight();
   void recordWalks(VkCommandBuffer cmd);
+  void uploadArt();
+  void uploadSprites();
+  void sortBlend();
+  void writeImages();
 
   Gpu* gpu_ = nullptr;
   const World* world_ = nullptr;
@@ -76,7 +112,14 @@ class TerrainPass {
   VkFormat depthFormat_ = VK_FORMAT_UNDEFINED;
   VkRenderPass renderPass_ = VK_NULL_HANDLE;
   VkPipelineLayout layout_ = VK_NULL_HANDLE;
-  VkPipeline pipeline_ = VK_NULL_HANDLE;
+  VkPipeline pipeline_ = VK_NULL_HANDLE, blendPipeline_ = VK_NULL_HANDLE, spritePipeline_ = VK_NULL_HANDLE;
+  // The art and the sprite sheets: what's drawn from, and what's uploaded.
+  const TerrainArt* art_ = nullptr;
+  const SpriteSet* sprites_ = nullptr;
+  uint64_t artGeneration_ = 0, spriteGeneration_ = 0;
+  uint64_t uploadedArt_ = UINT64_MAX, uploadedSprites_ = UINT64_MAX;
+  ImageArray albedo_, sheets_;
+  int spriteFeetRow_ = 32;
   // The box light: its texture, what the walks read, and their pipelines.
   VkDescriptorSetLayout drawSetLayout_ = VK_NULL_HANDLE, walkSetLayout_ = VK_NULL_HANDLE;
   VkDescriptorPool pool_ = VK_NULL_HANDLE;
@@ -88,9 +131,11 @@ class TerrainPass {
   VmaAllocation lightMemory_ = VK_NULL_HANDLE;
   VkImageView lightView_ = VK_NULL_HANDLE;
   VkBuffer blockBuffer_ = VK_NULL_HANDLE, cellBuffer_ = VK_NULL_HANDLE, skyBuffer_ = VK_NULL_HANDLE;
-  VkBuffer brickBuffer_ = VK_NULL_HANDLE, gridBuffer_ = VK_NULL_HANDLE;
+  VkBuffer brickBuffer_ = VK_NULL_HANDLE, gridBuffer_ = VK_NULL_HANDLE, solidBuffer_ = VK_NULL_HANDLE;
+  VkBuffer cardBuffer_ = VK_NULL_HANDLE;  // the sprites' shadow cards, updated every frame
+  VmaAllocation cardMemory_ = VK_NULL_HANDLE;
   VmaAllocation blockMemory_ = VK_NULL_HANDLE, cellMemory_ = VK_NULL_HANDLE, skyMemory_ = VK_NULL_HANDLE;
-  VmaAllocation brickMemory_ = VK_NULL_HANDLE, gridMemory_ = VK_NULL_HANDLE;
+  VmaAllocation brickMemory_ = VK_NULL_HANDLE, gridMemory_ = VK_NULL_HANDLE, solidMemory_ = VK_NULL_HANDLE;
   BoxRegion region_;
   std::array<int, 3> atlasBricks_{1, 1, 1};  // bricks along the texture's axes
   uint32_t cellCount_ = 0, brickCount_ = 0;
@@ -99,14 +144,20 @@ class TerrainPass {
   bool lightReady_ = false;  // the texture has been walked at least once
   bool walkSky_ = false, walkSun_ = false;
   uint64_t sunWalks_ = 0;  // since the world was built
+  int walkEveryFrame_ = 0;
   Vec3 walkedSun_{0, -2, 0};
   VkImage depth_ = VK_NULL_HANDLE;
   VmaAllocation depthMemory_ = VK_NULL_HANDLE;
   VkImageView depthView_ = VK_NULL_HANDLE;
   VkFramebuffer framebuffer_ = VK_NULL_HANDLE;
-  VkBuffer vertices_ = VK_NULL_HANDLE, indices_ = VK_NULL_HANDLE;
-  VmaAllocation vertexMemory_ = VK_NULL_HANDLE, indexMemory_ = VK_NULL_HANDLE;
-  uint32_t indexCount_ = 0;
+  VkBuffer vertices_ = VK_NULL_HANDLE, indices_ = VK_NULL_HANDLE, blendBuffer_ = VK_NULL_HANDLE;
+  VmaAllocation vertexMemory_ = VK_NULL_HANDLE, indexMemory_ = VK_NULL_HANDLE, blendMemory_ = VK_NULL_HANDLE;
+  uint32_t indexCount_ = 0, blendCount_ = 0;
+  // The translucent faces, kept to re-sort them, and the view they're sorted for.
+  std::vector<uint32_t> blendIndices_;
+  std::vector<std::array<float, 4>> blendFaces_;  // centre xyz, first index (as a float's bits)
+  std::vector<uint32_t> blendFaceCounts_;
+  Vec3 sortedFor_{0, 0, 0};
   const World* meshedWorld_ = nullptr;
   uint64_t meshedRevision_ = UINT64_MAX;
 };

@@ -44,7 +44,11 @@ class Renderer {
   bool reloadShaders();
   // What the terrain draws this frame: the world (nullptr for none) and the view.
   void setScene(const World* world, const TerrainFrame& frame);
+  // The terrain art and the sprite sheets, with a count that changes on a reload.
+  void setArt(const TerrainArt* art, uint64_t generation) { terrain_.setArt(art, generation); }
+  void setSprites(const SpriteSet* set, uint64_t generation) { terrain_.setSprites(set, generation); }
   std::string boxLightStats() const { return terrain_.boxLightStats(); }
+  void boxLightWalkEveryFrame(int which) { terrain_.setWalkEveryFrame(which); }
 
   void recordOffscreen(VkCommandBuffer cmd, uint32_t frame);
   void recordInPass(VkCommandBuffer cmd, uint32_t frame);

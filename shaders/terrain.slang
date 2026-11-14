@@ -1,17 +1,28 @@
-// --- The terrain (A00//09): Tier C's draw of the blocks, the whiteworld ---
+// --- The terrain: Tier C's draw of the blocks ---
 //
-// Every surface white until the art is in. The light is WebBXB's basic
-// material with its box light (render/boxlight.h, shaders/boxlight.slang):
+// Each face shows its material's art at the texel (render/textures.h), white
+// where there's none. The light is WebBXB's basic material with its box
+// light (render/boxlight.h, shaders/boxlight.slang, lightread.slang):
 //   ambient  the ambient's light, darkened by the voxel AO and by the sky the
-//            boxes in front of the face see (skyFloor where they see none)
-//   sun      the sun's light x N.L, times the boxes' sun: 0 in their shadow
-// both irradiance / pi, as three.js counts them. With the box light off,
-// the sun is unshadowed and the sky open.
+//            cells in front of the face see (skyFloor where they see none)
+//   sun      the sun's light x N.L, times the cells' sun: 0 in their shadow
+// both irradiance / pi, as three.js counts them, on the art's colour. With
+// the box light off, the sun is unshadowed and the sky open.
 //
 // The voxel AO (WebBXB core/voxelao.js): each face carries its four corners'
 // openness, and is blended between them at the texel - 24 a block - so the
 // shading falls in whole texels like everything else. The box light is read
 // at the texel's centre too, filtered over the light cells round it.
+//
+// Two fragment entries: fsMain for solid and cut-out art (a texel under half
+// alpha is discarded), fsBlend for translucent art (its alpha blended).
+//
+// Sprites shadow the sun through cards (render/terrain.h): from the texel's
+// centre toward the sun, each card - upright at the sprite's feet, facing the
+// sun, its frame as the sun sees it - blocks the sun where the ray meets a
+// solid pixel.
+
+#include "lightread.slang"
 
 struct Params {
   float4 row0, row1, row2, row3;  // the view-projection, by row
@@ -20,18 +31,14 @@ struct Params {
 };
 [[vk::push_constant]] ConstantBuffer<Params> params;
 
-// The box light's grid (render/terrain.h): light cells, n a block, and the
-// bricks they're kept in.
-struct LightGrid {
-  float4 origin;    // xyz the light cell coordinate of world 0 (minus), w cells a metre
-  int4 blocks;      // xyz the region in blocks, w n
-  int4 atlas;       // xyz bricks along the texture's axes, w a brick's texels a side (n + 2)
-  float4 atlasInv;  // xyz one over the texture's size in texels
-};
-// The bricks: r the sun, g the sky, b 1 at a surface cell (0 elsewhere).
-[[vk::binding(0, 0)]] Sampler3D<float4> boxLight;
-[[vk::binding(1, 0)]] StructuredBuffer<uint> bricks;  // per block: its brick, or none
-[[vk::binding(2, 0)]] ConstantBuffer<LightGrid> grid;
+// The art: 24 x 24 layers, sRGB (read linear), rows top-down as the PNGs have them.
+[[vk::binding(3, 0)]] Texture2DArray<float4> art;
+// The sprite sheets (sprite.slang has the frame layout) and this frame's shadow
+// cards: [0].x the count, then per card (feet xyz, -) and (layer, column, row, feet's pixel row).
+[[vk::binding(4, 0)]] Texture2DArray<float4> sheets;
+[[vk::binding(5, 0)]] StructuredBuffer<float4> cards;
+static const float kFrame = 32.0;
+static const float kPixelsPerMetre = 16.0;
 
 static const float kPi = 3.14159265;
 static const float kTexels = 24.0;           // a block's texels
@@ -43,6 +50,7 @@ struct VertexIn {
   [[vk::location(0)]] float3 pos : POSITION;
   [[vk::location(1)]] float2 ab : TEXCOORD0;
   [[vk::location(2)]] uint packed : TEXCOORD1;
+  [[vk::location(3)]] uint look : TEXCOORD2;
 };
 
 struct VertexOut {
@@ -50,6 +58,7 @@ struct VertexOut {
   float2 ab : TEXCOORD0;
   nointerpolation uint packed : TEXCOORD1;
   float3 world : TEXCOORD2;
+  nointerpolation uint look : TEXCOORD3;
 };
 
 [shader("vertex")]
@@ -60,6 +69,7 @@ VertexOut vsMain(VertexIn in) {
   out.ab = in.ab;
   out.packed = in.packed;
   out.world = in.pos;
+  out.look = in.look;
   return out;
 }
 
@@ -79,52 +89,74 @@ float3 texelCentre(float3 p, float3 n) {
   return lerp(across, onPlane, axis);
 }
 
-// A world point as light cell coordinates: cell centres on whole numbers.
-float3 cellAt(float3 q) { return q * grid.origin.w - grid.origin.xyz; }
-
-// The light at cell coordinates u, filtered: from the brick of the block
-// holding u, whose border has the neighbours' cells; 0 where there's none.
-float4 lightAt(float3 u) {
-  const int n = grid.blocks.w;
-  const int3 b = int3(floor((u + 0.5) / float(n)));
-  if (b.x < 0 || b.y < 0 || b.z < 0 || b.x >= grid.blocks.x || b.y >= grid.blocks.y || b.z >= grid.blocks.z) {
-    return float4(0.0, 0.0, 0.0, 0.0);
+// The art's pixel (column, row from the top) for texel t of face d, laid out
+// as WebBXB's blockFaceTSL lays it: sides upright, seen from outside; a top's
+// first row to the north (-z). t: the texel along the face's tangent axes
+// (terrain_mesh.h: x faces y then z, y faces x then z, z faces x then y).
+int2 artPixel(int2 t, uint d) {
+  const int last = int(kTexels) - 1;
+  switch (d) {
+    case 0: return int2(last - t.y, last - t.x);  // +x
+    case 1: return int2(t.y, last - t.x);         // -x
+    case 2: return int2(t.x, t.y);                // +y
+    case 3: return int2(t.x, last - t.y);         // -y
+    case 4: return int2(t.x, last - t.y);         // +z
+    default: return int2(last - t.x, last - t.y); // -z
   }
-  const uint k = bricks[(b.z * grid.blocks.y + b.y) * grid.blocks.x + b.x];
-  if (k == 0xFFFFFFFFu) return float4(0.0, 0.0, 0.0, 0.0);
-  const uint X = uint(grid.atlas.x), Y = uint(grid.atlas.y);
-  const float3 origin = float3(uint3(k % X, (k / X) % Y, k / (X * Y))) * float(grid.atlas.w);
-  return boxLight.SampleLevel((origin + u - float3(b * n) + 1.5) * grid.atlasInv.xyz, 0.0);
 }
 
-// The sun and sky at the face (WebBXB gpu/boxlight.js boxLightAtTSL): read in
-// the layer of cells in front of it, at their centres along n, and divided by
-// how much of the blend was surface cells. Where none were (a slope's plane
-// over a step), a cell further out. Off the region: unshadowed and open.
-float2 boxLightAt(float3 p, float3 n) {
-  const float cell = 1.0 / grid.origin.w;
-  const float3 u = cellAt(p + n * (cell * 0.5));
-  float4 a = lightAt(u);
-  if (a.b < 0.01) a = lightAt(cellAt(p + n * (cell * 1.5)));
-  const float3 last = float3(grid.blocks.xyz * grid.blocks.w) - 0.5;
-  if (any(u < -0.5) || any(u > last)) return float2(1.0, 1.0);
-  const float k = min(a.b * 100.0, 1.0) / max(a.b, 1e-3);
-  return a.rg * k;
+// How much sun reaches p past the sprites' cards: 0 or 1.
+float spriteSun(float3 p) {
+  const float3 L = params.sun.xyz;
+  const float flat = length(L.xz);
+  if (flat < 1e-3) return 1.0;  // straight overhead, a card has no shadow
+  const float3 toward = float3(L.x, 0.0, L.z) / flat;  // each card's face, toward the sun
+  const float3 right = float3(toward.z, 0.0, -toward.x);
+  const float size = kFrame / kPixelsPerMetre;
+  const int count = int(cards[0].x);
+  for (int i = 0; i < count; ++i) {
+    const float3 feet = cards[1 + 2 * i].xyz;
+    const float4 frame = cards[2 + 2 * i];
+    const float t = dot(feet - p, toward) / dot(L, toward);
+    if (t <= 0.0) continue;
+    const float3 hit = p + L * t;
+    const float u = dot(hit - feet, right) / size + 0.5;
+    const float v = (hit.y - feet.y) / size + (kFrame - frame.w) / kFrame;  // up from the frame's bottom
+    if (u < 0.0 || u >= 1.0 || v < 0.0 || v >= 1.0) continue;
+    const int2 pixel = int2(floor(float2(u, 1.0 - v) * kFrame));
+    const int2 at = int2(int(frame.y), int(frame.z)) * int(kFrame) + clamp(pixel, 0, int(kFrame) - 1);
+    if (sheets.Load(int4(at, int(frame.x), 0)).a >= 0.5) return 0.0;
+  }
+  return 1.0;
 }
 
-[shader("fragment")]
-float4 fsMain(VertexOut in) : SV_Target {
+// The face lit: its art's colour (alpha in a) under the light.
+float4 shade(VertexOut in) {
   const float3 n = normalize(float3(snorm8(in.packed), snorm8(in.packed >> 8), snorm8(in.packed >> 16)));
+  const int2 texel = int2(floor(clamp(in.ab, 0.0, 0.99999) * kTexels));
+  const float4 albedo = art.Load(int4(artPixel(texel, (in.look >> 12) & 7u), int(in.look & 0xFFFu), 0));
   // The corners' openness, in thirds, and the blend at this texel's centre.
   const float c00 = float((in.packed >> 24) & 3) / 3.0, c10 = float((in.packed >> 26) & 3) / 3.0;
   const float c01 = float((in.packed >> 28) & 3) / 3.0, c11 = float((in.packed >> 30) & 3) / 3.0;
-  const float2 t = (floor(clamp(in.ab, 0.0, 0.99999) * kTexels) + 0.5) / kTexels;
+  const float2 t = (float2(texel) + 0.5) / kTexels;
   const float open = lerp(lerp(c00, c10, t.x), lerp(c01, c11, t.x), t.y);
   const float ao = kAOMin + (1.0 - kAOMin) * open;
 
   const float2 lit = params.light.z > 0.5 ? boxLightAt(texelCentre(in.world, n), n) : float2(1.0, 1.0);
-  const float3 albedo = float3(1.0, 1.0, 1.0);
   const float ambient = params.light.x * ao * kAmbientDiffuse * lerp(params.light.y, 1.0, lit.y);
-  const float sun = params.sun.w * lit.x * max(dot(n, params.sun.xyz), 0.0);
-  return float4(albedo * (ambient + sun) / kPi, 1.0);
+  float sun = params.sun.w * lit.x * max(dot(n, params.sun.xyz), 0.0);
+  if (sun > 0.0) sun *= spriteSun(texelCentre(in.world, n) + n * 0.01);
+  return float4(albedo.rgb * (ambient + sun) / kPi, albedo.a);
+}
+
+[shader("fragment")]
+float4 fsMain(VertexOut in) : SV_Target {
+  const float4 c = shade(in);
+  if (c.a < 0.5) discard;
+  return float4(c.rgb, 1.0);
+}
+
+[shader("fragment")]
+float4 fsBlend(VertexOut in) : SV_Target {
+  return shade(in);
 }

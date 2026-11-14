@@ -11,6 +11,8 @@ struct Material {
   std::string name;
   bool glass = false;
   bool nature = false;
+  bool seeThrough = false;    // from its art
+  bool translucent = false;
 };
 
 struct Table {
@@ -72,6 +74,30 @@ bool isGlassMaterial(MaterialId id) {
 bool isNatureMaterial(MaterialId id) {
   const Material* m = find(id);
   return m && m->nature;
+}
+
+void setMaterialSeeThrough(MaterialId id, bool seeThrough, bool translucent) {
+  Table& t = table();
+  std::scoped_lock guard(t.lock);
+  if (id >= t.list.size()) return;
+  t.list[id].seeThrough = seeThrough;
+  t.list[id].translucent = translucent;
+}
+
+void clearMaterialLooks() {
+  Table& t = table();
+  std::scoped_lock guard(t.lock);
+  for (Material& m : t.list) m.seeThrough = m.translucent = false;
+}
+
+bool isSeeThroughMaterial(MaterialId id) {
+  const Material* m = find(id);
+  return m && m->seeThrough;
+}
+
+bool isTranslucentMaterial(MaterialId id) {
+  const Material* m = find(id);
+  return m && m->translucent;
 }
 
 }  // namespace bxbe

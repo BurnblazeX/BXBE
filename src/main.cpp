@@ -19,6 +19,7 @@
 #include <SDL3/SDL_vulkan.h>
 
 #include <array>
+#include <algorithm>
 #include <charconv>
 #include <chrono>
 #include <deque>
@@ -44,11 +45,15 @@
 #include "engine/renderer.h"
 #include "engine/render/camera.h"
 #include "engine/render/sky.h"
+#include "engine/render/sprites.h"
+#include "engine/render/textures.h"
 #include "engine/sim/clock.h"
 #include "engine/store.h"
 #include "engine/swapchain.h"
 #include "engine/tier.h"
 #include "engine/world/world.h"
+#include "engine/world/character.h"
+#include "engine/world/ground.h"
 #include "engine/world/movement.h"
 #include "engine/world/world_commands.h"
 #include "version.h"
@@ -71,6 +76,7 @@ struct Args {
   bool renderdoc = false;
   std::optional<Tier> tier;
   std::optional<std::string_view> store;
+  std::optional<std::string_view> assets;  // the art's folder, in place of the usual one
 #ifdef NDEBUG
   bool validation = false;
 #else
@@ -129,6 +135,12 @@ std::optional<Args> parseArgs(int argc, char** argv) {
       a.store = value();
       if (!a.store) {
         log::error("--store takes a directory");
+        return std::nullopt;
+      }
+    } else if (arg == "--assets") {
+      a.assets = value();
+      if (!a.assets) {
+        log::error("--assets takes a directory");
         return std::nullopt;
       }
     } else if (arg == "--validation") {
@@ -233,6 +245,9 @@ int run(const Args& args, const Store& store) {
     const char* base = SDL_GetBasePath();
     addWorldCommands(console, world, {store.dir() / "levels", utf8Path(base ? base : "") / "levels"});
   }
+  // The zone loaded at start, before the command line's + lines (which can
+  // load another); empty for none.
+  Cvar& startZone = cvars.addString("start_zone", "dev_level", "the zone loaded at start (empty: none)");
   // Game time (sim/clock.h): 60 Hz ticks, and the world clock's hour. The day
   // cycle starts stopped, as WebBXB's does. Headless, each frame is one tick
   // (times timescale), so a run comes out the same every time.
@@ -240,12 +255,20 @@ int run(const Args& args, const Store& store) {
   // that loads puts its pivot on the zone's start.
   CameraRig rig;
   uint64_t rigLoads = 0;
+  // The player's character (world/character.h): spawned on a zone's start
+  // once there are sprites for it, walked by WASD, followed by the camera.
+  // Free cam flies the pivot instead.
+  constexpr EntityId kPlayerId = 1;
+  Character player;
+  bool hasPlayer = false;
+  bool freeCam = false;
   auto standRig = [&](int x, int z) {
     const auto y = columnTop(world, x, z);
     rig.pivot = y ? standPosition(world, {x, *y, z}) : Vec3{x * kBlockMetres, 0, z * kBlockMetres};
+    if (y && hasPlayer) spawnCharacter(world, player, {x, *y, z}, kPlayerId);
   };
   console.addCommand("cam", "cam [turn <quarters> | at <x> <z>]",
-                     "the camera: where it looks, or turn it (Q/E) or stand its pivot on a column, settled at once",
+                     "the camera: where it looks, or turn it (Q/E) or stand its pivot (and the player) on a column, settled at once",
                      [&](const CommandArgs& a, CommandOutput& out) {
                        int v[2] = {};
                        auto num = [](const std::string& s, int* r) {
@@ -297,6 +320,114 @@ int run(const Args& args, const Store& store) {
   Cvar& devuiTheme = cvars.addEnum("devui_theme", "faded", {"faded", "dark"},
                                    "the dev UI's look: faded grey-blue, or ImGui's dark");
   devuiTheme.onChange([&](Cvar& c) { devui.setTheme(c.getString() == "faded"); });
+
+  // The art (render/textures.h, render/sprites.h): the terrain textures and
+  // the player's sprite sheets, from --assets, else the source tree's assets
+  // (dev builds), else the folder next to the program. Watched while
+  // asset_watch is on, so a saved texture shows at once.
+  const std::filesystem::path assetsDir = [&] {
+    if (args.assets) return utf8Path(*args.assets);
+#ifdef BXBE_ASSETS_SOURCE_DIR
+    std::error_code ec;
+    if (std::filesystem::exists(BXBE_ASSETS_SOURCE_DIR, ec)) return std::filesystem::path(BXBE_ASSETS_SOURCE_DIR);
+#endif
+    const char* base = SDL_GetBasePath();
+    return utf8Path(base ? base : "") / "assets";
+  }();
+  const std::filesystem::path terrainDir = assetsDir / "textures" / "terrain";
+  const std::filesystem::path charactersDir = assetsDir / "sprites" / "character";
+  TerrainArt art;
+  SpriteSet playerSprites;
+  uint64_t artGeneration = 0, spriteGeneration = 0;
+  std::string terrainStamp, spriteStamp;
+  auto playerDir = [&]() -> std::filesystem::path {
+    std::error_code ec;
+    if (std::filesystem::is_directory(charactersDir / "Bob", ec)) return charactersDir / "Bob";
+    std::vector<std::filesystem::path> dirs;
+    for (const auto& e : std::filesystem::directory_iterator(charactersDir, ec)) {
+      if (e.is_directory()) dirs.push_back(e.path());
+    }
+    std::sort(dirs.begin(), dirs.end());
+    return dirs.empty() ? std::filesystem::path{} : dirs.front();
+  };
+  auto loadArt = [&] {
+    art = loadTerrainArt(terrainDir);
+    applyLooks(art);
+    terrainStamp = folderStamp(terrainDir);
+    for (const std::string& p : art.problems) log::warn("textures: {}", p);
+    log::info("textures: {} layers from {}", art.layers - 1, terrainDir.string());
+    renderer.setArt(&art, ++artGeneration);
+  };
+  auto loadSprites = [&] {
+    const auto dir = playerDir();
+    playerSprites = dir.empty() ? SpriteSet{} : loadSpriteSet(dir);
+    spriteStamp = dir.empty() ? std::string{} : bxbe::spriteStamp(dir);
+    for (const std::string& p : playerSprites.problems) log::warn("sprites: {}", p);
+    if (!playerSprites.empty()) {
+      log::info("sprites: {}, {} animations, feet at row {}", playerSprites.name, playerSprites.anims.size(),
+                playerSprites.feetRow);
+    }
+    renderer.setSprites(&playerSprites, ++spriteGeneration);
+  };
+  loadArt();
+  loadSprites();
+  Cvar& assetWatch = cvars.addBool("asset_watch", kDevBuild, "reload textures and sprites as their files change");
+  Cvar& spriteFps = cvars.addFloat("sprite_fps", 8, 1, 30,
+                                   "frames a second of sprite animations that animations.json (or the built-in idle's 2) doesn't set");
+  console.addCommand("textures", "textures [reload]", "the terrain art: which materials have textures, and their looks",
+                     [&](const CommandArgs& a, CommandOutput& out) {
+                       if (a.size() == 2 && a[1] == "reload") {
+                         loadArt();
+                         loadSprites();
+                       } else if (a.size() != 1) {
+                         return out.fail("usage: textures [reload]");
+                       }
+                       out.print(std::format("{} layers from {}", art.layers - 1, terrainDir.string()));
+                       for (size_t id = 0; id < art.materials.size(); ++id) {
+                         const MaterialArt& m = art.materials[id];
+                         if (!m.side) continue;
+                         const char* look = m.look == Look::Opaque ? "opaque" : m.look == Look::Cutout ? "cut out" : "translucent";
+                         out.print(std::format("  {}: {}{}{}", materialName(static_cast<MaterialId>(id)), look,
+                                               m.top != m.side ? ", own top" : "", m.bottom != m.side ? ", own bottom" : ""));
+                       }
+                       for (const std::string& p : art.problems) out.print("  left out: " + p);
+                     });
+  // Keys held for a number of frames, for tests: hold d 30.
+  WalkKeys heldKeys;
+  long long heldFrames = 0;
+  console.addCommand("hold", "hold <wasd keys> <frames>", "holds the movement keys for that many frames (tests)",
+                     [&](const CommandArgs& a, CommandOutput& out) {
+                       long long frames = 0;
+                       if (a.size() != 3 || std::from_chars(a[2].data(), a[2].data() + a[2].size(), frames).ec != std::errc{} ||
+                           a[1].find_first_not_of("wasd") != std::string::npos) {
+                         return out.fail("usage: hold <wasd keys> <frames>");
+                       }
+                       heldKeys = {a[1].find('w') != std::string::npos, a[1].find('a') != std::string::npos,
+                                   a[1].find('s') != std::string::npos, a[1].find('d') != std::string::npos};
+                       heldFrames = frames;
+                     });
+  console.addCommand("freecam", "freecam [0|1]", "fly the camera (WASD) instead of walking the player",
+                     [&](const CommandArgs& a, CommandOutput& out) {
+                       if (a.size() > 2) return out.fail("usage: freecam [0|1]");
+                       freeCam = a.size() == 2 ? a[1] != "0" : !freeCam;
+                       out.print(freeCam ? "free cam" : "following the player");
+                     });
+  static constexpr const char* kFacingNames[4] = {"N", "E", "S", "W"};
+  console.addCommand("char", "char", "the player: where it stands, its facing and animation",
+                     [&](const CommandArgs&, CommandOutput& out) {
+                       if (!hasPlayer) return out.fail(playerSprites.empty() ? "no sprites for a player" : "no zone loaded");
+                       const Walker& w = player.walker;
+                       out.print(std::format("{} at {:.2f} {:.2f} {:.2f} on cell {} {} {}, facing {}, {} ({:.2f} s)",
+                                             playerSprites.name, w.position.x, w.position.y, w.position.z, w.at.x, w.at.y,
+                                             w.at.z, kFacingNames[player.facing], player.moving ? "walking" : "standing",
+                                             player.animTime));
+                       if (const SpriteAnim* anim = playerSprites.anim(player.moving ? "walk" : "idle")) {
+                         const double fps = anim->fps > 0 ? anim->fps : spriteFps.getFloat();
+                         out.print(std::format("  {}: frame {} of {}, {} fps", anim->name,
+                                               animFrame(player.animTime, fps, anim->frames, anim->name == "walk"),
+                                               anim->frames, fps));
+                       }
+                     });
 
   const std::filesystem::path configFile = store.dir() / "config.cfg";
   if (std::filesystem::exists(configFile)) console.execFile(configFile);
@@ -420,6 +551,14 @@ int run(const Args& args, const Store& store) {
                      [&](const CommandArgs& a, CommandOutput& out) {
                        if (a.size() != 1) return out.fail("usage: boxlight_stats");
                        out.print(renderer.boxLightStats());
+                     });
+  console.addCommand("boxlight_bench", "boxlight_bench off|sun|sky",
+                     "walks the box light's sun (or sky and sun) every frame, so gpuprofile's terrain time includes them",
+                     [&](const CommandArgs& a, CommandOutput& out) {
+                       const int which = a.size() != 2 ? -1 : a[1] == "off" ? 0 : a[1] == "sun" ? 1 : a[1] == "sky" ? 2 : -1;
+                       if (which < 0) return out.fail("usage: boxlight_bench off|sun|sky");
+                       renderer.boxLightWalkEveryFrame(which);
+                       out.print(std::format("box light: walking {}", a[1] == "off" ? "when needed" : a[1] + " every frame"));
                      });
   console.addCommand("tiers", "tiers", "lists the tiers this device can run", [&](const CommandArgs&, CommandOutput& out) {
     for (Tier t : {Tier::C, Tier::B, Tier::A}) {
@@ -586,6 +725,7 @@ int run(const Args& args, const Store& store) {
                        }
                      });
 
+  if (!startZone.getString().empty()) console.exec("load " + quoteForConsole(startZone.getString()));
   for (const std::string& line : args.consoleLines) console.exec(line);
 
   // The control channel starts after the command line, so +set control_port works.
@@ -720,27 +860,69 @@ int run(const Args& args, const Store& store) {
     }
     // The view: the camera (flown by WASD while no text field has the keys)
     // and the sun from the world clock's hour.
+    // The art again if a file changed (twice a second).
+    if (assetWatch.getBool() && drawn % 30 == 0) {
+      if (folderStamp(terrainDir) != terrainStamp) loadArt();
+      const auto dir = playerDir();
+      if ((dir.empty() ? std::string{} : bxbe::spriteStamp(dir)) != spriteStamp) loadSprites();
+    }
     if (world.loads() != rigLoads) {
       rigLoads = world.loads();
+      hasPlayer = false;
       if (const Spawn* start = world.spawn()) {
-        rig.pivot = standPosition(world, {start->at[0], start->at[1], start->at[2]});
+        const Cell at{start->at[0], start->at[1], start->at[2]};
+        rig.pivot = standPosition(world, at);
+        if (!playerSprites.empty()) {
+          spawnCharacter(world, player, at, kPlayerId);
+          hasPlayer = true;
+        }
       } else if (world.bounds) {
         standRig(((*world.bounds)[0] + (*world.bounds)[1]) / 2, ((*world.bounds)[2] + (*world.bounds)[3]) / 2);
       }
       rig.settle();
     }
-    CameraKeys camKeys;
+    WalkKeys keys = heldFrames > 0 ? heldKeys : WalkKeys{};
+    if (heldFrames > 0) --heldFrames;
     if (windowed && !devui.wantsKeyboard()) {
-      const bool* keys = SDL_GetKeyboardState(nullptr);
-      camKeys = {keys[SDL_SCANCODE_W], keys[SDL_SCANCODE_A], keys[SDL_SCANCODE_S], keys[SDL_SCANCODE_D]};
+      const bool* k = SDL_GetKeyboardState(nullptr);
+      keys.w = keys.w || k[SDL_SCANCODE_W];
+      keys.a = keys.a || k[SDL_SCANCODE_A];
+      keys.s = keys.s || k[SDL_SCANCODE_S];
+      keys.d = keys.d || k[SDL_SCANCODE_D];
     }
-    rig.update(std::min(frameSeconds, 0.1), camKeys);
+    const double dt = std::min(frameSeconds, 0.1);
+    const bool following = hasPlayer && !freeCam;
+    if (following) {
+      updateCharacter(world, player, keys, rig.settledHeading(), dt);
+      rig.pivot = player.walker.position;
+    }
+    rig.update(dt, following ? CameraKeys{} : CameraKeys{keys.w, keys.a, keys.s, keys.d});
     {
       const auto [w, h] = targetSize();
       TerrainFrame view;
       view.viewProjection = rig.viewProjection(h ? static_cast<double>(w) / h : 1.0);
+      const double settled = rig.settledHeading(), pitch = CameraRig::framing(rig.mode).pitch;
+      view.forward = Vec3{-std::sin(settled) * std::cos(pitch), -std::sin(pitch), -std::cos(settled) * std::cos(pitch)};
+      view.heading = rig.heading;
       view.sunDir = sunForHour(worldClock.hour(ticks.alpha()));
       view.sun = 1.2 * sunAboveHorizon(view.sunDir);
+      // The quarter the sun looks from, as a camera turn: its shadow cards show that row.
+      const int sunTurn = static_cast<int>(std::lround(std::atan2(view.sunDir.x, view.sunDir.z) / (std::numbers::pi / 2)));
+      if (hasPlayer) {
+        const SpriteAnim* anim = playerSprites.anim(player.moving ? "walk" : "idle");
+        if (!anim) anim = playerSprites.anim("walk");
+        if (!anim && !playerSprites.anims.empty()) anim = &playerSprites.anims.front();
+        if (anim) {
+          SpriteDraw s;
+          s.feet = player.walker.position;
+          s.layer = anim->layer;
+          const double fps = anim->fps > 0 ? anim->fps : spriteFps.getFloat();
+          s.column = animFrame(player.animTime, fps, anim->frames, anim->name == "walk");
+          s.row = anim->rows >= 4 ? lpcRow(player.facing, rig.rotationStep) : 0;
+          s.shadowRow = anim->rows >= 4 ? lpcRow(player.facing, sunTurn) : 0;
+          view.sprites.push_back(s);
+        }
+      }
       renderer.setScene(&world, view);
     }
     renderer.update(shaderWatch.getBool());

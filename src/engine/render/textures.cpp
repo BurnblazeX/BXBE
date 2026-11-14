@@ -1,0 +1,160 @@
+#include "engine/render/textures.h"
+
+#include <stb_image.h>
+#include <stb_image_write.h>
+
+#include <algorithm>
+#include <cstring>
+#include <format>
+#include <fstream>
+#include <iterator>
+#include <map>
+
+namespace bxbe {
+namespace {
+
+constexpr size_t kLayerBytes = static_cast<size_t>(kTextureTexels) * kTextureTexels * 4;
+
+std::string utf8(const std::filesystem::path& p) {
+  const std::u8string s = p.u8string();
+  return std::string(s.begin(), s.end());
+}
+
+}  // namespace
+
+bool readPng(const std::filesystem::path& file, std::vector<uint8_t>* rgba, int* width, int* height) {
+  std::ifstream in(file, std::ios::binary);
+  if (!in) return false;
+  const std::vector<unsigned char> bytes{std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>()};
+  int w = 0, h = 0, channels = 0;
+  stbi_uc* pixels = stbi_load_from_memory(bytes.data(), static_cast<int>(bytes.size()), &w, &h, &channels, 4);
+  if (!pixels) return false;
+  rgba->assign(pixels, pixels + static_cast<size_t>(w) * h * 4);
+  stbi_image_free(pixels);
+  *width = w;
+  *height = h;
+  return true;
+}
+
+bool writePng(const std::filesystem::path& file, const uint8_t* rgba, int width, int height) {
+  std::vector<uint8_t> bytes;
+  const auto put = [](void* to, void* data, int size) {
+    auto* v = static_cast<std::vector<uint8_t>*>(to);
+    v->insert(v->end(), static_cast<uint8_t*>(data), static_cast<uint8_t*>(data) + size);
+  };
+  if (!stbi_write_png_to_func(put, &bytes, width, height, 4, rgba, width * 4)) return false;
+  std::ofstream out(file, std::ios::binary);
+  out.write(reinterpret_cast<const char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
+  return static_cast<bool>(out);
+}
+
+Look classifyAlpha(const uint8_t* rgba, size_t texels) {
+  bool clear = false;
+  for (size_t i = 0; i < texels; ++i) {
+    const uint8_t a = rgba[i * 4 + 3];
+    if (a >= 240) continue;
+    if (a >= 16) return Look::Translucent;
+    clear = true;
+  }
+  return clear ? Look::Cutout : Look::Opaque;
+}
+
+const MaterialArt& TerrainArt::of(MaterialId id) const {
+  static const MaterialArt white;
+  return id < materials.size() ? materials[id] : white;
+}
+
+uint16_t TerrainArt::layerFor(MaterialId id, int d) const {
+  const MaterialArt& m = of(id);
+  return d == 2 ? m.top : d == 3 ? m.bottom : m.side;
+}
+
+TerrainArt loadTerrainArt(const std::filesystem::path& dir) {
+  TerrainArt art;
+  art.rgba.assign(kLayerBytes, 255);  // layer 0: white
+  std::error_code ec;
+  if (!std::filesystem::is_directory(dir, ec)) return art;
+  // By material, its files by face: "" the sides, "_top", "_bottom". Sorted,
+  // so the layers come out the same every time.
+  std::map<std::string, std::map<std::string, std::filesystem::path>> found;
+  for (const auto& e : std::filesystem::directory_iterator(dir, ec)) {
+    if (!e.is_regular_file() || e.path().extension() != ".png") continue;
+    std::string stem = utf8(e.path().stem());
+    std::string face;
+    for (const char* suffix : {"_top", "_bottom"}) {
+      if (stem.size() > std::strlen(suffix) && stem.ends_with(suffix)) {
+        face = suffix;
+        stem.resize(stem.size() - face.size());
+      }
+    }
+    // Other suffixes (_a, _n, _s, slope planes) aren't read yet.
+    if (stem.find('_') != std::string::npos) continue;
+    found[stem][face] = e.path();
+  }
+  auto layerOf = [&](const std::filesystem::path& file, Look* look) -> int {
+    std::vector<uint8_t> px;
+    int w = 0, h = 0;
+    if (!readPng(file, &px, &w, &h)) {
+      art.problems.push_back(std::format("{}: not a PNG it can read", utf8(file.filename())));
+      return -1;
+    }
+    if (w != kTextureTexels || h != kTextureTexels) {
+      art.problems.push_back(std::format("{}: {} x {}, not {} x {}", utf8(file.filename()), w, h, kTextureTexels,
+                                         kTextureTexels));
+      return -1;
+    }
+    const Look l = classifyAlpha(px.data(), px.size() / 4);
+    *look = std::max(*look, l);
+    art.rgba.insert(art.rgba.end(), px.begin(), px.end());
+    return art.layers++;
+  };
+  for (const auto& [name, faces] : found) {
+    MaterialArt m;
+    Look look = Look::Opaque;
+    const auto side = faces.find("");
+    const int sideLayer = side != faces.end() ? layerOf(side->second, &look) : -1;
+    if (sideLayer < 0) {
+      if (side == faces.end()) art.problems.push_back(std::format("{}_top/_bottom without {}.png", name, name));
+      continue;
+    }
+    m.side = m.top = m.bottom = static_cast<uint16_t>(sideLayer);
+    for (const auto& [face, file] : faces) {
+      if (face.empty()) continue;
+      const int l = layerOf(file, &look);
+      if (l < 0) continue;
+      (face == "_top" ? m.top : m.bottom) = static_cast<uint16_t>(l);
+    }
+    m.look = look;
+    const MaterialId id = materialId(name);
+    if (art.materials.size() <= id) art.materials.resize(id + 1);
+    art.materials[id] = m;
+  }
+  return art;
+}
+
+void applyLooks(const TerrainArt& art) {
+  clearMaterialLooks();
+  for (size_t id = 0; id < art.materials.size(); ++id) {
+    const Look l = art.materials[id].look;
+    if (l != Look::Opaque) setMaterialSeeThrough(static_cast<MaterialId>(id), true, l == Look::Translucent);
+  }
+}
+
+std::string folderStamp(const std::filesystem::path& dir) {
+  std::error_code ec;
+  if (!std::filesystem::is_directory(dir, ec)) return {};
+  std::vector<std::string> lines;
+  for (auto it = std::filesystem::recursive_directory_iterator(dir, ec); !ec && it != std::filesystem::end(it);
+       it.increment(ec)) {
+    if (!it->is_regular_file(ec)) continue;
+    const auto size = it->file_size(ec);
+    const auto time = it->last_write_time(ec).time_since_epoch().count();
+    lines.push_back(std::format("{}|{}|{}", utf8(it->path()), size, time));
+  }
+  std::sort(lines.begin(), lines.end());
+  std::string out;
+  for (const std::string& l : lines) out += l + "\n";
+  return out;
+}
+
+}  // namespace bxbe

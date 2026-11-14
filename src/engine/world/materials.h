@@ -30,4 +30,12 @@ size_t materialCount();
 bool isGlassMaterial(MaterialId id);
 bool isNatureMaterial(MaterialId id);
 
+// From the material's art (render/textures.h applyLooks), false until it's
+// read: a see-through one (cut out or translucent) hides nothing behind it
+// (faces.h); a translucent one lets light through as glass does.
+void setMaterialSeeThrough(MaterialId id, bool seeThrough, bool translucent);
+void clearMaterialLooks();
+bool isSeeThroughMaterial(MaterialId id);
+bool isTranslucentMaterial(MaterialId id);
+
 }  // namespace bxbe

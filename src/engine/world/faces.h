@@ -12,7 +12,8 @@
 // What a block draws is its parts' boxes, but a slope its span (the box its
 // plane is drawn over): drawnBoxes. Glass hides nothing (it's seen through);
 // a slope hides only with its floor (its sides are a profile, its top a
-// plane, which is never buried).
+// plane, which is never buried). Nor does a material whose art is see-through
+// (cut out or translucent, render/textures.h).
 //
 // Faces are bits d: +x, -x, +y, -y, +z, -z; set = drawn.
 #include <functional>

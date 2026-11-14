@@ -93,7 +93,7 @@ BoxMasks buildBoxMasks(const BoxRegion& region, const World& world) {
         uint32_t* glass = &m.glass[static_cast<size_t>(region.block(l[0], l[1], l[2])) * w];
         // Most blocks are whole and opaque: every cell solid.
         const bool whole = block.count == 1 && block.first().shape == Shape::Full;
-        if (whole && !isGlassMaterial(block.first().material)) {
+        if (whole && !isGlassMaterial(block.first().material) && !isTranslucentMaterial(block.first().material)) {
           for (int b = 0; b < n * n * n; ++b) setBit(solid, b);
           return;
         }
@@ -110,7 +110,8 @@ BoxMasks buildBoxMasks(const BoxRegion& region, const World& world) {
               if (!isSolidAt(world, wx, wy + lift, wz)) continue;
               const Part* part = partAt(world, wx, wy, wz);
               const MaterialId id = part ? part->material : block.first().material;
-              setBit(isGlassMaterial(id) ? glass : solid, cellBit(n, i, j, k));
+              const bool passes = isGlassMaterial(id) || isTranslucentMaterial(id);
+              setBit(passes ? glass : solid, cellBit(n, i, j, k));
             }
           }
         }
@@ -221,6 +222,74 @@ double boxRay(const BoxRegion& region, const BoxMasks& masks, const std::array<i
     if (t >= maxT || y >= top) break;
     if (x < 0 || y < 0 || z < 0 || x >= d[0] || y >= d[1] || z >= d[2]) break;
     if (boxKind(region, masks, x, y, z) == 1) return 0;
+  }
+  return 1;
+}
+
+std::vector<uint32_t> blockSolidBits(const BoxRegion& region, const BoxMasks& masks) {
+  const int w = region.words();
+  std::vector<uint32_t> bits((region.blocks() + 31) / 32, 0);
+  for (int b = 0; b < region.blocks(); ++b) {
+    for (int i = 0; i < w; ++i) {
+      if (masks.solid[static_cast<size_t>(b) * w + i]) {
+        bits[b >> 5] |= 1u << (b & 31);
+        break;
+      }
+    }
+  }
+  return bits;
+}
+
+double boxRaySkipping(const BoxRegion& region, const BoxMasks& masks, const std::vector<uint32_t>& solidBlocks,
+                      const std::array<int, 3>& c, const Vec3& dir, double maxT, int top) {
+  const int n = region.n;
+  int p[3] = {c[0], c[1], c[2]};
+  const double v[3] = {dir.x, dir.y, dir.z};
+  int s[3];
+  double td[3], tm[3];
+  for (int a = 0; a < 3; ++a) {
+    s[a] = v[a] > 0 ? 1 : v[a] < 0 ? -1 : 0;
+    td[a] = std::abs(v[a]) > 1e-6 ? 1 / std::abs(v[a]) : 1e30;
+    tm[a] = td[a] * 0.5;
+  }
+  const auto& d = region.dims;
+  const int steps = d[0] + d[1] + d[2] + 3;
+  for (int i = 0; i < steps; ++i) {
+    double t;
+    const int b[3] = {p[0] / n, p[1] / n, p[2] / n};
+    const int block = region.block(b[0], b[1], b[2]);
+    if (!((solidBlocks[block >> 5] >> (block & 31)) & 1)) {
+      // Empty: out through the face it leaves by first. A cell boundary
+      // along a is crossed at tm0 + k td (tm0 = td / 2, from c's centre).
+      int m = 0;
+      double exit[3];
+      for (int a = 0; a < 3; ++a) {
+        const double face = s[a] > 0 ? b[a] * n + n - 0.5 : b[a] * n - 0.5;
+        exit[a] = s[a] ? std::abs(face - c[a]) * td[a] : 1e30;
+        if (exit[a] < exit[m]) m = a;
+      }
+      t = exit[m];
+      for (int a = 0; a < 3; ++a) {
+        if (!s[a]) continue;
+        if (a == m) {
+          p[a] = s[a] > 0 ? b[a] * n + n : b[a] * n - 1;
+        } else {
+          // The boundaries crossed before t: the ray is still in this block.
+          const int k = t > td[a] * 0.5 ? static_cast<int>(std::ceil((t - td[a] * 0.5) / td[a])) : 0;
+          p[a] = std::clamp(c[a] + s[a] * k, b[a] * n, b[a] * n + n - 1);
+        }
+        tm[a] = td[a] * 0.5 + std::abs(p[a] - c[a]) * td[a];
+      }
+    } else if (tm[0] <= tm[1] && tm[0] <= tm[2]) {
+      t = tm[0], p[0] += s[0], tm[0] += td[0];
+    } else if (tm[1] <= tm[2]) {
+      t = tm[1], p[1] += s[1], tm[1] += td[1];
+    } else {
+      t = tm[2], p[2] += s[2], tm[2] += td[2];
+    }
+    if (t >= maxT || p[1] >= top) break;
+    if (p[0] < 0 || p[1] < 0 || p[2] < 0 || p[0] >= d[0] || p[1] >= d[1] || p[2] >= d[2]) break;
+    if (boxKind(region, masks, p[0], p[1], p[2]) == 1) return 0;
   }
   return 1;
 }

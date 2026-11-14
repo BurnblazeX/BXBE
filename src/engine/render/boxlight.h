@@ -102,9 +102,21 @@ BoxBricks buildBoxBricks(const BoxRegion& region, const BoxCells& cells);
 
 // The walk from local cell c's centre along dir (unit): 1 if it gets
 // through, 0 at anything solid. It ends maxT cells along, at y = top, or at
-// the region's edge. The GPU's walk is this, line for line.
+// the region's edge. WebBXB's walk, and the reference for the one below.
 double boxRay(const BoxRegion& region, const BoxMasks& masks, const std::array<int, 3>& c, const Vec3& dir,
               double maxT, int top);
+
+// One bit a block (blocks in order, 32 to a u32): set where it has a solid
+// cell. A walk crosses a block without one in a single step.
+std::vector<uint32_t> blockSolidBits(const BoxRegion& region, const BoxMasks& masks);
+// boxRay, skipping blocks with no solid cell: in one, it jumps to where the
+// ray leaves it (the first cell past it, the other axes' cells where the ray
+// is then); elsewhere it steps cell by cell as boxRay does. It meets the same
+// cells in every block that has a solid one, so it gives the same answer (up
+// to rounding on a ray through an exact corner). The GPU's walk is this,
+// line for line.
+double boxRaySkipping(const BoxRegion& region, const BoxMasks& masks, const std::vector<uint32_t>& solidBlocks,
+                      const std::array<int, 3>& c, const Vec3& dir, double maxT, int top);
 // The sun on cell c: 0 in shadow (or the sun under the horizon), 1 lit.
 double boxSun(const BoxRegion& region, const BoxMasks& masks, int top, const std::array<int, 3>& c, const Vec3& sunDir);
 // The sky over cell c, 0..1: the share of the sky's walks that get out.

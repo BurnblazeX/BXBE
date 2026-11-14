@@ -123,6 +123,30 @@ TEST_CASE("6 cells a block split 3's evenly, and every surface cell's block has 
                              << six.region.blocks() << " blocks, " << six.ms << " ms");
 }
 
+TEST_CASE("skipping empty blocks meets what the plain walk meets") {
+  const World w = loadRaw("dev_level");
+  const BoxLightBuild b = buildBoxLight(w, 6);
+  const auto bits = blockSolidBits(b.region, b.masks);
+  // Off the exact diagonals: a ray through cell corners (x and z tied every
+  // step) may take either cell at a corner, and the two walks round differently.
+  std::vector<Vec3> dirs = {{0, 1, 0}, {0.5, 0.7071067811865476, 0.47}, {-0.8, 0.35, 0.3}, {0.2, 0.15, -0.9}};
+  for (Vec3& d : dirs) d = d * (1 / std::sqrt(d.x * d.x + d.y * d.y + d.z * d.z));
+  for (int k = 1; k < kSkyRays; k += 3) dirs.push_back(skyDir(k));
+  const double reach = kSkyReachMetres / b.region.cellMetres();
+  size_t walks = 0, differ = 0;
+  for (size_t i = 0; i < b.cells.cells.size(); i += 5) {
+    const auto c = unpackCell(b.cells.cells[i]);
+    for (size_t k = 0; k < dirs.size(); ++k) {
+      const double maxT = k < 4 ? 1e300 : reach;
+      differ += boxRay(b.region, b.masks, c, dirs[k], maxT, b.cells.top) !=
+                boxRaySkipping(b.region, b.masks, bits, c, dirs[k], maxT, b.cells.top);
+      ++walks;
+    }
+  }
+  CAPTURE(walks);
+  CHECK(differ == 0);
+}
+
 TEST_CASE("the sky's walks go up and round") {
   for (int k = 0; k < kSkyRays; ++k) {
     const Vec3 d = skyDir(k);
