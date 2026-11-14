@@ -17,6 +17,24 @@ class TestPatternModule : public Module {
   std::string_view name() const override { return "testpattern"; }
   std::string_view help() const override { return "the test pattern, a compute pass filling the scene"; }
   std::string_view fallback() const override { return "the plain clear colour"; }
+  bool onByDefault() const override { return false; }
+};
+
+class TerrainModule : public Module {
+ public:
+  std::string_view name() const override { return "terrain"; }
+  std::string_view help() const override { return "the world's blocks, drawn (Tier C; white until the art is in)"; }
+  std::string_view fallback() const override { return "no blocks drawn"; }
+};
+
+class BoxLightModule : public Module {
+ public:
+  std::string_view name() const override { return "boxlight"; }
+  std::string_view help() const override {
+    return "the terrain's sun shadows and sky, worked out per BoxGrid box (0.5 m)";
+  }
+  std::string_view fallback() const override { return "the sun unshadowed, the sky open"; }
+  ModuleNeeds needs() const override { return {{"terrain"}}; }
 };
 
 struct PushConstants {
@@ -46,9 +64,12 @@ struct Renderer::Passes {
 Renderer::Renderer(ModuleRegistry& modules, RecordFn uiPass)
     : modules_(modules), p_(std::make_unique<Passes>()), uiPass_(uiPass) {
   modules_.add(std::make_unique<TestPatternModule>());
+  modules_.add(std::make_unique<TerrainModule>());
+  modules_.add(std::make_unique<BoxLightModule>());
 
   scene_ = graph_.addImage("scene", VK_FORMAT_R16G16B16A16_SFLOAT,
-                           VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT);
+                           VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT |
+                               VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT);
 
   PassDesc pattern;
   pattern.name = "testpattern";
@@ -68,6 +89,16 @@ Renderer::Renderer(ModuleRegistry& modules, RecordFn uiPass)
     vkCmdClearColorImage(cmd, graph_.image(scene_), VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &kClear, 1, &range);
   };
   graph_.addPass(std::move(pattern));
+
+  // Over whatever came before: it clears to the sky. Off, nothing is drawn
+  // and the pattern's pass (or its clear) is what's seen.
+  PassDesc terrain;
+  terrain.name = "terrain";
+  terrain.module = "terrain";
+  terrain.stage = Stage::Offscreen;
+  terrain.uses = {{scene_, Access::ColourWrite}};
+  terrain.record = [this](VkCommandBuffer cmd, const PassContext& ctx) { terrain_.record(cmd, ctx.extent); };
+  graph_.addPass(std::move(terrain));
 
   PassDesc output;
   output.name = "output";
@@ -108,6 +139,7 @@ bool Renderer::create(Gpu& gpu, const RenderTarget& swapchain, const ShaderLibra
   if (!shaders_.init(dev, shaderPaths, std::move(list))) return false;
   cache_.create(dev, gpu.caps, pipelineCacheFile(storeDir, gpu.caps));
   if (!graph_.createGpu(gpu, RenderTarget::kFramesInFlight)) return false;
+  if (!terrain_.create(gpu)) return false;
 
   // Layouts, the sampler and the descriptor sets; pipelines come after.
   VkDescriptorSetLayoutBinding storage{0, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
@@ -160,7 +192,7 @@ bool Renderer::create(Gpu& gpu, const RenderTarget& swapchain, const ShaderLibra
   if (!graph_.resize(swapchain.extent())) return false;
   writeDescriptors();
   shaderGeneration_ = shaders_.generation();
-  jobs_ = {[this] { return buildPattern(); }, [this] { return buildOutput(); }};
+  jobs_ = {[this] { return buildPattern(); }, [this] { return buildOutput(); }, [this] { return buildTerrain(); }};
   warmed_ = 0;
   if (!cache_.warm()) {
     log::info("pipelines: building {} for this GPU (first launch or a new driver)", jobs_.size());
@@ -175,8 +207,11 @@ bool Renderer::create(Gpu& gpu, const RenderTarget& swapchain, const ShaderLibra
 bool Renderer::buildPipelines() {
   const bool pattern = buildPattern();
   const bool output = buildOutput();
-  return pattern && output;
+  const bool terrain = buildTerrain();
+  return pattern && output && terrain;
 }
+
+bool Renderer::buildTerrain() { return terrain_.buildPipeline(shaders_, cache_); }
 
 // Each pipeline is built beside the old one; one that fails to build (a bad
 // hot-reloaded shader) leaves the old one running.
@@ -294,6 +329,7 @@ void Renderer::writeDescriptors() {
   writes[1].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
   writes[1].pImageInfo = &sampled;
   vkUpdateDescriptorSets(gpu_->device, 2, writes, 0, nullptr);
+  terrain_.resize(graph_.extent(), graph_.view(scene_));
   imageGeneration_ = graph_.imageGeneration();
 }
 
@@ -311,6 +347,7 @@ void Renderer::destroy() {
   if (p_->pool) vkDestroyDescriptorPool(dev, p_->pool, nullptr);
   if (p_->nearest) vkDestroySampler(dev, p_->nearest, nullptr);
   *p_ = Passes{};
+  terrain_.destroy();
   graph_.destroyGpu();
   cache_.destroy();
   shaders_.destroy();
@@ -328,8 +365,16 @@ void Renderer::swapchainChanged(const RenderTarget& swapchain) {
   }
 }
 
+void Renderer::setScene(const World* world, const TerrainFrame& frame) {
+  terrain_.setWorld(world);
+  TerrainFrame f = frame;
+  f.boxLight = f.boxLight && modules_.active("boxlight");
+  terrain_.setFrame(f);
+}
+
 void Renderer::update(bool watchShaders) {
   if (!gpu_) return;
+  terrain_.update();
   if (watchShaders) shaders_.poll();
   if (shaders_.generation() != shaderGeneration_) {
     vkDeviceWaitIdle(gpu_->device);

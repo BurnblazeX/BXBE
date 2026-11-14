@@ -1,0 +1,46 @@
+#include "engine/render/camera.h"
+
+#include <cmath>
+
+namespace bxbe {
+
+void CameraRig::update(double dt, const CameraKeys& keys) {
+  // Free cam: WASD moves the pivot, screen-relative.
+  double rx = 0, rz = 0;
+  if (keys.w) rz -= 1;
+  if (keys.s) rz += 1;
+  if (keys.a) rx -= 1;
+  if (keys.d) rx += 1;
+  if (rx != 0 || rz != 0) {
+    const double len = std::hypot(rx, rz), h = settledHeading();
+    const double c = std::cos(h), s = std::sin(h), step = kFreeCamSpeed * dt / len;
+    pivot.x += (rx * c + rz * s) * step;
+    pivot.z += (-rx * s + rz * c) * step;
+  }
+  // The ease was tuned per frame at 60 Hz; this is the same fraction for any dt.
+  const double ease = 1 - std::pow(1 - kCameraEase, dt * 60);
+  const CameraFraming& f = framing(mode);
+  fov += (f.fovDegrees - fov) * ease;
+  pitch += (f.pitch - pitch) * ease;
+  heading += (settledHeading() - heading) * ease;
+  distance += (f.distance - distance) * ease;
+}
+
+void CameraRig::settle() {
+  const CameraFraming& f = framing(mode);
+  fov = f.fovDegrees;
+  pitch = f.pitch;
+  heading = settledHeading();
+  distance = f.distance;
+}
+
+Vec3 CameraRig::eye() const {
+  const double xz = distance * std::cos(pitch);
+  return {pivot.x + xz * std::sin(heading), pivot.y + distance * std::sin(pitch), pivot.z + xz * std::cos(heading)};
+}
+
+Mat4 CameraRig::projection(double aspect) const {
+  return perspectiveReversedZ(fov * std::numbers::pi / 180, aspect, 0.1);
+}
+
+}  // namespace bxbe

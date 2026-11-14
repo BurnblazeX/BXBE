@@ -1,0 +1,217 @@
+#include "engine/render/terrain_mesh.h"
+
+#include <algorithm>
+#include <cmath>
+#include <unordered_map>
+
+#include "engine/world/faces.h"
+
+namespace bxbe {
+namespace {
+
+using P36 = std::array<int, 3>;  // a point in the cell, in 36ths
+
+// The face's two tangent axes (WebBXB gpu/ambient.js voxelAOAtTSL).
+std::array<int, 2> tangents(const std::array<int, 3>& n) {
+  return {n[0] != 0 ? 1 : 0, n[2] != 0 ? 1 : 2};
+}
+
+int8_t snorm8(float v) { return static_cast<int8_t>(std::lround(std::clamp(v, -1.0f, 1.0f) * 127.0f)); }
+
+uint32_t pack(const std::array<float, 3>& n, const std::array<int, 4>& ao) {
+  uint32_t p = 0;
+  for (int i = 0; i < 3; ++i) p |= static_cast<uint32_t>(static_cast<uint8_t>(snorm8(n[i]))) << (8 * i);
+  for (int i = 0; i < 4; ++i) p |= static_cast<uint32_t>(ao[i] & 3) << (24 + 2 * i);
+  return p;
+}
+
+class Builder {
+ public:
+  Builder(const World& world, TerrainMesh& out) : world_(world), out_(out) {}
+
+  void block(int x, int y, int z, const Block& b) {
+    for (const Part& part : b.view()) {
+      if (isSlope(part)) {
+        slope(x, y, z, part);
+        continue;
+      }
+      for (const Box36& box : partBoxes(part)) {
+        const int mask = exposedFaceMask(x, y, z, box, false, boxesAt_);
+        for (int d = 0; d < 6; ++d) {
+          if (mask & (1 << d)) boxFace(x, y, z, box, d);
+        }
+      }
+    }
+  }
+
+ private:
+  const std::vector<Box36>& opaqueAt(int x, int y, int z) {
+    const int64_t k = (static_cast<int64_t>(x + (1 << 20)) << 42) | (static_cast<int64_t>(z + (1 << 20)) << 21) |
+                      static_cast<int64_t>(y + (1 << 20));
+    auto it = hiding_.find(k);
+    if (it == hiding_.end()) it = hiding_.emplace(k, opaqueBoxes(world_.block(x, y, z))).first;
+    return it->second;
+  }
+
+  // One face of a box: d as faces.h numbers them.
+  void boxFace(int x, int y, int z, const Box36& b, int d) {
+    const int a = d / 2, s = kFaceSteps[d][a];
+    const int u = a == 0 ? 1 : 0, v = a == 2 ? 1 : 2;
+    const int plane = b[2 * a + (s > 0 ? 1 : 0)];
+    P36 c[4];
+    const int us[4] = {b[2 * u], b[2 * u + 1], b[2 * u + 1], b[2 * u]};
+    const int vs[4] = {b[2 * v], b[2 * v], b[2 * v + 1], b[2 * v + 1]};
+    for (int i = 0; i < 4; ++i) {
+      c[i][a] = plane;
+      c[i][u] = us[i];
+      c[i][v] = vs[i];
+    }
+    const std::array<int, 3> n = {kFaceSteps[d][0], kFaceSteps[d][1], kFaceSteps[d][2]};
+    polygon(x, y, z, c, 4, {static_cast<float>(n[0]), static_cast<float>(n[1]), static_cast<float>(n[2])}, n);
+  }
+
+  // A slope: its plane over its span, the uphill side, the two side
+  // triangles and the floor, built facing E and turned as its boxes turn.
+  void slope(int x, int y, int z, const Part& part) {
+    const Facing f = partFacing(part);
+    const auto cell = atCell(part.at);
+    const int rise = partState(part) + 1, y0 = cell[1] * 12, y1 = y0 + rise * 12;
+    const int ox = cell[0] * 12, oz = cell[2] * 12;
+    auto turn = [&](P36 p) -> P36 {
+      const int px = p[0], pz = p[2];
+      if (f == Facing::W) p = {kTile36 - px, p[1], pz};
+      if (f == Facing::S) p = {pz, p[1], px};
+      if (f == Facing::N) p = {pz, p[1], kTile36 - px};
+      return {p[0] + ox, p[1], p[2] + oz};
+    };
+    auto turnDir = [&](int dx, int dz) -> std::array<int, 2> {
+      if (f == Facing::W) return {-dx, dz};
+      if (f == Facing::S) return {dz, dx};
+      if (f == Facing::N) return {dz, -dx};
+      return {dx, dz};
+    };
+    auto faceOf = [](int dx, int dy, int dz) {
+      for (int d = 0; d < 6; ++d) {
+        if (kFaceSteps[d][0] == dx && kFaceSteps[d][1] == dy && kFaceSteps[d][2] == dz) return d;
+      }
+      return 0;
+    };
+    const auto [lo, hi] = partSpan(part);
+    const Box36 span{0, kTile36, static_cast<int8_t>(lo), static_cast<int8_t>(hi), 0, kTile36};
+    const int mask = exposedFaceMask(x, y, z, span, true, boxesAt_);
+
+    // The plane: its normal leans back from uphill. AO as a top face.
+    {
+      const auto [ux, uz] = turnDir(1, 0);
+      const float k = rise / 3.0f, len = std::sqrt(k * k + 1);
+      P36 c[4] = {turn({0, y0, 0}), turn({0, y0, kTile36}), turn({kTile36, y1, kTile36}), turn({kTile36, y1, 0})};
+      polygon(x, y, z, c, 4, {-k * ux / len, 1 / len, -k * uz / len}, {0, 1, 0});
+    }
+    // The uphill side, full height.
+    {
+      const auto [dx, dz] = turnDir(1, 0);
+      if (mask & (1 << faceOf(dx, 0, dz))) {
+        P36 c[4] = {turn({kTile36, y0, 0}), turn({kTile36, y1, 0}), turn({kTile36, y1, kTile36}), turn({kTile36, y0, kTile36})};
+        polygon(x, y, z, c, 4, {static_cast<float>(dx), 0, static_cast<float>(dz)}, {dx, 0, dz});
+      }
+    }
+    // The two sides: triangles under the plane.
+    for (const int side : {0, kTile36}) {
+      const auto [dx, dz] = turnDir(0, side ? 1 : -1);
+      if (!(mask & (1 << faceOf(dx, 0, dz)))) continue;
+      P36 c[3] = {turn({0, y0, side}), turn({kTile36, y0, side}), turn({kTile36, y1, side})};
+      polygon(x, y, z, c, 3, {static_cast<float>(dx), 0, static_cast<float>(dz)}, {dx, 0, dz});
+    }
+    // The floor.
+    if (mask & (1 << 3)) {
+      P36 c[4] = {turn({0, y0, 0}), turn({kTile36, y0, 0}), turn({kTile36, y0, kTile36}), turn({0, y0, kTile36})};
+      polygon(x, y, z, c, 4, {0, -1, 0}, {0, -1, 0});
+    }
+  }
+
+  // A triangle or quad of cell (x, y, z), wound to face along `normal`.
+  // aoNormal is the axis its voxel AO is read along.
+  void polygon(int x, int y, int z, P36* c, int count, const std::array<float, 3>& normal,
+               const std::array<int, 3>& aoNormal) {
+    const auto ao = faceCornerAO(world_, x, y, z, aoNormal);
+    const uint32_t packed = pack(normal, ao);
+    const auto [t1, t2] = tangents(aoNormal);
+    const auto base = static_cast<uint32_t>(out_.vertices.size());
+    const int cellXyz[3] = {x, y, z};
+    for (int i = 0; i < count; ++i) {
+      TerrainVertex v{};
+      for (int k = 0; k < 3; ++k) {
+        v.pos[k] = static_cast<float>((cellXyz[k] - 0.5 + c[i][k] / 36.0) * kBlockMetres);
+      }
+      v.ab[0] = c[i][t1] / 36.0f;
+      v.ab[1] = c[i][t2] / 36.0f;
+      v.packed = packed;
+      out_.vertices.push_back(v);
+    }
+    // Wound counter-clockwise seen from outside: the first triangle's cross
+    // product points along the normal.
+    const float* p0 = out_.vertices[base].pos;
+    const float* p1 = out_.vertices[base + 1].pos;
+    const float* p2 = out_.vertices[base + 2].pos;
+    const float e1[3] = {p1[0] - p0[0], p1[1] - p0[1], p1[2] - p0[2]};
+    const float e2[3] = {p2[0] - p0[0], p2[1] - p0[1], p2[2] - p0[2]};
+    const float cx = e1[1] * e2[2] - e1[2] * e2[1], cy = e1[2] * e2[0] - e1[0] * e2[2], cz = e1[0] * e2[1] - e1[1] * e2[0];
+    const bool flip = cx * normal[0] + cy * normal[1] + cz * normal[2] < 0;
+    auto tri = [&](uint32_t i, uint32_t j, uint32_t k) {
+      out_.indices.push_back(base + i);
+      out_.indices.push_back(base + (flip ? k : j));
+      out_.indices.push_back(base + (flip ? j : k));
+    };
+    tri(0, 1, 2);
+    if (count == 4) tri(0, 2, 3);
+  }
+
+  const World& world_;
+  TerrainMesh& out_;
+  std::unordered_map<int64_t, std::vector<Box36>> hiding_;
+  BoxesAt boxesAt_ = [this](int x, int y, int z) -> const std::vector<Box36>& { return opaqueAt(x, y, z); };
+};
+
+}  // namespace
+
+std::array<int, 4> faceCornerAO(const World& world, int x, int y, int z, const std::array<int, 3>& n) {
+  const auto [t1, t2] = tangents(n);
+  const int front[3] = {x + n[0], y + n[1], z + n[2]};
+  auto occ = [&](int i, int j) {
+    int p[3] = {front[0], front[1], front[2]};
+    p[t1] += i;
+    p[t2] += j;
+    return world.block(p[0], p[1], p[2]) ? 1 : 0;
+  };
+  auto corner = [](int s1, int s2, int c) { return s1 && s2 ? 0 : 3 - (s1 + s2 + c); };
+  const int l = occ(-1, 0), r = occ(1, 0), d = occ(0, -1), u = occ(0, 1);
+  return {corner(l, d, occ(-1, -1)), corner(r, d, occ(1, -1)), corner(l, u, occ(-1, 1)), corner(r, u, occ(1, 1))};
+}
+
+void meshChunk(const World& world, int cx, int cz, TerrainMesh& out) {
+  Builder b(world, out);
+  const int s = world.blocks().shape().size;
+  world.blocks().forEachBlockIn(cx * s, cx * s + s - 1, cz * s, cz * s + s - 1,
+                                [&](int x, int y, int z, const Block& block) { b.block(x, y, z, block); });
+}
+
+TerrainMesh meshWorld(const World& world) {
+  TerrainMesh out;
+  world.blocks().forEachChunk(
+      [&](int cx, int cz, std::span<const uint16_t>, std::span<const Block>) { meshChunk(world, cx, cz, out); });
+  return out;
+}
+
+std::array<float, 3> vertexNormal(uint32_t packed) {
+  std::array<float, 3> n{};
+  for (int i = 0; i < 3; ++i) n[i] = static_cast<int8_t>((packed >> (8 * i)) & 0xFF) / 127.0f;
+  return n;
+}
+
+std::array<int, 4> vertexAO(uint32_t packed) {
+  std::array<int, 4> ao{};
+  for (int i = 0; i < 4; ++i) ao[i] = static_cast<int>((packed >> (24 + 2 * i)) & 3);
+  return ao;
+}
+
+}  // namespace bxbe

@@ -1,0 +1,142 @@
+// --- The box light: region, masks, surface cells and walks, as WebBXB works them out ---
+#include <doctest/doctest.h>
+
+#include <cmath>
+#include <string>
+
+#include "engine/render/boxlight.h"
+#include "engine/world/ground.h"
+#include "engine/world/world.h"
+#include "engine/world/zone.h"
+#include "golden.h"
+
+using namespace bxbe;
+
+namespace {
+
+World loadRaw(const std::string& name) {
+  World w;
+  w.load(unpackZone(golden::bytes(golden::dir() / (name + ".raw"))), name);
+  return w;
+}
+
+std::array<int, 3> triple(const JsonValue& v) {
+  const auto& a = v.asArray();
+  return {static_cast<int>(a[0].asNumber()), static_cast<int>(a[1].asNumber()), static_cast<int>(a[2].asNumber())};
+}
+
+}  // namespace
+
+TEST_CASE("the box light is as WebBXB lights it (3 cells a block)") {
+  const JsonValue g = golden::json("boxlight.json");
+  for (const std::string name : {"test_area", "dev_level"}) {
+    CAPTURE(name);
+    const World w = loadRaw(name);
+    const JsonValue& e = *g.get(name);
+    const BoxLightBuild b = buildBoxLight(w, 3);
+    CHECK(b.region.lo == triple(*e.get("lo")));
+    CHECK(b.region.size == triple(*e.get("size")));
+    CHECK(b.cells.top == static_cast<int>(e.get("top")->asNumber()));
+
+    // The masks: the blocks with any solid or glass box.
+    size_t blocks = 0, wrongMasks = 0;
+    for (size_t i = 0; i < b.masks.solid.size(); ++i) blocks += (b.masks.solid[i] | b.masks.glass[i]) != 0;
+    const auto& masks = e.get("masks")->asArray();
+    CHECK(blocks == masks.size());
+    for (const JsonValue& row : masks) {
+      const auto& r = row.asArray();
+      const size_t i = static_cast<size_t>(r[0].asNumber());
+      wrongMasks += b.masks.solid[i] != static_cast<uint32_t>(r[1].asNumber()) ||
+                    b.masks.glass[i] != static_cast<uint32_t>(r[2].asNumber());
+    }
+    CHECK(wrongMasks == 0);
+
+    // The cells, each a step from the last.
+    const auto& steps = e.get("cells")->asArray();
+    REQUIRE(b.cells.cells.size() == steps.size());
+    size_t wrongCells = 0;
+    uint32_t at = 0;
+    for (size_t i = 0; i < steps.size(); ++i) {
+      at += static_cast<uint32_t>(steps[i].asNumber());
+      wrongCells += b.cells.cells[i] != at;
+    }
+    REQUIRE(wrongCells == 0);
+
+    // The walks: the sky as rays out of 13 (base 14), the sun as hex bits.
+    const std::string& sky = e.get("sky")->asString();
+    REQUIRE(sky.size() == b.cells.cells.size());
+    size_t wrongSky = 0;
+    for (size_t i = 0; i < sky.size(); ++i) {
+      const int want = sky[i] <= '9' ? sky[i] - '0' : sky[i] - 'a' + 10;
+      const double got = boxSky(b.region, b.masks, b.cells.top, unpackCell(b.cells.cells[i])) * kSkyRays;
+      wrongSky += std::lround(got) != want;
+    }
+    CHECK(wrongSky == 0);
+    const auto& suns = e.get("suns")->asArray();
+    const auto& sun = e.get("sun")->asArray();
+    for (size_t s = 0; s < suns.size(); ++s) {
+      const auto& d = suns[s].asArray();
+      const Vec3 dir{d[0].asNumber(), d[1].asNumber(), d[2].asNumber()};
+      const std::string& hex = sun[s].asString();
+      size_t wrongSun = 0;
+      for (size_t i = 0; i < b.cells.cells.size(); ++i) {
+        const char h = hex[i / 4];
+        const int nibble = h <= '9' ? h - '0' : h - 'a' + 10;
+        const bool want = (nibble >> (i % 4)) & 1;
+        wrongSun += (boxSun(b.region, b.masks, b.cells.top, unpackCell(b.cells.cells[i]), dir) > 0) != want;
+      }
+      CAPTURE(s);
+      CHECK(wrongSun == 0);
+    }
+  }
+}
+
+TEST_CASE("6 cells a block split 3's evenly, and every surface cell's block has a brick") {
+  const World w = loadRaw("dev_level");
+  const BoxLightBuild three = buildBoxLight(w, 3), six = buildBoxLight(w, 6);
+  CHECK(six.region.lo == three.region.lo);
+  CHECK(six.region.size == three.region.size);
+  for (int a = 0; a < 3; ++a) CHECK(six.region.box0[a] == 2 * three.region.box0[a] - 1);
+  // A cell of 3's is a 2 x 2 x 2 of 6's: off slopes (tested at their tops),
+  // every child is what its parent is.
+  size_t wrong = 0;
+  w.blocks().forEachBlock([&](int x, int y, int z, const Block& block) {
+    for (const Part& p : block.view()) {
+      if (isSlope(p)) return;
+    }
+    const int lx = x - three.region.lo[0], ly = y - three.region.lo[1], lz = z - three.region.lo[2];
+    for (int c = 0; c < 6 * 6 * 6; ++c) {
+      const int i = lx * 6 + c % 6, j = ly * 6 + (c / 6) % 6, k = lz * 6 + c / 36;
+      wrong += boxKind(six.region, six.masks, i, j, k) != boxKind(three.region, three.masks, i / 2, j / 2, k / 2);
+    }
+  });
+  CHECK(wrong == 0);
+  CHECK(six.cells.cells.size() > 3 * three.cells.cells.size());
+  size_t missing = 0;
+  for (uint32_t v : six.cells.cells) {
+    const auto [x, y, z] = unpackCell(v);
+    missing += six.bricks.of[six.region.block(x / 6, y / 6, z / 6)] == kNoBrick;
+  }
+  CHECK(missing == 0);
+  MESSAGE(six.region.dims[0] << " x " << six.region.dims[1] << " x " << six.region.dims[2] << " cells, "
+                             << six.cells.cells.size() << " surface cells, " << six.bricks.count << " bricks of "
+                             << six.region.blocks() << " blocks, " << six.ms << " ms");
+}
+
+TEST_CASE("the sky's walks go up and round") {
+  for (int k = 0; k < kSkyRays; ++k) {
+    const Vec3 d = skyDir(k);
+    CHECK(std::abs(d.x * d.x + d.y * d.y + d.z * d.z - 1) < 1e-12);
+    CHECK(d.y >= 0.5 - 1e-12);
+  }
+  CHECK(skyDir(0).y == 1);
+}
+
+TEST_CASE("an empty world's region is a block of air round the origin") {
+  const World w;
+  const BoxRegion r = boxLightRegion(w, 3);
+  CHECK(r.lo == std::array<int, 3>{-1, -1, -1});
+  CHECK(r.size == std::array<int, 3>{3, 3, 3});
+  CHECK(r.dims == std::array<int, 3>{9, 9, 9});
+  CHECK(buildBoxCells(r, buildBoxMasks(r, w)).cells.empty());
+}

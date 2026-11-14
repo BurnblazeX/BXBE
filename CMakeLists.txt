@@ -75,6 +75,11 @@ add_library(bxbe_engine STATIC
   src/engine/world/movement.cpp
   src/engine/sim/clock.cpp
   src/engine/sim/rng.cpp
+  src/engine/world/faces.cpp
+  src/engine/render/camera.cpp
+  src/engine/render/terrain_mesh.cpp
+  src/engine/render/terrain.cpp
+  src/engine/render/boxlight.cpp
   src/engine/world/world_commands.cpp)
 target_include_directories(bxbe_engine PUBLIC src)
 target_include_directories(bxbe_engine PRIVATE ${Stb_INCLUDE_DIR} third_party/renderdoc)
@@ -170,7 +175,8 @@ enable_testing()
 add_executable(bxbe_tests tests/main.cpp tests/tier_tests.cpp tests/store_tests.cpp tests/console_tests.cpp
                           tests/render_tests.cpp tests/control_tests.cpp tests/zone_tests.cpp tests/block_tests.cpp
                           tests/world_tests.cpp tests/ground_tests.cpp
-                          tests/clock_tests.cpp tests/rng_tests.cpp tests/movement_tests.cpp)
+                          tests/clock_tests.cpp tests/rng_tests.cpp tests/movement_tests.cpp
+                          tests/terrain_tests.cpp tests/boxlight_tests.cpp)
 target_link_libraries(bxbe_tests PRIVATE bxbe_engine doctest::doctest)
 target_compile_definitions(bxbe_tests PRIVATE BXBE_SOURCE_DIR="${CMAKE_SOURCE_DIR}")
 add_test(NAME bxbe_tests COMMAND bxbe_tests)

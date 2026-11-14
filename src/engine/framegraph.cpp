@@ -28,6 +28,9 @@ AccessInfo info(Access a) {
     case Access::FragmentSample:
       return {VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
               VK_ACCESS_SHADER_READ_BIT, false};
+    case Access::ColourWrite:
+      return {VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
+              VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT, true};
     default:
       return {VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT, true};
   }
@@ -155,7 +158,8 @@ void FrameGraph::transition(VkCommandBuffer cmd, ImageHandle h, Access access) {
   Image& img = images_[h.index];
   const AccessInfo to = info(access);
   const bool readAfterRead = img.layout == to.layout && !to.write &&
-                             !(img.access & (VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT));
+                             !(img.access & (VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT |
+                                            VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT));
   if (readAfterRead) {
     img.stage |= to.stage;
     img.access |= to.access;

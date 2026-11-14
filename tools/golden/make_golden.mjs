@@ -20,6 +20,9 @@
 //                     sampled on the test area's shapes, and A* paths
 //   collision.json    the test area with model bounds dropped in: bodyFits,
 //                     canCross and paths round them
+//   faces.json        every drawn box's unburied faces, test area and dev_level
+//   boxlight.json     the box light's masks, surface cells, sky and sun walks
+//                     (core/boxlight.js), test area and dev_level
 //   rng.json          hashes, seeds, streams and noise (core/rng.js)
 //   movement.json     a character walking on the keys and along paths over
 //                     the test area, frame by frame (game/movement.js)
@@ -273,6 +276,79 @@ for (const [a, b] of [[[8, 0, 8], [13, 0, 8]], [[11, 0, 10], [13, 0, 14]], [[14,
   }
 }
 json('collision.json', { bounds, cells: [...world.gridSolidCells()].sort(), fits, crosses, paths: around });
+world.World.clear();
+world.clearWorldModels();
+
+// --- Buried faces (world.js exposedFaceMask, as render.js asks it) ---
+{
+  // render.js drawnBoxes: a part's boxes, a slope its span.
+  const drawn = part => {
+    if (!world.isSlope(part)) return world.partBoxes(part);
+    const [lo, hi] = world.partSpan(part);
+    return [[0, 1, lo, hi, 0, 1]];
+  };
+  const masks = {};
+  for (const [name, level] of [['test_area', testArea], ['dev_level', zone.unpackZone(readFileSync(join(golden, 'dev_level.raw')))]]) {
+    world.World.clear();
+    world.clearWorldModels();
+    world.loadLevel(level, new Map(), name);
+    const hiding = new Map();
+    const boxesAt = (x, y, z) => {
+      const key = `${x},${y},${z}`;
+      let b = hiding.get(key);
+      if (!b) hiding.set(key, b = world.opaqueBoxes(world.World.get(key)));
+      return b;
+    };
+    const rows = [];
+    for (const [key, block] of world.World) {
+      const [x, y, z] = key.split(',').map(Number);
+      world.tileParts(block).forEach(part => {
+        for (const box of drawn(part)) rows.push([x, y, z, world.exposedFaceMask(x, y, z, box, world.isSlope(part), boxesAt)]);
+      });
+    }
+    masks[name] = rows;
+  }
+  json('faces.json', masks);
+}
+world.World.clear();
+world.clearWorldModels();
+
+// --- Box light (core/boxlight.js), no models, glass untinted ---
+{
+  const bl = await load('js/core/boxlight.js');
+  const suns = [[0, 1, 0], [0.5, 0.7071067811865476, 0.5], [-0.8, 0.35, 0.3], [0.2, 0.15, -0.9]];
+  const out = {};
+  for (const [name, level] of [['test_area', testArea], ['dev_level', zone.unpackZone(readFileSync(join(golden, 'dev_level.raw')))]]) {
+    world.World.clear();
+    world.clearWorldModels();
+    world.loadLevel(level, new Map(), name);
+    const region = bl.boxLightRegion(world.World, []);
+    const masks = bl.buildBoxMasks(region, world.World, () => null, []);
+    const { cells, top } = bl.buildBoxCells(region, masks);
+    const list = [...cells];
+    const unit = d => { const l = Math.hypot(...d); return d.map(v => v / l); };
+    out[name] = {
+      lo: region.lo, size: region.size, top,
+      // Per block: solid and glass masks, only the blocks with any.
+      masks: [...Array(masks.data.length / 3).keys()].filter(i => masks.data[3 * i] | masks.data[3 * i + 1])
+        .map(i => [i, masks.data[3 * i], masks.data[3 * i + 1]]),
+      // Packed x | y << 10 | z << 20, ascending: each as its step from the last.
+      cells: list.map((v, i) => v - (i ? list[i - 1] : 0)),
+      // Untinted, a walk lets all or nothing through: the sky as rays out of
+      // 13, a base-14 digit a cell; the sun as bits, a hex digit for four cells
+      // (cell 4k + i its bit i).
+      sky: list.map(v => Math.round(bl.boxSky(region, masks, top, bl.unpackCell(v)) * bl.SKY_RAYS).toString(14)).join(''),
+      suns: suns.map(unit),
+      sun: suns.map(unit).map(d => {
+        const lit = list.map(v => (bl.boxSun(region, masks, top, bl.unpackCell(v), d)[0] ? 1 : 0));
+        let h = '';
+        for (let i = 0; i < lit.length; i += 4) h += (lit[i] | (lit[i + 1] << 1) | (lit[i + 2] << 2) | (lit[i + 3] << 3)).toString(16);
+        return h;
+      })
+    };
+  }
+  json('boxlight.json', out);
+}
 world.World.clear();
 world.clearWorldModels();
 

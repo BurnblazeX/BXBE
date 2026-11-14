@@ -36,6 +36,7 @@ void World::load(const Level& source, std::optional<std::string> fallbackName) {
     }
   }
   models = level.models;
+  ++loads_;
 }
 
 Level World::save() const {

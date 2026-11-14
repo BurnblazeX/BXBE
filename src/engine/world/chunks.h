@@ -51,6 +51,8 @@ class ChunkWorld {
   bool erase(int x, int y, int z);
   void clear();
   size_t size() const { return count_; }  // blocks
+  // Changes whenever a block does: what's drawn from the blocks rebuilds when it moves.
+  uint64_t revision() const { return revision_; }
 
   using BlockFn = std::function<void(int x, int y, int z, const Block& block)>;
   void forEachBlock(const BlockFn& fn) const;
@@ -98,6 +100,7 @@ class ChunkWorld {
   std::vector<Block> palette_;  // [0] unused: type 0 is empty
   std::unordered_map<Block, uint16_t, BlockHash> types_;
   size_t count_ = 0;
+  uint64_t revision_ = 0;
 };
 
 }  // namespace bxbe

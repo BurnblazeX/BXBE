@@ -65,6 +65,7 @@ bool ChunkWorld::set(int x, int y, int z, const Block& block) {
     ++count_;
   }
   cell = t;
+  ++revision_;
   return true;
 }
 
@@ -77,6 +78,7 @@ bool ChunkWorld::erase(int x, int y, int z) {
   cell = 0;
   --c->count;
   --count_;
+  ++revision_;
   if (c->count == 0 && !c->hasLayers()) drop(*c);
   return true;
 }
@@ -85,6 +87,7 @@ void ChunkWorld::clear() {
   chunks_.clear();
   byKey_.clear();
   count_ = 0;
+  ++revision_;
 }
 
 void ChunkWorld::eachIn(const Chunk& c, const BlockFn& fn, const int* box) const {
@@ -148,6 +151,7 @@ bool ChunkWorld::putChunk(int cx, int cz, std::span<const uint16_t> cells, std::
     c.cells[i] = ids[cells[i]];
     if (c.cells[i]) ++n;
   }
+  ++revision_;
   count_ += n;
   count_ -= c.count;
   c.count = n;

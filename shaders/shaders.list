@@ -4,3 +4,7 @@
 testpattern  testpattern.slang  main    compute
 output.vert  output.slang       vsMain  vertex
 output.frag  output.slang       fsMain  fragment
+terrain.vert terrain.slang      vsMain  vertex
+terrain.frag terrain.slang      fsMain  fragment
+boxlight.sky boxlight.slang  skyMain compute
+boxlight.sun boxlight.slang  sunMain compute

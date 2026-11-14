@@ -334,4 +334,6 @@ void DevUi::render(VkCommandBuffer cmd) {
   ImGui_ImplVulkan_RenderDrawData(ImGui::GetDrawData(), cmd);
 }
 
+bool DevUi::wantsKeyboard() const { return context_ && (consoleOpen_ || ImGui::GetIO().WantCaptureKeyboard); }
+
 }  // namespace bxbe

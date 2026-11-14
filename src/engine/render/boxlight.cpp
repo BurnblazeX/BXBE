@@ -1,0 +1,251 @@
+#include "engine/render/boxlight.h"
+
+#include <algorithm>
+#include <chrono>
+#include <cmath>
+#include <limits>
+#include <numbers>
+
+#include "engine/world/ground.h"
+#include "engine/world/world.h"
+
+namespace bxbe {
+namespace {
+
+int jsRound(double v) { return static_cast<int>(std::floor(v + 0.5)); }
+
+// The part whose ray box holds a world point (WebBXB world.js partAt).
+const Part* partAt(const World& world, double wx, double wy, double wz) {
+  const int c[3] = {jsRound(wx / kBlockMetres), jsRound(wy / kBlockMetres), jsRound(wz / kBlockMetres)};
+  const Block* block = world.block(c[0], c[1], c[2]);
+  if (!block) return nullptr;
+  const double f[3] = {wx / kBlockMetres - c[0] + 0.5, wy / kBlockMetres - c[1] + 0.5, wz / kBlockMetres - c[2] + 0.5};
+  for (const Part& part : block->view()) {
+    const auto b = codeBox(shapeCode(part));
+    if (f[0] >= b[0] / 3.0 && f[0] < b[1] / 3.0 && f[1] >= b[2] / 3.0 && f[1] < b[3] / 3.0 && f[2] >= b[4] / 3.0 &&
+        f[2] < b[5] / 3.0) {
+      return &part;
+    }
+  }
+  return nullptr;
+}
+
+void setBit(uint32_t* words, int bit) { words[bit >> 5] |= 1u << (bit & 31); }
+bool getBit(const uint32_t* words, int bit) { return (words[bit >> 5] >> (bit & 31)) & 1; }
+
+}  // namespace
+
+double BoxRegion::cellMetres() const { return kBlockMetres / n; }
+
+Vec3 skyDir(int k) {
+  if (k == 0) return {0, 1, 0};
+  const bool high = k <= 6;
+  const double e = (high ? 60 : 30) * std::numbers::pi / 180;
+  const double a = ((high ? k - 1 : k - 7) * 60 + (high ? 0 : 30)) * std::numbers::pi / 180;
+  return {std::cos(e) * std::cos(a), std::sin(e), std::cos(e) * std::sin(a)};
+}
+
+BoxRegion boxLightRegion(const World& world, int n) {
+  int x0 = std::numeric_limits<int>::max(), z0 = x0, y0 = x0;
+  int x1 = std::numeric_limits<int>::min(), z1 = x1, y1 = x1;
+  world.blocks().forEachBlock([&](int x, int y, int z, const Block&) {
+    x0 = std::min(x0, x), x1 = std::max(x1, x);
+    y0 = std::min(y0, y), y1 = std::max(y1, y);
+    z0 = std::min(z0, z), z1 = std::max(z1, z);
+  });
+  if (x0 > x1) x0 = z0 = x1 = z1 = 0;
+  if (y0 > y1) y0 = y1 = 0;
+  const int ly = std::max(kYMin, y0 - 1), hy = std::min(kYMax + 1, y1 + 1);
+  // Wider than the most: centred on the world.
+  const auto fit = [](int a, int b, int* lo, int* count) {
+    a -= 1, b += 1;
+    *count = std::min(b - a + 1, kBoxLightMaxBlocks);
+    *lo = jsRound((a + b) / 2.0 - (*count - 1) / 2.0);
+  };
+  BoxRegion r;
+  r.n = n;
+  fit(x0, x1, &r.lo[0], &r.size[0]);
+  fit(z0, z1, &r.lo[2], &r.size[2]);
+  r.lo[1] = ly;
+  r.size[1] = hy - ly + 1;
+  for (int a = 0; a < 3; ++a) {
+    r.box0[a] = n * r.lo[a] - n / 2;
+    r.dims[a] = r.size[a] * n;
+  }
+  r.clipped = r.size[0] < x1 - x0 + 3 || r.size[2] < z1 - z0 + 3;
+  return r;
+}
+
+BoxMasks buildBoxMasks(const BoxRegion& region, const World& world) {
+  const int nx = region.size[0], ny = region.size[1], n = region.n, w = region.words();
+  BoxMasks m;
+  m.solid.assign(static_cast<size_t>(region.blocks()) * w, 0);
+  m.glass.assign(m.solid.size(), 0);
+  // Cell centres sit at (2i + 1 - n) / 2n of a block from the block's.
+  std::vector<double> at(n);
+  for (int i = 0; i < n; ++i) at[i] = static_cast<double>(2 * i + 1 - n) / (2 * n);
+  world.blocks().forEachBlockIn(
+      region.lo[0], region.lo[0] + nx - 1, region.lo[2], region.lo[2] + region.size[2] - 1,
+      [&](int x, int y, int z, const Block& block) {
+        const int l[3] = {x - region.lo[0], y - region.lo[1], z - region.lo[2]};
+        if (l[1] < 0 || l[1] >= ny) return;
+        uint32_t* solid = &m.solid[static_cast<size_t>(region.block(l[0], l[1], l[2])) * w];
+        uint32_t* glass = &m.glass[static_cast<size_t>(region.block(l[0], l[1], l[2])) * w];
+        // Most blocks are whole and opaque: every cell solid.
+        const bool whole = block.count == 1 && block.first().shape == Shape::Full;
+        if (whole && !isGlassMaterial(block.first().material)) {
+          for (int b = 0; b < n * n * n; ++b) setBit(solid, b);
+          return;
+        }
+        // A slope's cell is tested at its top: solid only under the plane throughout.
+        bool slope = false;
+        for (const Part& p : block.view()) slope = slope || isSlope(p);
+        const double lift = slope ? region.cellMetres() / 2 - 1e-4 : 0;
+        for (int k = 0; k < n; ++k) {
+          for (int j = 0; j < n; ++j) {
+            for (int i = 0; i < n; ++i) {
+              const double wx = (x + at[i]) * kBlockMetres;
+              const double wy = (y + at[j]) * kBlockMetres;
+              const double wz = (z + at[k]) * kBlockMetres;
+              if (!isSolidAt(world, wx, wy + lift, wz)) continue;
+              const Part* part = partAt(world, wx, wy, wz);
+              const MaterialId id = part ? part->material : block.first().material;
+              setBit(isGlassMaterial(id) ? glass : solid, cellBit(n, i, j, k));
+            }
+          }
+        }
+        // A slope's open cells are all surface cells: the gap between its
+        // plane and the staircase under it can be a cell with nothing solid
+        // beside it.
+        if (slope) {
+          for (int b = 0; b < n * n * n; ++b) {
+            if (getBit(solid, b)) continue;
+            m.touch.push_back(packCell(l[0] * n + b % n, l[1] * n + (b / n) % n, l[2] * n + b / (n * n)));
+          }
+        }
+      });
+  return m;
+}
+
+int boxKind(const BoxRegion& region, const BoxMasks& masks, int x, int y, int z) {
+  const auto& d = region.dims;
+  if (x < 0 || y < 0 || z < 0 || x >= d[0] || y >= d[1] || z >= d[2]) return 0;
+  const int n = region.n, bx = x / n, by = y / n, bz = z / n;
+  const size_t at = static_cast<size_t>(region.block(bx, by, bz)) * region.words();
+  const int bit = cellBit(n, x - bx * n, y - by * n, z - bz * n);
+  if (getBit(&masks.solid[at], bit)) return 1;
+  return getBit(&masks.glass[at], bit) ? 2 : 0;
+}
+
+BoxCells buildBoxCells(const BoxRegion& region, const BoxMasks& masks) {
+  const int dx = region.dims[0], dy = region.dims[1], dz = region.dims[2], n = region.n, w = region.words();
+  const int nx = region.size[0], ny = region.size[1], nz = region.size[2];
+  // One byte a cell, with a cell of air all round, so the neighbour reads
+  // need no bounds tests.
+  const size_t px = dx + 2, py = dy + 2, plane = px * py;
+  std::vector<uint8_t> occ(plane * (dz + 2), 0);
+  BoxCells out;
+  for (int bz = 0; bz < nz; ++bz) {
+    for (int by = 0; by < ny; ++by) {
+      for (int bx = 0; bx < nx; ++bx) {
+        const size_t at = static_cast<size_t>(region.block(bx, by, bz)) * w;
+        bool any = false;
+        for (int i = 0; i < w; ++i) any = any || (masks.solid[at + i] | masks.glass[at + i]);
+        if (!any) continue;
+        for (int b = 0; b < n * n * n; ++b) {
+          const uint8_t kind = getBit(&masks.solid[at], b) ? 1 : getBit(&masks.glass[at], b) ? 2 : 0;
+          if (!kind) continue;
+          const int y = by * n + (b / n) % n;
+          occ[(bz * n + b / (n * n) + 1) * plane + (y + 1) * px + bx * n + b % n + 1] = kind;
+          out.top = std::max(out.top, y + 1);
+        }
+      }
+    }
+  }
+  // Touched cells: 3, open, but surface cells whatever is beside them.
+  for (uint32_t v : masks.touch) {
+    const auto [x, y, z] = unpackCell(v);
+    uint8_t& o = occ[(z + 1) * plane + (y + 1) * px + x + 1];
+    if (!o) o = 3;
+  }
+  for (int z = 0; z < dz; ++z) {
+    for (int y = 0; y < dy; ++y) {
+      size_t o = (z + 1) * plane + (y + 1) * px + 1;
+      for (int x = 0; x < dx; ++x, ++o) {
+        if (occ[o] == 1) continue;
+        if (occ[o] == 3 || (occ[o + 1] | occ[o - 1] | occ[o + px] | occ[o - px] | occ[o + plane] | occ[o - plane])) {
+          out.cells.push_back(packCell(x, y, z));
+        }
+      }
+    }
+  }
+  return out;
+}
+
+BoxBricks buildBoxBricks(const BoxRegion& region, const BoxCells& cells) {
+  BoxBricks b;
+  b.of.assign(region.blocks(), kNoBrick);
+  const int n = region.n;
+  for (uint32_t v : cells.cells) {
+    const auto [x, y, z] = unpackCell(v);
+    b.of[region.block(x / n, y / n, z / n)] = 0;
+  }
+  for (uint32_t& k : b.of) {
+    if (k != kNoBrick) k = b.count++;
+  }
+  return b;
+}
+
+double boxRay(const BoxRegion& region, const BoxMasks& masks, const std::array<int, 3>& c, const Vec3& dir,
+              double maxT, int top) {
+  int x = c[0], y = c[1], z = c[2];
+  const double v[3] = {dir.x, dir.y, dir.z};
+  int s[3];
+  double td[3], tm[3];
+  for (int a = 0; a < 3; ++a) {
+    s[a] = v[a] > 0 ? 1 : v[a] < 0 ? -1 : 0;
+    td[a] = std::abs(v[a]) > 1e-6 ? 1 / std::abs(v[a]) : 1e30;
+    tm[a] = td[a] * 0.5;
+  }
+  const auto& d = region.dims;
+  const int steps = d[0] + d[1] + d[2] + 3;
+  for (int i = 0; i < steps; ++i) {
+    double t;
+    if (tm[0] <= tm[1] && tm[0] <= tm[2]) {
+      t = tm[0], x += s[0], tm[0] += td[0];
+    } else if (tm[1] <= tm[2]) {
+      t = tm[1], y += s[1], tm[1] += td[1];
+    } else {
+      t = tm[2], z += s[2], tm[2] += td[2];
+    }
+    if (t >= maxT || y >= top) break;
+    if (x < 0 || y < 0 || z < 0 || x >= d[0] || y >= d[1] || z >= d[2]) break;
+    if (boxKind(region, masks, x, y, z) == 1) return 0;
+  }
+  return 1;
+}
+
+double boxSun(const BoxRegion& region, const BoxMasks& masks, int top, const std::array<int, 3>& c, const Vec3& sunDir) {
+  if (sunDir.y <= 0) return 0;
+  return boxRay(region, masks, c, sunDir, std::numeric_limits<double>::infinity(), top);
+}
+
+double boxSky(const BoxRegion& region, const BoxMasks& masks, int top, const std::array<int, 3>& c) {
+  const double reach = kSkyReachMetres / region.cellMetres();
+  double sum = 0;
+  for (int k = 0; k < kSkyRays; ++k) sum += boxRay(region, masks, c, skyDir(k), reach, top);
+  return sum / kSkyRays;
+}
+
+BoxLightBuild buildBoxLight(const World& world, int n) {
+  const auto t0 = std::chrono::steady_clock::now();
+  BoxLightBuild b;
+  b.region = boxLightRegion(world, n);
+  b.masks = buildBoxMasks(b.region, world);
+  b.cells = buildBoxCells(b.region, b.masks);
+  b.bricks = buildBoxBricks(b.region, b.cells);
+  b.ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+  return b;
+}
+
+}  // namespace bxbe

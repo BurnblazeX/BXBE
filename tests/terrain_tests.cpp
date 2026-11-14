@@ -1,0 +1,225 @@
+// --- The whiteworld's geometry: buried faces, the terrain mesh, the camera ---
+#include <doctest/doctest.h>
+
+#include <cmath>
+#include <format>
+
+#include "engine/render/camera.h"
+#include "engine/render/sky.h"
+#include "engine/render/terrain_mesh.h"
+#include "engine/world/faces.h"
+#include "golden.h"
+
+using namespace bxbe;
+
+namespace {
+
+Block blockOf(const char* json) { return *blockFromRows(*parseJson(json)); }
+
+World loadRaw(const std::string& name) {
+  World w;
+  w.load(unpackZone(golden::bytes(golden::dir() / (name + ".raw"))), name);
+  return w;
+}
+
+// Every triangle faces along its vertices' normal (wound counter-clockwise from outside).
+bool woundOutward(const TerrainMesh& m) {
+  for (size_t i = 0; i + 2 < m.indices.size(); i += 3) {
+    const float* a = m.vertices[m.indices[i]].pos;
+    const float* b = m.vertices[m.indices[i + 1]].pos;
+    const float* c = m.vertices[m.indices[i + 2]].pos;
+    const float e1[3] = {b[0] - a[0], b[1] - a[1], b[2] - a[2]}, e2[3] = {c[0] - a[0], c[1] - a[1], c[2] - a[2]};
+    const float cr[3] = {e1[1] * e2[2] - e1[2] * e2[1], e1[2] * e2[0] - e1[0] * e2[2], e1[0] * e2[1] - e1[1] * e2[0]};
+    const auto n = vertexNormal(m.vertices[m.indices[i]].packed);
+    const float area = std::sqrt(cr[0] * cr[0] + cr[1] * cr[1] + cr[2] * cr[2]);
+    if (area > 1e-9f && cr[0] * n[0] + cr[1] * n[1] + cr[2] * n[2] <= 0) return false;
+  }
+  return true;
+}
+
+}  // namespace
+
+TEST_CASE("buried faces are as WebBXB buries them") {
+  const JsonValue g = golden::json("faces.json");
+  for (const std::string name : {"test_area", "dev_level"}) {
+    CAPTURE(name);
+    const World w = loadRaw(name);
+    const auto& rows = g.get(name)->asArray();
+    std::unordered_map<int64_t, std::vector<Box36>> cache;
+    const BoxesAt at = [&](int x, int y, int z) -> const std::vector<Box36>& {
+      const int64_t k = (int64_t{x} << 40) ^ (int64_t{y} << 20) ^ (z & 0xFFFFF);
+      auto it = cache.find(k);
+      if (it == cache.end()) it = cache.emplace(k, opaqueBoxes(w.block(x, y, z))).first;
+      return it->second;
+    };
+    size_t i = 0;
+    bool ok = true;
+    w.blocks().forEachBlock([&](int x, int y, int z, const Block& b) {
+      for (const Part& p : b.view()) {
+        for (const Box36& box : drawnBoxes(p)) {
+          if (i >= rows.size()) {
+            ok = false;
+            return;
+          }
+          const auto& r = rows[i++].asArray();
+          const bool same = r[0].asNumber() == x && r[1].asNumber() == y && r[2].asNumber() == z &&
+                            exposedFaceMask(x, y, z, box, isSlope(p), at) == static_cast<int>(r[3].asNumber());
+          if (!same) {
+            const std::string label = std::format("{} {} {}", x, y, z);
+            CAPTURE(label);
+            CHECK(same);
+            ok = false;
+          }
+        }
+      }
+    });
+    CHECK(ok);
+    CHECK(i == rows.size());
+  }
+}
+
+TEST_CASE("covering rectangles") {
+  const Rect36 face{0, 36, 0, 36};
+  const Rect36 halves[] = {{0, 18, 0, 36}, {18, 36, 0, 36}};
+  CHECK(rectCovered(face, halves));
+  const Rect36 most[] = {{0, 18, 0, 36}, {18, 36, 0, 30}};
+  CHECK_FALSE(rectCovered(face, most));
+  CHECK_FALSE(rectCovered(face, {}));
+}
+
+TEST_CASE("a lone block is six outward faces; neighbours bury theirs") {
+  World w;
+  w.setBlock(0, 0, 0, blockOf(R"([["marble"]])"));
+  TerrainMesh m = meshWorld(w);
+  CHECK(m.vertices.size() == 24);
+  CHECK(m.indices.size() == 36);
+  CHECK(woundOutward(m));
+  // It sits on its cell: 1.5 m across, centred on the block's coordinate.
+  float lo = 1e9f, hi = -1e9f;
+  for (const auto& v : m.vertices) {
+    lo = std::min(lo, v.pos[0]);
+    hi = std::max(hi, v.pos[0]);
+  }
+  CHECK(lo == doctest::Approx(-0.75));
+  CHECK(hi == doctest::Approx(0.75));
+
+  w.setBlock(1, 0, 0, blockOf(R"([["marble"]])"));
+  m = meshWorld(w);
+  CHECK(m.indices.size() == 10 * 6);  // the two faces between are buried
+  // Two slabs stacked into one tile with a glass one: the glass hides nothing.
+  World s;
+  s.setBlock(0, 0, 0, blockOf(R"([["marble","slab"],["glass","slab",null,null,3]])"));
+  m = meshWorld(s);
+  // The opaque slab's top under the glass is drawn (glass hides nothing); the
+  // glass slab's underside, on the opaque one, is buried.
+  CHECK(m.indices.size() == 11 * 6);
+  CHECK(woundOutward(m));
+}
+
+TEST_CASE("a slope is drawn as its plane, leaning back from uphill") {
+  for (const char* facing : {"N", "E", "S", "W"}) {
+    CAPTURE(facing);
+    World w;
+    w.setBlock(0, 0, 0, *blockFromRows(JsonValue::array({JsonValue::array({"grass", "slope", facing, "high"})})));
+    const TerrainMesh m = meshWorld(w);
+    CHECK(m.indices.size() == 8 * 3);  // the plane, the uphill side, two side triangles, the floor
+    CHECK(woundOutward(m));
+    const auto step = std::string(facing) == "N" ? std::array<int, 2>{0, -1}
+                      : std::string(facing) == "S" ? std::array<int, 2>{0, 1}
+                      : std::string(facing) == "W" ? std::array<int, 2>{-1, 0}
+                                                    : std::array<int, 2>{1, 0};
+    bool sawPlane = false;
+    for (const auto& v : m.vertices) {
+      const auto n = vertexNormal(v.packed);
+      if (n[1] > 0.1f && n[1] < 0.9f) {
+        sawPlane = true;
+        CHECK(n[0] * step[0] + n[2] * step[1] < 0);  // its normal leans away from uphill
+      }
+    }
+    CHECK(sawPlane);
+  }
+}
+
+TEST_CASE("voxel AO: a wall beside a floor darkens the floor's near corners") {
+  World w;
+  for (int x = 0; x < 3; ++x) {
+    for (int z = 0; z < 3; ++z) w.setBlock(x, 0, z, blockOf(R"([["grass"]])"));
+  }
+  w.setBlock(1, 1, 0, blockOf(R"([["marble"]])"));  // north of the middle, one up
+  // The middle's top: its -z corners see the wall, its +z corners nothing.
+  const auto ao = faceCornerAO(w, 1, 0, 1, {0, 1, 0});
+  CHECK(ao == std::array<int, 4>{2, 2, 3, 3});
+  // Into a corner of two walls: fully enclosed there.
+  w.setBlock(0, 1, 1, blockOf(R"([["marble"]])"));
+  CHECK(faceCornerAO(w, 1, 0, 1, {0, 1, 0})[0] == 0);
+  // The mesh carries them: the middle top's corner (a, b) = (0, 0) is at x, z = 0.75 m.
+  const TerrainMesh m = meshWorld(w);
+  bool found = false;
+  for (const auto& v : m.vertices) {
+    if (v.pos[0] == 0.75f && v.pos[1] == 0.75f && v.pos[2] == 0.75f && v.ab[0] == 0 && v.ab[1] == 0 &&
+        vertexNormal(v.packed)[1] > 0.9f) {
+      found = true;
+      CHECK(vertexAO(v.packed) == std::array<int, 4>{0, 2, 2, 3});
+    }
+  }
+  CHECK(found);
+}
+
+TEST_CASE("WebBXB's zones mesh whole") {
+  for (const std::string name : {"dev_level", "test_b", "test_area"}) {
+    CAPTURE(name);
+    const World w = loadRaw(name);
+    const TerrainMesh m = meshWorld(w);
+    CHECK(m.indices.size() > 1000);
+    CHECK(m.indices.size() % 3 == 0);
+    bool inRange = true;
+    for (uint32_t i : m.indices) inRange = inRange && i < m.vertices.size();
+    CHECK(inRange);
+    CHECK(woundOutward(m));
+    MESSAGE(name << ": " << m.indices.size() / 3 << " triangles, " << m.vertices.size() << " vertices");
+  }
+}
+
+TEST_CASE("the camera orbits its pivot, and Q/E turn it a quarter") {
+  CameraRig rig;
+  rig.pivot = {10, 1, 5};
+  rig.settle();
+  const Vec3 eye = rig.eye();
+  CHECK(eye.distanceTo(rig.pivot) == doctest::Approx(kExploreFraming.distance));
+  CHECK(eye.y > rig.pivot.y);
+  CHECK(eye.z > rig.pivot.z);  // heading 0 looks north, from the south
+  // The pivot is in the middle of the picture, in front.
+  const auto c = rig.viewProjection(16.0 / 9).apply(rig.pivot.x, rig.pivot.y, rig.pivot.z);
+  CHECK(c[0] / c[3] == doctest::Approx(0).epsilon(1e-5).scale(1));
+  CHECK(c[1] / c[3] == doctest::Approx(0).epsilon(1e-5).scale(1));
+  CHECK(c[2] / c[3] > 0);
+  CHECK(c[2] / c[3] < 1);
+  // Above the pivot is up on screen: clip y down, so negative.
+  const auto up = rig.viewProjection(16.0 / 9).apply(rig.pivot.x, rig.pivot.y + 1, rig.pivot.z);
+  CHECK(up[1] / up[3] < 0);
+  // Nearer is deeper (reversed Z).
+  const auto near = rig.viewProjection(16.0 / 9).apply((eye.x + rig.pivot.x) / 2, (eye.y + rig.pivot.y) / 2,
+                                                       (eye.z + rig.pivot.z) / 2);
+  CHECK(near[2] / near[3] > c[2] / c[3]);
+
+  rig.turn(1);
+  for (int i = 0; i < 300; ++i) rig.update(1.0 / 60, {});
+  CHECK(rig.heading == doctest::Approx(std::numbers::pi / 2).epsilon(1e-4));
+  // Free cam: W flies the pivot away from the camera, whatever the turn.
+  const Vec3 before = rig.pivot, eyeBefore = rig.eye();
+  CameraKeys w;
+  w.w = true;
+  rig.update(0.5, w);
+  const Vec3 moved = rig.pivot - before, away = (before - eyeBefore);
+  CHECK(moved.x * away.x + moved.z * away.z > 0);
+  CHECK(moved.length() == doctest::Approx(kFreeCamSpeed * 0.5));
+}
+
+TEST_CASE("the sun rises in the east and is gone at night") {
+  const Vec3 dawn = sunForHour(6), noon = sunForHour(12), dusk = sunForHour(18);
+  CHECK(dawn.x == doctest::Approx(1));
+  CHECK(noon.y > 0.8);
+  CHECK(dusk.x == doctest::Approx(-1));
+  CHECK(sunAboveHorizon(sunForHour(0)) == 0);
+  CHECK(sunAboveHorizon(noon) == 1);
+}

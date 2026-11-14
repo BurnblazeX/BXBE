@@ -42,11 +42,14 @@
 #include "engine/offscreen.h"
 #include "engine/renderdoc.h"
 #include "engine/renderer.h"
+#include "engine/render/camera.h"
+#include "engine/render/sky.h"
 #include "engine/sim/clock.h"
 #include "engine/store.h"
 #include "engine/swapchain.h"
 #include "engine/tier.h"
 #include "engine/world/world.h"
+#include "engine/world/movement.h"
 #include "engine/world/world_commands.h"
 #include "version.h"
 
@@ -233,6 +236,35 @@ int run(const Args& args, const Store& store) {
   // Game time (sim/clock.h): 60 Hz ticks, and the world clock's hour. The day
   // cycle starts stopped, as WebBXB's does. Headless, each frame is one tick
   // (times timescale), so a run comes out the same every time.
+  // The camera (render/camera.h): free cam until there's a character. A zone
+  // that loads puts its pivot on the zone's start.
+  CameraRig rig;
+  uint64_t rigLoads = 0;
+  auto standRig = [&](int x, int z) {
+    const auto y = columnTop(world, x, z);
+    rig.pivot = y ? standPosition(world, {x, *y, z}) : Vec3{x * kBlockMetres, 0, z * kBlockMetres};
+  };
+  console.addCommand("cam", "cam [turn <quarters> | at <x> <z>]",
+                     "the camera: where it looks, or turn it (Q/E) or stand its pivot on a column, settled at once",
+                     [&](const CommandArgs& a, CommandOutput& out) {
+                       int v[2] = {};
+                       auto num = [](const std::string& s, int* r) {
+                         const auto res = std::from_chars(s.data(), s.data() + s.size(), *r);
+                         return res.ec == std::errc{} && res.ptr == s.data() + s.size();
+                       };
+                       if (a.size() == 3 && a[1] == "turn" && num(a[2], &v[0])) {
+                         rig.rotationStep = v[0];
+                       } else if (a.size() == 4 && a[1] == "at" && num(a[2], &v[0]) && num(a[3], &v[1])) {
+                         standRig(v[0], v[1]);
+                       } else if (a.size() != 1) {
+                         return out.fail("usage: cam [turn <quarters> | at <x> <z>]");
+                       }
+                       if (a.size() > 1) rig.settle();
+                       out.print(std::format("pivot {:.2f} {:.2f} {:.2f}, turn {} (heading {:.1f} deg), {:.1f} m at {:.1f} deg",
+                                             rig.pivot.x, rig.pivot.y, rig.pivot.z, rig.rotationStep,
+                                             rig.heading * 180 / std::numbers::pi, rig.distance,
+                                             rig.pitch * 180 / std::numbers::pi));
+                     });
   TickClock ticks;
   WorldClock worldClock(9);
   ticks.every(1, [&](double, int64_t) { worldClock.tick(); });
@@ -383,6 +415,11 @@ int run(const Args& args, const Store& store) {
                          out.print(m.active ? std::format("{}: on", m.name)
                                             : std::format("{}: off ({}); {}", m.name, m.why, m.fallback));
                        }
+                     });
+  console.addCommand("boxlight_stats", "boxlight_stats", "the box light's region and surface cells (off: boxlight 0)",
+                     [&](const CommandArgs& a, CommandOutput& out) {
+                       if (a.size() != 1) return out.fail("usage: boxlight_stats");
+                       out.print(renderer.boxLightStats());
                      });
   console.addCommand("tiers", "tiers", "lists the tiers this device can run", [&](const CommandArgs&, CommandOutput& out) {
     for (Tier t : {Tier::C, Tier::B, Tier::A}) {
@@ -609,6 +646,11 @@ int run(const Args& args, const Store& store) {
       if (windowed && devui.processEvent(e)) continue;
       switch (e.type) {
         case SDL_EVENT_QUIT: running = false; break;
+        case SDL_EVENT_KEY_DOWN:
+          // Q/E turn the camera a quarter (as WebBXB's do).
+          if (!e.key.repeat && e.key.scancode == SDL_SCANCODE_Q) rig.turn(1);
+          if (!e.key.repeat && e.key.scancode == SDL_SCANCODE_E) rig.turn(-1);
+          break;
         case SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED:
           // SDL also sends this as the window first appears; rebuild only
           // when the size really differs.
@@ -651,7 +693,8 @@ int run(const Args& args, const Store& store) {
     }
 
     const Uint64 now = SDL_GetPerformanceCounter();
-    ticks.advance((windowed ? static_cast<double>(now - lastFrame) / ticksPerSecond : kTickSeconds) * timeScale.getFloat());
+    const double frameSeconds = windowed ? static_cast<double>(now - lastFrame) / ticksPerSecond : kTickSeconds;
+    ticks.advance(frameSeconds * timeScale.getFloat());
     lastFrame = now;
     ++statsFrames;
     if (now - statsStart >= static_cast<Uint64>(ticksPerSecond / 2)) {
@@ -674,6 +717,31 @@ int run(const Args& args, const Store& store) {
     if (!renderer.ready()) {
       if (!windowed) log::info("pipelines: {} / {}", renderer.pipelinesBuilt() + 1, renderer.pipelineCount());
       renderer.warmupStep();
+    }
+    // The view: the camera (flown by WASD while no text field has the keys)
+    // and the sun from the world clock's hour.
+    if (world.loads() != rigLoads) {
+      rigLoads = world.loads();
+      if (const Spawn* start = world.spawn()) {
+        rig.pivot = standPosition(world, {start->at[0], start->at[1], start->at[2]});
+      } else if (world.bounds) {
+        standRig(((*world.bounds)[0] + (*world.bounds)[1]) / 2, ((*world.bounds)[2] + (*world.bounds)[3]) / 2);
+      }
+      rig.settle();
+    }
+    CameraKeys camKeys;
+    if (windowed && !devui.wantsKeyboard()) {
+      const bool* keys = SDL_GetKeyboardState(nullptr);
+      camKeys = {keys[SDL_SCANCODE_W], keys[SDL_SCANCODE_A], keys[SDL_SCANCODE_S], keys[SDL_SCANCODE_D]};
+    }
+    rig.update(std::min(frameSeconds, 0.1), camKeys);
+    {
+      const auto [w, h] = targetSize();
+      TerrainFrame view;
+      view.viewProjection = rig.viewProjection(h ? static_cast<double>(w) / h : 1.0);
+      view.sunDir = sunForHour(worldClock.hour(ticks.alpha()));
+      view.sun = 1.2 * sunAboveHorizon(view.sunDir);
+      renderer.setScene(&world, view);
     }
     renderer.update(shaderWatch.getBool());
     const auto before = [&](VkCommandBuffer cmd, uint32_t f) { renderer.recordOffscreen(cmd, f); };

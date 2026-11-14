@@ -2,9 +2,11 @@
 
 // --- The renderer: the frame graph, its passes, shaders and the cache ---
 //
-// A00//03's frame: the test pattern (a compute pass, the `testpattern`
-// module) fills the scene image, the output pass copies it to the screen, and
-// the dev UI draws on top. With the module off, the scene is cleared instead.
+// The frame: the terrain (the `terrain` module, render/terrain.h) draws the
+// world into the scene image, the output pass copies it to the screen, and
+// the dev UI draws on top. The test pattern (a compute pass, the
+// `testpattern` module, off by default) can fill the scene instead; with
+// both off, the scene is cleared.
 // Everything GPU-side is made in create() and freed in destroy(), so a tier
 // change rebuilds it with the device.
 #include <volk.h>
@@ -15,6 +17,7 @@
 #include <vector>
 
 #include "engine/framegraph.h"
+#include "engine/render/terrain.h"
 #include "engine/pipecache.h"
 #include "engine/shaders.h"
 
@@ -39,6 +42,9 @@ class Renderer {
   // Once a frame, before recording: shader watching and pipeline rebuilds.
   void update(bool watchShaders);
   bool reloadShaders();
+  // What the terrain draws this frame: the world (nullptr for none) and the view.
+  void setScene(const World* world, const TerrainFrame& frame);
+  std::string boxLightStats() const { return terrain_.boxLightStats(); }
 
   void recordOffscreen(VkCommandBuffer cmd, uint32_t frame);
   void recordInPass(VkCommandBuffer cmd, uint32_t frame);
@@ -60,11 +66,13 @@ class Renderer {
   bool buildPipelines();
   bool buildPattern();
   bool buildOutput();
+  bool buildTerrain();
   void writeDescriptors();
 
   ModuleRegistry& modules_;
   FrameGraph graph_;
   ImageHandle scene_;
+  TerrainPass terrain_;
   ShaderLibrary shaders_;
   PipelineCache cache_;
   std::unique_ptr<Passes> p_;

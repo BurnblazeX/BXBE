@@ -87,6 +87,8 @@ class World {
   // Replaces the world with a level, any version (migrateLevel). The name is
   // the level's, else `fallbackName`. Throws ZoneError.
   void load(const Level& level, std::optional<std::string> fallbackName = std::nullopt);
+  // How many zones have loaded: what follows a zone (the camera's pivot) resets when it moves.
+  uint64_t loads() const { return loads_; }
   // The world as a v4 level: its chunks in the order they were made, a
   // palette of only the block types in use, in the order they're first met.
   // The bounds grow to take in any block outside them.
@@ -118,6 +120,7 @@ class World {
   }
   ChunkWorld blocks_;
   std::unordered_map<int64_t, EntityId> occupants_;
+  uint64_t loads_ = 0;
 };
 
 // "dev_level: 4056 blocks in 26 chunks, 37 kinds of block, 70 models, 2 spawns, 1 exit"

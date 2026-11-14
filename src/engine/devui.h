@@ -54,6 +54,8 @@ class DevUi {
   void render(VkCommandBuffer cmd);  // inside the frame's render pass
 
   bool consoleOpen() const { return consoleOpen_; }
+  // ImGui has the keyboard (a text field, the console): the game leaves the keys alone.
+  bool wantsKeyboard() const;
   // Faded (the default): grey-blue and soft. Dark: ImGui's own dark theme.
   void setTheme(bool faded);
   void setConsoleOpen(bool open);
