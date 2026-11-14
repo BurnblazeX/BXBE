@@ -49,18 +49,23 @@ class DevUi {
   void newFrame();
   void drawConsole(Console& console);
   void drawOverlay(const OverlayInfo& info);
+  // The warm-up screen: pipelines being built for this GPU (plan 2.0).
+  void drawProgress(size_t done, size_t total);
   void render(VkCommandBuffer cmd);  // inside the frame's render pass
 
   bool consoleOpen() const { return consoleOpen_; }
+  // Faded (the default): grey-blue and soft. Dark: ImGui's own dark theme.
+  void setTheme(bool faded);
   void setConsoleOpen(bool open);
 
  private:
   static int inputCallback(ImGuiInputTextCallbackData* data);
-  ImVec4 colour(const std::array<float, 4>& srgb) const;  // as the target wants it
+  ImVec4 colour(const ImVec4& theme) const;  // the theme's colour, as the target wants it
+  void applyTheme();
 
   SDL_Window* window_ = nullptr;
-  std::vector<std::array<float, 4>> styleColours_;  // the theme, in sRGB
-  bool linear_ = false;                             // the target is sRGB: colours go in linear
+  bool faded_ = true;   // the faded grey-blue theme (devui_theme)
+  bool linear_ = false;  // the target is sRGB: colours go in linear
   bool context_ = false;
   bool gpu_ = false;  // both backends are running
   bool frame_ = false;

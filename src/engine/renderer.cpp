@@ -43,7 +43,8 @@ struct Renderer::Passes {
   VkSampler nearest = VK_NULL_HANDLE;
 };
 
-Renderer::Renderer(ModuleRegistry& modules, RecordFn uiPass) : modules_(modules), p_(std::make_unique<Passes>()) {
+Renderer::Renderer(ModuleRegistry& modules, RecordFn uiPass)
+    : modules_(modules), p_(std::make_unique<Passes>()), uiPass_(uiPass) {
   modules_.add(std::make_unique<TestPatternModule>());
 
   scene_ = graph_.addImage("scene", VK_FORMAT_R16G16B16A16_SFLOAT,
@@ -159,15 +160,29 @@ bool Renderer::create(Gpu& gpu, const RenderTarget& swapchain, const ShaderLibra
   if (!graph_.resize(swapchain.extent())) return false;
   writeDescriptors();
   shaderGeneration_ = shaders_.generation();
-  return buildPipelines();
+  jobs_ = {[this] { return buildPattern(); }, [this] { return buildOutput(); }};
+  warmed_ = 0;
+  if (!cache_.warm()) {
+    log::info("pipelines: building {} for this GPU (first launch or a new driver)", jobs_.size());
+    return true;
+  }
+  while (!ready()) {
+    if (!warmupStep()) return false;
+  }
+  return true;
 }
 
 bool Renderer::buildPipelines() {
-  // New pipelines are built beside the old ones; a pipeline that fails to
-  // build (a bad hot-reloaded shader) leaves the old one running.
-  VkDevice dev = gpu_->device;
-  VkPipeline pattern = VK_NULL_HANDLE, output = VK_NULL_HANDLE;
+  const bool pattern = buildPattern();
+  const bool output = buildOutput();
+  return pattern && output;
+}
 
+// Each pipeline is built beside the old one; one that fails to build (a bad
+// hot-reloaded shader) leaves the old one running.
+bool Renderer::buildPattern() {
+  VkDevice dev = gpu_->device;
+  VkPipeline pattern = VK_NULL_HANDLE;
   VkComputePipelineCreateInfo cp{VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO};
   cp.stage = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO};
   cp.stage.stage = VK_SHADER_STAGE_COMPUTE_BIT;
@@ -176,9 +191,16 @@ bool Renderer::buildPipelines() {
   cp.layout = p_->patternLayout;
   if (vkCreateComputePipelines(dev, cache_.handle(), 1, &cp, nullptr, &pattern) != VK_SUCCESS) {
     log::error("the test pattern's pipeline didn't build");
-    pattern = VK_NULL_HANDLE;
+    return p_->pattern != VK_NULL_HANDLE;
   }
+  if (p_->pattern) vkDestroyPipeline(dev, p_->pattern, nullptr);
+  p_->pattern = pattern;
+  return true;
+}
 
+bool Renderer::buildOutput() {
+  VkDevice dev = gpu_->device;
+  VkPipeline output = VK_NULL_HANDLE;
   VkPipelineShaderStageCreateInfo stages[2] = {{VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO},
                                                {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO}};
   stages[0].stage = VK_SHADER_STAGE_VERTEX_BIT;
@@ -226,18 +248,37 @@ bool Renderer::buildPipelines() {
   gp.subpass = 0;
   if (vkCreateGraphicsPipelines(dev, cache_.handle(), 1, &gp, nullptr, &output) != VK_SUCCESS) {
     log::error("the output pass's pipeline didn't build");
-    output = VK_NULL_HANDLE;
+    return p_->output != VK_NULL_HANDLE;
   }
+  if (p_->output) vkDestroyPipeline(dev, p_->output, nullptr);
+  p_->output = output;
+  return true;
+}
 
-  if (pattern) {
-    if (p_->pattern) vkDestroyPipeline(dev, p_->pattern, nullptr);
-    p_->pattern = pattern;
+// --- Warm-up: building the pipelines (plan 2.0) ---
+//
+// With a usable cache the driver has done this before and it's quick: all of
+// them are built in create(). Without one (the first launch, a new driver)
+// they're built one a frame, behind the progress screen, and the cache is
+// saved the moment they're done.
+bool Renderer::warmupStep() {
+  if (ready()) return true;
+  // A rebuild (`warmup`) replaces pipelines the last frames may still be
+  // using; frames during the warm-up use none, so one wait at the start does.
+  if (warmed_ == 0) vkDeviceWaitIdle(gpu_->device);
+  const bool ok = jobs_[warmed_]();
+  if (warmupDelayMs_ > 0) SDL_Delay(static_cast<uint32_t>(warmupDelayMs_));
+  ++warmed_;
+  if (ready()) {
+    cache_.save();
+    log::info("pipelines: {} built, cache saved", jobs_.size());
   }
-  if (output) {
-    if (p_->output) vkDestroyPipeline(dev, p_->output, nullptr);
-    p_->output = output;
-  }
-  return p_->pattern && p_->output;
+  return ok;
+}
+
+void Renderer::restartWarmup() {
+  warmed_ = 0;
+  log::info("pipelines: rebuilding {} behind the progress screen", jobs_.size());
 }
 
 void Renderer::writeDescriptors() {
@@ -304,11 +345,16 @@ bool Renderer::reloadShaders() {
 }
 
 void Renderer::recordOffscreen(VkCommandBuffer cmd, uint32_t frame) {
+  if (!ready()) return;  // warming up: the progress screen only
   const double time = static_cast<double>(SDL_GetTicksNS() - startNs_) / 1e9;
   graph_.recordOffscreen(cmd, frame, time, modules_);
 }
 
 void Renderer::recordInPass(VkCommandBuffer cmd, uint32_t frame) {
+  if (!ready()) {
+    uiPass_(cmd, PassContext{graph_.extent(), 0.0, frame});
+    return;
+  }
   const double time = static_cast<double>(SDL_GetTicksNS() - startNs_) / 1e9;
   graph_.recordSwapchain(cmd, frame, time);
 }

@@ -10,6 +10,7 @@
 #include <volk.h>
 
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <vector>
 
@@ -42,12 +43,23 @@ class Renderer {
   void recordOffscreen(VkCommandBuffer cmd, uint32_t frame);
   void recordInPass(VkCommandBuffer cmd, uint32_t frame);
 
+  // Warm-up: false until every pipeline is built. Without a usable cache
+  // they're built one per warmupStep(), behind the progress screen.
+  bool ready() const { return warmed_ >= jobs_.size(); }
+  size_t pipelinesBuilt() const { return warmed_; }
+  size_t pipelineCount() const { return jobs_.size(); }
+  bool warmupStep();      // builds the next one; false if it failed
+  void restartWarmup();   // `warmup`: through the progress screen again
+  void setWarmupDelay(int ms) { warmupDelayMs_ = ms; }  // to see the screen on a fast GPU
+
   const std::vector<FrameGraph::Timing>& timings() const { return graph_.timings(); }
   bool canReloadShaders() const { return shaders_.canRecompile(); }
 
  private:
   struct Passes;
   bool buildPipelines();
+  bool buildPattern();
+  bool buildOutput();
   void writeDescriptors();
 
   ModuleRegistry& modules_;
@@ -61,6 +73,10 @@ class Renderer {
   uint64_t shaderGeneration_ = 0;
   uint64_t imageGeneration_ = 0;
   uint64_t startNs_ = 0;
+  RecordFn uiPass_;
+  std::vector<std::function<bool()>> jobs_;
+  size_t warmed_ = 0;
+  int warmupDelayMs_ = 0;
 };
 
 }  // namespace bxbe

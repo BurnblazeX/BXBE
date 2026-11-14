@@ -8,6 +8,7 @@
 #include <algorithm>
 #include <cctype>
 #include <cmath>
+#include <cstdio>
 
 #include "engine/gpu.h"
 #include "engine/rendertarget.h"
@@ -24,6 +25,7 @@ void checkVk(VkResult r) {
 // ImGui's colours are sRGB values. On an sRGB target the hardware encodes
 // what the shader writes, so they go in as linear values or the UI washes out.
 float srgbToLinear(float c) { return c <= 0.04045f ? c / 12.92f : std::pow((c + 0.055f) / 1.055f, 2.4f); }
+float linearToSrgb(float c) { return c <= 0.0031308f ? c * 12.92f : 1.055f * std::pow(c, 1.0f / 2.4f) - 0.055f; }
 
 bool isSrgb(VkFormat f) {
   return f == VK_FORMAT_B8G8R8A8_SRGB || f == VK_FORMAT_R8G8B8A8_SRGB || f == VK_FORMAT_A8B8G8R8_SRGB_PACK32;
@@ -46,9 +48,6 @@ bool DevUi::init(SDL_Window* window, const std::filesystem::path& iniFile) {
   iniFile_ = iniFile.string();
   io.IniFilename = iniFile_.c_str();
 
-  ImGui::StyleColorsDark();
-  styleColours_.clear();
-  for (const ImVec4& c : ImGui::GetStyle().Colors) styleColours_.push_back({c.x, c.y, c.z, c.w});
   float scale = SDL_GetWindowDisplayScale(window);
   if (scale <= 0.0f) scale = 1.0f;
   ImGuiStyle& style = ImGui::GetStyle();
@@ -67,8 +66,7 @@ bool DevUi::initGpu(Gpu& gpu, const RenderTarget& swapchain) {
     return false;
   }
   linear_ = isSrgb(swapchain.format());
-  ImGuiStyle& style = ImGui::GetStyle();
-  for (size_t i = 0; i < styleColours_.size(); ++i) style.Colors[i] = colour(styleColours_[i]);
+  applyTheme();
   ImGui_ImplVulkan_InitInfo info{};
   info.ApiVersion = gpu.instanceVersion;
   info.Instance = gpu.instance;
@@ -97,9 +95,27 @@ bool DevUi::initGpu(Gpu& gpu, const RenderTarget& swapchain) {
   return true;
 }
 
-ImVec4 DevUi::colour(const std::array<float, 4>& c) const {
-  if (!linear_) return {c[0], c[1], c[2], c[3]};
-  return {srgbToLinear(c[0]), srgbToLinear(c[1]), srgbToLinear(c[2]), c[3]};
+ImVec4 DevUi::colour(const ImVec4& theme) const {
+  // Faded: ImGui's dark theme with each colour run through the sRGB curve
+  // once more, so greys rise and blues soften. It's the look A00//02 had by
+  // accident (the colours encoded twice), kept on purpose.
+  ImVec4 c = theme;
+  if (faded_) c = {linearToSrgb(c.x), linearToSrgb(c.y), linearToSrgb(c.z), c.w};
+  if (linear_) c = {srgbToLinear(c.x), srgbToLinear(c.y), srgbToLinear(c.z), c.w};
+  return c;
+}
+
+void DevUi::setTheme(bool faded) {
+  faded_ = faded;
+  applyTheme();
+}
+
+void DevUi::applyTheme() {
+  if (!context_) return;
+  ImGuiStyle dark;
+  ImGui::StyleColorsDark(&dark);
+  ImGuiStyle& style = ImGui::GetStyle();
+  for (int i = 0; i < ImGuiCol_COUNT; ++i) style.Colors[i] = colour(dark.Colors[i]);
 }
 
 void DevUi::swapchainRebuilt(const RenderTarget& swapchain) {
@@ -230,8 +246,8 @@ void DevUi::drawConsole(Console& console) {
       while (clipper.Step()) {
         for (int i = clipper.DisplayStart; i < clipper.DisplayEnd; ++i) {
           const log::Line& l = lines_[static_cast<size_t>(i)];
-          const ImVec4 c = colourFor(l);
-          ImGui::PushStyleColor(ImGuiCol_Text, colour({c.x, c.y, c.z, c.w}));
+          const ImVec4 c = colour(colourFor(l));
+          ImGui::PushStyleColor(ImGuiCol_Text, c);
           ImGui::TextUnformatted(l.text.c_str(), l.text.c_str() + l.text.size());
           ImGui::PopStyleColor();
         }
@@ -282,6 +298,31 @@ void DevUi::drawOverlay(const OverlayInfo& info) {
     ImGui::Text("%s, %s", info.device.c_str(), info.tier.c_str());
     if (!info.gpu.empty()) ImGui::Separator();
     for (const auto& [name, ms] : info.gpu) ImGui::Text("%-12s %6.3f ms", name.c_str(), ms);
+  }
+  ImGui::End();
+}
+
+void DevUi::drawProgress(size_t done, size_t total) {
+  const ImGuiViewport* vp = ImGui::GetMainViewport();
+  const float scale = ImGui::GetStyle().FontScaleDpi;
+  ImGui::SetNextWindowPos(ImVec2(vp->WorkPos.x + vp->WorkSize.x * 0.5f, vp->WorkPos.y + vp->WorkSize.y * 0.5f),
+                          ImGuiCond_Always, ImVec2(0.5f, 0.5f));
+  // A fixed size, not auto-fit: ImGui hides an auto-fit window for its first
+  // frame while it measures it, and the warm-up may only last a few frames.
+  const ImGuiStyle& style = ImGui::GetStyle();
+  const float height = 2.0f * ImGui::GetTextLineHeightWithSpacing() + style.ItemSpacing.y + ImGui::GetFrameHeight() +
+                       2.0f * style.WindowPadding.y;
+  ImGui::SetNextWindowSize(ImVec2(420.0f * scale, height));
+  const ImGuiWindowFlags flags = ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoSavedSettings |
+                                 ImGuiWindowFlags_NoNav | ImGuiWindowFlags_NoInputs | ImGuiWindowFlags_NoDocking;
+  if (ImGui::Begin("##warmup", nullptr, flags)) {
+    ImGui::TextUnformatted("Preparing shaders for this GPU");
+    ImGui::TextDisabled("The first launch, or a new driver: this happens once.");
+    ImGui::Spacing();
+    const float fraction = total ? static_cast<float>(done) / static_cast<float>(total) : 1.0f;
+    char label[32];
+    std::snprintf(label, sizeof(label), "%zu / %zu", done, total);
+    ImGui::ProgressBar(fraction, ImVec2(-1.0f, 0.0f), label);
   }
   ImGui::End();
 }

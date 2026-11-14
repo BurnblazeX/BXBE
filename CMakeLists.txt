@@ -61,9 +61,10 @@ add_library(bxbe_engine STATIC
   src/engine/offscreen.cpp
   src/engine/net.cpp
   src/engine/control.cpp
+  src/engine/renderdoc.cpp
   src/engine/stb.cpp)
 target_include_directories(bxbe_engine PUBLIC src)
-target_include_directories(bxbe_engine PRIVATE ${Stb_INCLUDE_DIR})
+target_include_directories(bxbe_engine PRIVATE ${Stb_INCLUDE_DIR} third_party/renderdoc)
 target_link_libraries(bxbe_engine PUBLIC SDL3::SDL3 volk::volk GPUOpen::VulkanMemoryAllocator imgui::imgui imgui_vulkan
                                          Tracy::TracyClient)
 if(WIN32)
@@ -125,6 +126,13 @@ add_custom_target(bxbe_shaders DEPENDS ${SHADER_OUTPUTS})
 add_dependencies(bxbe bxbe_shaders)
 if(BXBE_DEV)
   target_compile_definitions(bxbe PRIVATE BXBE_DEV BXBE_SHADER_SOURCE_DIR="${SHADER_DIR}" BXBE_SLANGC="${SLANGC}")
+  # Tracy's capture tool, from vcpkg's tracy[cli-tools]: `trace` runs it.
+  find_program(TRACY_CAPTURE tracy-capture HINTS "${VCPKG_INSTALLED_DIR}/${VCPKG_TARGET_TRIPLET}/tools/tracy" NO_DEFAULT_PATH)
+  if(TRACY_CAPTURE)
+    target_compile_definitions(bxbe PRIVATE BXBE_TRACY_CAPTURE="${TRACY_CAPTURE}")
+  else()
+    message(STATUS "tracy-capture not found: `trace` will be unavailable")
+  endif()
 endif()
 
 enable_testing()

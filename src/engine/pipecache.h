@@ -29,11 +29,13 @@ class PipelineCache {
   void destroy();
 
   VkPipelineCache handle() const { return cache_; }
+  bool warm() const { return warm_; }  // it started from this device's saved cache
 
  private:
   VkDevice device_ = VK_NULL_HANDLE;
   VkPipelineCache cache_ = VK_NULL_HANDLE;
   std::filesystem::path file_;
+  bool warm_ = false;
 };
 
 }  // namespace bxbe

@@ -2,11 +2,13 @@
 //
 // A00//04: the window (or --headless), the hardware check, the tier and the
 // device; the console, cvars and modules; the renderer under the dev UI; the
-// control channel and screenshots. Options come first, then console lines:
+// control channel, screenshots, RenderDoc captures and Tracy traces.
+// Options come first, then console lines:
 //   --frames N        run N frames, then exit
 //   --headless        no window: draw offscreen (screenshots), no dev UI
 //   --size WxH        the offscreen size for --headless (1280x720)
 //   --hidden          a window that isn't shown (tests that need the dev UI)
+//   --renderdoc       load RenderDoc, so `capture` can save frames
 //   --tier a|b|c      the tier for this run (A hardware RT, B software, C neither); never saved
 //   --store DIR       where the tier, the config, the crash guard and the log live
 //   --validation / --no-validation   (on by default in debug builds)
@@ -38,6 +40,7 @@
 #include "engine/log.h"
 #include "engine/module.h"
 #include "engine/offscreen.h"
+#include "engine/renderdoc.h"
 #include "engine/renderer.h"
 #include "engine/store.h"
 #include "engine/swapchain.h"
@@ -59,6 +62,7 @@ struct Args {
   bool headless = false;
   uint32_t width = 1280, height = 720;
   bool hidden = false;
+  bool renderdoc = false;
   std::optional<Tier> tier;
   std::optional<std::string_view> store;
 #ifdef NDEBUG
@@ -106,6 +110,8 @@ std::optional<Args> parseArgs(int argc, char** argv) {
       }
     } else if (arg == "--hidden") {
       a.hidden = true;
+    } else if (arg == "--renderdoc") {
+      a.renderdoc = true;
     } else if (arg == "--tier") {
       auto v = value();
       a.tier = v ? parseTier(*v) : std::nullopt;
@@ -129,6 +135,12 @@ std::optional<Args> parseArgs(int argc, char** argv) {
     }
   }
   return a;
+}
+
+// For file names: 20261114-151303, in local time.
+std::string localStamp() {
+  const auto now = std::chrono::floor<std::chrono::seconds>(std::chrono::system_clock::now());
+  return std::format("{:%Y%m%d-%H%M%S}", std::chrono::zoned_time{std::chrono::current_zone(), now});
 }
 
 std::string joined(const std::vector<std::string>& words) {
@@ -217,6 +229,9 @@ int run(const Args& args, const Store& store) {
       cvars.addBool("shader_watch", true, "recompile shaders as their sources change (dev builds; reload does it by hand)");
   Cvar& controlOn = cvars.addBool("control", kDevBuild, "the control channel on 127.0.0.1, for bxbe-ctl (plan 7.2)");
   Cvar& controlPort = cvars.addInt("control_port", kDefaultControlPort, 1024, 65535, "the control channel's port");
+  Cvar& devuiTheme = cvars.addEnum("devui_theme", "faded", {"faded", "dark"},
+                                   "the dev UI's look: faded grey-blue, or ImGui's dark");
+  devuiTheme.onChange([&](Cvar& c) { devui.setTheme(c.getString() == "faded"); });
 
   const std::filesystem::path configFile = store.dir() / "config.cfg";
   if (std::filesystem::exists(configFile)) console.execFile(configFile);
@@ -246,6 +261,8 @@ int run(const Args& args, const Store& store) {
     return 1;
   }
 
+  RenderDoc renderdoc;
+  renderdoc.load(args.renderdoc);  // before the instance, or its layer misses it
   Gpu gpu;
   if (!gpu.createInstance(instanceExtensions, args.validation)) return 1;
   VkSurfaceKHR surface = VK_NULL_HANDLE;
@@ -306,6 +323,7 @@ int run(const Args& args, const Store& store) {
     log::error("the dev UI didn't start");
     return 1;
   }
+  devui.setTheme(devuiTheme.getString() == "faded");
   Swapchain swapchain;
   OffscreenTarget offscreen;
   GpuStack stack{gpu,      windowed ? &swapchain : nullptr, windowed ? nullptr : &offscreen,
@@ -369,8 +387,7 @@ int run(const Args& args, const Store& store) {
         if (a.size() == 2) {
           file = utf8Path(a[1]);
         } else {
-          const auto now = std::chrono::floor<std::chrono::seconds>(std::chrono::system_clock::now());
-          file = std::format("shot-{:%Y%m%d-%H%M%S}-{}.png", now, ++shotNumber);
+          file = std::format("shot-{}-{}.png", localStamp(), ++shotNumber);
         }
         if (file.is_relative()) file = store.dir() / "screenshots" / file;
         if (file.extension() != ".png") file += ".png";
@@ -385,6 +402,78 @@ int run(const Args& args, const Store& store) {
           deferred->finish(ok, message);
         });
       });
+
+  // RenderDoc: the next frame as an .rdc (with --renderdoc, or launched from RenderDoc).
+  struct PendingCapture {
+    std::filesystem::path pathTemplate;
+    std::shared_ptr<Deferred> deferred;
+  };
+  std::optional<PendingCapture> pendingCapture;
+  console.addCommand("capture", "capture [name]",
+                     "saves the next frame as a RenderDoc capture, in the store's captures folder",
+                     [&](const CommandArgs& a, CommandOutput& out) {
+                       if (!renderdoc.available()) return out.fail("RenderDoc isn't loaded: start with --renderdoc");
+                       if (a.size() > 2) return out.fail("usage: capture [name]");
+                       std::filesystem::path name = a.size() == 2 ? utf8Path(a[1]) : std::filesystem::path("bxbe");
+                       if (name.is_relative()) name = store.dir() / "captures" / name;
+                       pendingCapture = PendingCapture{name.replace_extension(), std::make_shared<Deferred>()};
+                       out.deferred = pendingCapture->deferred;
+                     });
+
+  // Tracy: records the next seconds with tracy-capture into a .tracy file
+  // (dev builds, where vcpkg built the tool). Open it in Tracy's profiler.
+  struct RunningTrace {
+    SDL_Process* process = nullptr;
+    std::filesystem::path file;
+    std::shared_ptr<Deferred> deferred;
+  };
+  std::optional<RunningTrace> runningTrace;
+  console.addCommand(
+      "trace", "trace <seconds> [file.tracy]",
+      "records a Tracy trace of the next seconds; a relative name goes in the store's traces folder",
+      [&](const CommandArgs& a, CommandOutput& out) {
+#ifdef BXBE_TRACY_CAPTURE
+        int seconds = 0;
+        if (a.size() < 2 || a.size() > 3 ||
+            std::from_chars(a[1].data(), a[1].data() + a[1].size(), seconds).ec != std::errc{} || seconds <= 0) {
+          return out.fail("usage: trace <seconds> [file.tracy]");
+        }
+        if (runningTrace) return out.fail("a trace is already recording");
+        std::filesystem::path file;
+        if (a.size() == 3) {
+          file = utf8Path(a[2]);
+        } else {
+          file = std::format("trace-{}.tracy", localStamp());
+        }
+        if (file.is_relative()) file = store.dir() / "traces" / file;
+        if (file.extension() != ".tracy") file += ".tracy";
+        std::error_code ec;
+        std::filesystem::create_directories(file.parent_path(), ec);
+        const std::string tool = BXBE_TRACY_CAPTURE, path = file.string(), secs = std::to_string(seconds);
+        const char* argv[] = {tool.c_str(), "-o", path.c_str(), "-a", "127.0.0.1", "-s", secs.c_str(), "-f", nullptr};
+        SDL_PropertiesID props = SDL_CreateProperties();
+        SDL_SetPointerProperty(props, SDL_PROP_PROCESS_CREATE_ARGS_POINTER, argv);
+        SDL_SetNumberProperty(props, SDL_PROP_PROCESS_CREATE_STDOUT_NUMBER, SDL_PROCESS_STDIO_NULL);
+        SDL_SetNumberProperty(props, SDL_PROP_PROCESS_CREATE_STDERR_NUMBER, SDL_PROCESS_STDIO_NULL);
+        SDL_Process* process = SDL_CreateProcessWithProperties(props);
+        SDL_DestroyProperties(props);
+        if (!process) return out.fail(std::format("can't start tracy-capture: {}", SDL_GetError()));
+        runningTrace = RunningTrace{process, file, std::make_shared<Deferred>()};
+        out.deferred = runningTrace->deferred;
+        log::info("trace: recording {} s to {}", seconds, file.string());
+#else
+        (void)a;
+        out.fail("this build has no tracy-capture (a dev build with vcpkg's tracy[cli-tools])");
+#endif
+      });
+
+  // Warm-up: `warmup` builds every pipeline again behind the progress screen;
+  // warmup_delay slows each one down so the screen can be seen on a fast GPU.
+  console.addCommand("warmup", "warmup", "rebuilds every pipeline behind the progress screen",
+                     [&](const CommandArgs&, CommandOutput&) { renderer.restartWarmup(); });
+  Cvar& warmupDelay = cvars.addInt("warmup_delay", 0, 0, 2000, "ms added to each pipeline build, to see the warm-up screen",
+                                   CvarSession);
+  warmupDelay.onChange([&](Cvar& c) { renderer.setWarmupDelay(static_cast<int>(c.getInt())); });
 
   // Scripted input for tests: `after` delays a line by frames, and `type`
   // sends text and Enter through SDL as if typed, so it takes the keyboard's path.
@@ -452,7 +541,26 @@ int run(const Args& args, const Store& store) {
   OverlayInfo overlay{VERSION, caps.name, "", 0.0, 0.0, {}};
 
   while (running && (args.frames < 0 || drawn < args.frames)) {
+    ZoneScopedN("frame");
     control.poll(console);
+    if (runningTrace) {
+      int code = -1;
+      if (SDL_WaitProcess(runningTrace->process, false, &code)) {
+        std::error_code ec;
+        const bool ok = code == 0 && std::filesystem::exists(runningTrace->file, ec);
+        const std::string message = ok ? std::format("saved {} ({} KB)", runningTrace->file.string(),
+                                                     std::filesystem::file_size(runningTrace->file, ec) / 1024)
+                                       : std::format("trace failed (tracy-capture exited with {})", code);
+        if (ok) {
+          log::info("trace: {}", message);
+        } else {
+          log::warn("trace: {}", message);
+        }
+        runningTrace->deferred->finish(ok, message);
+        SDL_DestroyProcess(runningTrace->process);
+        runningTrace.reset();
+      }
+    }
     for (size_t i = 0; i < scheduled.size();) {
       if (scheduled[i].first > drawn) {
         ++i;
@@ -523,13 +631,37 @@ int run(const Args& args, const Store& store) {
       overlay.gpu.clear();
       for (const auto& t : renderer.timings()) overlay.gpu.emplace_back(t.name, t.ms);
       devui.newFrame();
+      if (!renderer.ready()) devui.drawProgress(renderer.pipelinesBuilt(), renderer.pipelineCount());
       devui.drawConsole(console);
       if (modules.active("overlay")) devui.drawOverlay(overlay);
+    }
+    if (!renderer.ready()) {
+      if (!windowed) log::info("pipelines: {} / {}", renderer.pipelinesBuilt() + 1, renderer.pipelineCount());
+      renderer.warmupStep();
     }
     renderer.update(shaderWatch.getBool());
     const auto before = [&](VkCommandBuffer cmd, uint32_t f) { renderer.recordOffscreen(cmd, f); };
     const auto inPass = [&](VkCommandBuffer cmd, uint32_t f) { renderer.recordInPass(cmd, f); };
-    switch (stack.target().draw(clear, before, inPass)) {
+    const bool capturing = pendingCapture && renderdoc.available() && renderer.ready();
+    if (capturing) renderdoc.startFrame(gpu.instance, pendingCapture->pathTemplate);
+    RenderTarget::Frame result;
+    {
+      ZoneScopedN("draw");
+      result = stack.target().draw(clear, before, inPass);
+    }
+    if (capturing) {
+      const std::string file = renderdoc.endFrame(gpu.instance);
+      const bool ok = !file.empty();
+      const std::string message = ok ? std::format("saved {}", file) : "RenderDoc captured nothing";
+      if (ok) {
+        log::info("capture: {}", message);
+      } else {
+        log::warn("capture: {}", message);
+      }
+      pendingCapture->deferred->finish(ok, message);
+      pendingCapture.reset();
+    }
+    switch (result) {
       case RenderTarget::Frame::Drawn: ++drawn; break;
       case RenderTarget::Frame::Stale: stale = true; break;
       case RenderTarget::Frame::Failed: running = false; exitCode = 1; break;
@@ -540,6 +672,8 @@ int run(const Args& args, const Store& store) {
   log::info("{} frames drawn", drawn);
   if (cvars.dirty()) store.saveText("config.cfg", cvars.configText());
 
+  if (runningTrace) log::info("trace: still recording; tracy-capture saves it when this process ends");
+  if (pendingCapture) pendingCapture->deferred->finish(false, "the game stopped before the frame was captured");
   stack.tearDown();  // finishes any screenshot still in flight
   control.poll(console);  // and sends its reply
   control.stop();

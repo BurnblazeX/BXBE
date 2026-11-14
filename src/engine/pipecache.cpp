@@ -43,6 +43,7 @@ bool PipelineCache::create(VkDevice device, const DeviceCaps& caps, std::filesys
     cache_ = VK_NULL_HANDLE;
     return false;
   }
+  warm_ = usable;
   if (usable) log::info("pipeline cache: {} KB from {}", data.size() / 1024, file_.filename().string());
   return true;
 }

@@ -31,3 +31,15 @@ BXBE is the native rewrite of the BoxBlade engine. The old engine, **WebBXB**, i
 ## Building
 
 `cmake --preset windows`, `cmake --build --preset debug`, `ctest --preset debug` (needs `VCPKG_ROOT`; vcpkg is at `C:\vcpkg`, the Vulkan SDK at `B:\Programs\VulkanSDK`). Dev box: RTX 5060 Ti, Ryzen 9 5950X. Phone target: Snapdragon 6s 4G Gen 2 (Cortex-A73s, Adreno 610), 30 fps.
+
+- `VCPKG_ROOT` is set for the user but a session started earlier may not have it: set it per command.
+- If the user's game is open, the Debug link fails (LNK1168, `bxbe.exe` locked): build and test Release (`--validation`) instead of closing their window.
+
+## Testing tools (all in the console; `help` lists them)
+
+- **Always pass `--store <scratch dir>`** so tests don't touch the user's tier, config or pipeline cache.
+- `bxbe --headless [--size WxH] --frames N --store D +cmd +cmd`: no window; `+` lines run once it's up. Exit code 3 means validation errors.
+- `bxbe --hidden ...`: a real window, not shown, with the dev UI; `after N <line>` delays a line by frames, `type <text>` types into the console through SDL.
+- `screenshot <file.png>` (read the PNG to check by eye), `capture <name>` (needs `--renderdoc`), `trace <seconds>` (Tracy, dev builds), `gpuprofile`, `modules`, `tiers`, `warmup` (+ `warmup_delay` to see the progress screen).
+- `bxbe-ctl [--port N] [--json] "<line>"` drives a running game (control channel, 127.0.0.1:27350 by default). Use another `control_port` when the user's game may be running.
+- Shaders: `shaders/shaders.list`; SPIR-V 1.3 with no optional capabilities (typed storage images, `SV_VulkanVertexID`, no `-g`), since the Adreno 610 may lack them.
