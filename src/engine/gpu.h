@@ -1,0 +1,45 @@
+#pragma once
+
+// --- The GPU: Vulkan instance, device, queue and allocator ---
+//
+// One graphics+compute queue. The base path is Vulkan 1.1 core (render passes,
+// pipeline barriers, binary semaphores and fences): the Adreno 610 has nothing
+// newer on every driver (plan §2.2). Hardware enables the ray-query features.
+#include <volk.h>
+#include <vma/vk_mem_alloc.h>
+
+#include <cstdint>
+#include <vector>
+
+#include "engine/caps.h"
+#include "engine/tier.h"
+
+namespace bxbe {
+
+class Gpu {
+ public:
+  // `extensions`: the instance extensions the window needs (none headless).
+  bool createInstance(const std::vector<const char*>& extensions, bool validation);
+  std::vector<DeviceCaps> probeAll(VkSurfaceKHR surface);
+  bool createDevice(size_t index, Tier tier);
+  void destroyDevice();
+  void destroyInstance();
+
+  uint32_t validationErrors() const;
+
+  VkInstance instance = VK_NULL_HANDLE;
+  uint32_t instanceVersion = 0;
+  VkPhysicalDevice physical = VK_NULL_HANDLE;
+  DeviceCaps caps;
+  VkDevice device = VK_NULL_HANDLE;
+  VkQueue queue = VK_NULL_HANDLE;
+  uint32_t queueFamily = 0;
+  VmaAllocator allocator = VK_NULL_HANDLE;
+
+ private:
+  VkDebugUtilsMessengerEXT messenger_ = VK_NULL_HANDLE;
+  std::vector<VkPhysicalDevice> physicals_;
+  std::vector<DeviceCaps> probes_;
+};
+
+}  // namespace bxbe
