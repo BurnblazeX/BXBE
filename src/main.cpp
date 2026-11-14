@@ -1,12 +1,13 @@
 // --- BoxBlade: the program on BXBE ---
 //
-// A00//01: the window, the hardware check, the tier and the device; each
-// frame clears the screen. Options:
+// A00//02: the window, the hardware check, the tier and the device, with the
+// console, cvars and modules on top. Options come first, then console lines:
 //   --frames N        run N frames, then exit (tests)
 //   --hidden          don't show the window (tests)
-//   --tier NAME       potato, software or hardware for this run; never saved
-//   --store DIR       where the tier, the crash guard and the log live
+//   --tier a|b|c      the tier for this run (A hardware RT, B software, C neither); never saved
+//   --store DIR       where the tier, the config, the crash guard and the log live
 //   --validation / --no-validation   (on by default in debug builds)
+//   +set gi 0 +exec bench.cfg ...    console lines, run once the game is up
 // Exit codes: 0 fine, 1 failed to start, 2 bad arguments, 3 validation errors.
 #include <volk.h>
 #include <SDL3/SDL.h>
@@ -14,14 +15,21 @@
 
 #include <array>
 #include <charconv>
+#include <deque>
+#include <format>
+#include <memory>
 #include <optional>
 #include <string>
 #include <string_view>
 #include <vector>
 
 #include "engine/caps.h"
+#include "engine/console.h"
+#include "engine/cvar.h"
+#include "engine/devui.h"
 #include "engine/gpu.h"
 #include "engine/log.h"
+#include "engine/module.h"
 #include "engine/store.h"
 #include "engine/swapchain.h"
 #include "engine/tier.h"
@@ -29,22 +37,29 @@
 
 namespace {
 
+using namespace bxbe;
+
 struct Args {
   long long frames = -1;
   bool hidden = false;
-  std::optional<bxbe::Tier> tier;
+  std::optional<Tier> tier;
   std::optional<std::string_view> store;
 #ifdef NDEBUG
   bool validation = false;
 #else
   bool validation = true;
 #endif
+  std::vector<std::string> consoleLines;  // from the + arguments
 };
 
 std::optional<Args> parseArgs(int argc, char** argv) {
   Args a;
   for (int i = 1; i < argc; ++i) {
     std::string_view arg = argv[i];
+    if (arg.starts_with("+")) {  // the rest is console lines
+      a.consoleLines = Console::fromCommandLine(std::vector<std::string>(argv + i, argv + argc));
+      break;
+    }
     auto value = [&]() -> std::optional<std::string_view> {
       if (i + 1 >= argc) return std::nullopt;
       return std::string_view(argv[++i]);
@@ -52,22 +67,22 @@ std::optional<Args> parseArgs(int argc, char** argv) {
     if (arg == "--frames") {
       auto v = value();
       if (!v || std::from_chars(v->data(), v->data() + v->size(), a.frames).ec != std::errc{} || a.frames < 0) {
-        bxbe::log::error("--frames takes a count");
+        log::error("--frames takes a count");
         return std::nullopt;
       }
     } else if (arg == "--hidden") {
       a.hidden = true;
     } else if (arg == "--tier") {
       auto v = value();
-      a.tier = v ? bxbe::parseTier(*v) : std::nullopt;
+      a.tier = v ? parseTier(*v) : std::nullopt;
       if (!a.tier) {
-        bxbe::log::error("--tier takes potato, software or hardware");
+        log::error("--tier takes a, b or c");
         return std::nullopt;
       }
     } else if (arg == "--store") {
       a.store = value();
       if (!a.store) {
-        bxbe::log::error("--store takes a directory");
+        log::error("--store takes a directory");
         return std::nullopt;
       }
     } else if (arg == "--validation") {
@@ -75,7 +90,7 @@ std::optional<Args> parseArgs(int argc, char** argv) {
     } else if (arg == "--no-validation") {
       a.validation = false;
     } else {
-      bxbe::log::error("unknown argument {}", arg);
+      log::error("unknown argument {}", arg);
       return std::nullopt;
     }
   }
@@ -88,11 +103,59 @@ std::string joined(const std::vector<std::string>& words) {
   return out;
 }
 
-int run(const Args& args, const bxbe::Store& store) {
-  using namespace bxbe;
+// The perf overlay, as a module: off means no overlay.
+class OverlayModule : public Module {
+ public:
+  std::string_view name() const override { return "overlay"; }
+  std::string_view help() const override { return "the perf overlay: fps, frame time, device and tier"; }
+  std::string_view fallback() const override { return "no overlay"; }
+#ifdef NDEBUG
+  bool onByDefault() const override { return false; }
+#else
+  bool onByDefault() const override { return true; }
+#endif
+};
+
+// Everything the GPU side owns, rebuilt together when the tier changes.
+struct GpuStack {
+  Gpu& gpu;
+  Swapchain& swapchain;
+  DevUi& devui;
+  ModuleRegistry& modules;
+  VkSurfaceKHR surface;
+  size_t device;
+
+  bool build(Tier tier, int w, int h) {
+    if (!gpu.createDevice(device, tier)) return false;
+    if (!swapchain.create(gpu, surface, static_cast<uint32_t>(w), static_cast<uint32_t>(h))) return false;
+    if (!devui.initGpu(gpu, swapchain)) return false;
+    modules.resolve(tier, gpu.caps);
+    return true;
+  }
+  void tearDown() {
+    modules.disableAll();
+    if (gpu.device) vkDeviceWaitIdle(gpu.device);
+    devui.shutdownGpu();
+    swapchain.destroy();
+    gpu.destroyDevice();
+  }
+};
+
+int run(const Args& args, const Store& store) {
   log::info("BXBE {}", VERSION);
   const bool crashed = store.beginSession();
   if (crashed) log::warn("the last run didn't exit cleanly");
+
+  // Cvars, commands and modules exist before the config is read.
+  CvarRegistry cvars;
+  Console console(cvars);
+  console.scriptDir = store.dir();
+  ModuleRegistry modules(cvars);
+  modules.add(std::make_unique<OverlayModule>());
+
+  const std::filesystem::path configFile = store.dir() / "config.cfg";
+  if (std::filesystem::exists(configFile)) console.execFile(configFile);
+  cvars.clearDirty();
 
   if (!SDL_Init(SDL_INIT_VIDEO)) {
     log::error("SDL_Init: {}", SDL_GetError());
@@ -110,10 +173,8 @@ int run(const Args& args, const bxbe::Store& store) {
 
   Uint32 extCount = 0;
   const char* const* sdlExts = SDL_Vulkan_GetInstanceExtensions(&extCount);
-  std::vector<const char*> exts(sdlExts, sdlExts + extCount);
-
   Gpu gpu;
-  if (!gpu.createInstance(exts, args.validation)) return 1;
+  if (!gpu.createInstance(std::vector<const char*>(sdlExts, sdlExts + extCount), args.validation)) return 1;
   VkSurfaceKHR surface = VK_NULL_HANDLE;
   if (!SDL_Vulkan_CreateSurface(window, gpu.instance, nullptr, &surface)) {
     log::error("SDL_Vulkan_CreateSurface: {}", SDL_GetError());
@@ -126,10 +187,10 @@ int run(const Args& args, const bxbe::Store& store) {
     const DeviceCaps& d = devices[i];
     const auto ceiling = tierCeiling(d);
     log::info("device {}: {} ({}), Vulkan {}, driver {} {}, ceiling {}", i, d.name, d.type,
-              apiVersionText(d.apiVersion), d.driverName.empty() ? "" : d.driverName,
+              apiVersionText(d.apiVersion), d.driverName,
               d.driverInfo.empty() ? driverVersionText(d.vendorId, d.driverVersion) : d.driverInfo,
               ceiling ? tierName(*ceiling) : "none");
-    if (ceiling && *ceiling != Tier::Hardware) log::info("  no hardware tier: needs {}", joined(missingFor(Tier::Hardware, d)));
+    if (ceiling && *ceiling != Tier::A) log::info("  no Tier A: needs {}", joined(missingFor(Tier::A, d)));
   }
   const auto picked = pickDevice(devices, true);
   if (!picked) {
@@ -146,21 +207,134 @@ int run(const Args& args, const bxbe::Store& store) {
   in.override = args.tier;
   const TierChoice choice = chooseTier(in);
   if (!in.saved || *in.saved != choice.save) store.saveTier(choice.save);
-  log::info("running on {}, tier {} ({})", caps.name, tierName(choice.tier), choice.why);
+  log::info("running on {}, {} ({})", caps.name, tierName(choice.tier), choice.why);
 
-  if (!gpu.createDevice(*picked, choice.tier)) return 1;
+  // The tier as a cvar: the player's way up. It's remembered in tier.txt (with
+  // the crash guard), not the config, and a change rebuilds the device.
+  Cvar& tierCvar = cvars.addEnum("tier", "c", {"c", "b", "a"},
+                                 "the tier: a hardware RT, b software, c neither; up to what the device can run",
+                                 CvarSession);
+  tierCvar.set(tierKey(choice.tier));
+  tierCvar.setValidator([&](const Cvar&, std::string_view text, std::string* error) {
+    const Tier t = *parseTier(text);
+    if (t <= in.ceiling) return true;
+    if (error) *error = std::format("this device can't run {}: it needs {}", tierName(t), joined(missingFor(t, caps)));
+    return false;
+  });
+  std::optional<Tier> pendingTier;
+  tierCvar.onChange([&](Cvar& c) {
+    const Tier t = *parseTier(c.getString());
+    store.saveTier(t);
+    pendingTier = t;  // rebuilt between frames
+  });
+
+  DevUi devui;
+  if (!devui.init(window, store.dir() / "imgui.ini")) {
+    log::error("the dev UI didn't start");
+    return 1;
+  }
+  Swapchain swapchain;
+  GpuStack stack{gpu, swapchain, devui, modules, surface, *picked};
   int w = 0, h = 0;
   SDL_GetWindowSizeInPixels(window, &w, &h);
-  Swapchain swapchain;
-  if (!swapchain.create(gpu, surface, static_cast<uint32_t>(w), static_cast<uint32_t>(h))) return 1;
+  if (!stack.build(choice.tier, w, h)) return 1;
+
+  bool running = true;
+  console.addCommand("quit", "quit", "exits", [&](const CommandArgs&, CommandOutput&) { running = false; });
+  console.addCommand("console", "console [0|1]", "opens or closes the console (also the key under Esc)",
+                     [&](const CommandArgs& a, CommandOutput& out) {
+                       if (a.size() > 2) return out.fail("usage: console [0|1]");
+                       devui.setConsoleOpen(a.size() == 2 ? a[1] != "0" : !devui.consoleOpen());
+                     });
+  console.addCommand("modules", "modules", "lists modules, whether each runs, and why not",
+                     [&](const CommandArgs&, CommandOutput& out) {
+                       for (const auto& m : modules.status()) {
+                         out.print(m.active ? std::format("{}: on", m.name)
+                                            : std::format("{}: off ({}); {}", m.name, m.why, m.fallback));
+                       }
+                     });
+  console.addCommand("tiers", "tiers", "lists the tiers this device can run", [&](const CommandArgs&, CommandOutput& out) {
+    for (Tier t : {Tier::C, Tier::B, Tier::A}) {
+      const auto missing = missingFor(t, caps);
+      const char* current = t == *parseTier(tierCvar.getString()) ? " (current)" : "";
+      out.print(missing.empty() ? std::format("{}: yes{}", tierName(t), current)
+                                : std::format("{}: no, needs {}", tierName(t), joined(missing)));
+    }
+  });
+  console.addCommand("device", "device", "prints the device's capabilities record",
+                     [&](const CommandArgs&, CommandOutput& out) {
+                       std::string_view json = caps.toJson();
+                       while (!json.empty()) {
+                         const size_t nl = json.find('\n');
+                         out.print(std::string(json.substr(0, nl)));
+                         json = nl == std::string_view::npos ? std::string_view{} : json.substr(nl + 1);
+                       }
+                     });
+
+  // Scripted input for headless tests: `after` delays a line by frames, and
+  // `type` sends text and Enter through SDL as if typed, so it takes the same
+  // path as the keyboard.
+  long long drawn = 0;
+  std::vector<std::pair<long long, std::string>> scheduled;
+  std::deque<std::string> typedText;  // SDL keeps the pointer until the event is read
+  console.addCommand("after", "after <frames> <line>", "runs a console line that many frames from now",
+                     [&](const CommandArgs& a, CommandOutput& out) {
+                       long long frames = 0;
+                       if (a.size() < 3 || std::from_chars(a[1].data(), a[1].data() + a[1].size(), frames).ec !=
+                                               std::errc{}) {
+                         return out.fail("usage: after <frames> <line>");
+                       }
+                       // after 5 "type tier a" and after 5 echo hi both work.
+                       std::string line = a[2];
+                       for (size_t i = 3; i < a.size(); ++i) line += " " + quoteForConsole(a[i]);
+                       scheduled.emplace_back(drawn + frames, std::move(line));
+                     });
+  console.addCommand("type", "type <text>", "types text and Enter into the window, through SDL",
+                     [&](const CommandArgs& a, CommandOutput& out) {
+                       if (a.size() < 2) return out.fail("usage: type <text>");
+                       std::string text;
+                       for (size_t i = 1; i < a.size(); ++i) text += (i > 1 ? " " : "") + a[i];
+                       typedText.push_back(std::move(text));
+                       if (typedText.size() > 64) typedText.pop_front();
+                       SDL_Event ev{};
+                       ev.text.type = SDL_EVENT_TEXT_INPUT;
+                       ev.text.windowID = SDL_GetWindowID(window);
+                       ev.text.text = typedText.back().c_str();
+                       SDL_PushEvent(&ev);
+                       for (const bool down : {true, false}) {
+                         SDL_Event key{};
+                         key.key.type = down ? SDL_EVENT_KEY_DOWN : SDL_EVENT_KEY_UP;
+                         key.key.windowID = SDL_GetWindowID(window);
+                         key.key.scancode = SDL_SCANCODE_RETURN;
+                         key.key.key = SDLK_RETURN;
+                         key.key.down = down;
+                         SDL_PushEvent(&key);
+                       }
+                     });
+
+  for (const std::string& line : args.consoleLines) console.exec(line);
 
   const std::array<float, 4> clear{0.06f, 0.07f, 0.09f, 1.0f};
-  bool running = true, minimised = false, stale = false;
-  long long drawn = 0;
+  bool minimised = false, stale = false;
   int exitCode = 0;
+  const double ticksPerSecond = static_cast<double>(SDL_GetPerformanceFrequency());
+  Uint64 statsStart = SDL_GetPerformanceCounter();
+  int statsFrames = 0;
+  OverlayInfo overlay{VERSION, caps.name, "", 0.0, 0.0};
+
   while (running && (args.frames < 0 || drawn < args.frames)) {
+    for (size_t i = 0; i < scheduled.size();) {
+      if (scheduled[i].first > drawn) {
+        ++i;
+        continue;
+      }
+      const std::string line = std::move(scheduled[i].second);
+      scheduled.erase(scheduled.begin() + static_cast<std::ptrdiff_t>(i));
+      console.exec(line);
+    }
     SDL_Event e;
     while (SDL_PollEvent(&e)) {
+      if (devui.processEvent(e)) continue;
       switch (e.type) {
         case SDL_EVENT_QUIT: running = false; break;
         case SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED:
@@ -175,6 +349,21 @@ int run(const Args& args, const bxbe::Store& store) {
       }
     }
     if (!running) break;
+    if (cvars.dirty()) {
+      store.saveText("config.cfg", cvars.configText());
+      cvars.clearDirty();
+    }
+    if (pendingTier) {
+      const Tier t = *pendingTier;
+      pendingTier.reset();
+      log::info("{}: rebuilding the device", tierName(t));
+      stack.tearDown();
+      SDL_GetWindowSizeInPixels(window, &w, &h);
+      if (!stack.build(t, w, h)) {
+        exitCode = 1;
+        break;
+      }
+    }
     if (minimised) {
       SDL_WaitEventTimeout(nullptr, 100);
       continue;
@@ -185,18 +374,35 @@ int run(const Args& args, const bxbe::Store& store) {
         exitCode = 1;
         break;
       }
+      devui.swapchainRebuilt(swapchain);
       stale = false;
     }
-    switch (swapchain.draw(clear)) {
+
+    const Uint64 now = SDL_GetPerformanceCounter();
+    ++statsFrames;
+    if (now - statsStart >= static_cast<Uint64>(ticksPerSecond / 2)) {
+      const double seconds = static_cast<double>(now - statsStart) / ticksPerSecond;
+      overlay.fps = statsFrames / seconds;
+      overlay.frameMs = 1000.0 * seconds / statsFrames;
+      statsStart = now;
+      statsFrames = 0;
+    }
+    overlay.tier = tierName(*parseTier(tierCvar.getString()));
+
+    devui.newFrame();
+    devui.drawConsole(console);
+    if (modules.active("overlay")) devui.drawOverlay(overlay);
+    switch (swapchain.draw(clear, [&](VkCommandBuffer cmd) { devui.render(cmd); })) {
       case Swapchain::Frame::Drawn: ++drawn; break;
       case Swapchain::Frame::Stale: stale = true; break;
       case Swapchain::Frame::Failed: running = false; exitCode = 1; break;
     }
   }
   log::info("{} frames drawn", drawn);
+  if (cvars.dirty()) store.saveText("config.cfg", cvars.configText());
 
-  swapchain.destroy();
-  gpu.destroyDevice();
+  stack.tearDown();
+  devui.shutdown();
   SDL_Vulkan_DestroySurface(gpu.instance, surface, nullptr);
   const uint32_t errors = gpu.validationErrors();
   gpu.destroyInstance();
@@ -215,14 +421,14 @@ int run(const Args& args, const bxbe::Store& store) {
 int main(int argc, char** argv) {
   const std::optional<Args> args = parseArgs(argc, argv);
   if (!args) return 2;
-  const bxbe::Store store(args->store ? std::filesystem::path(std::u8string(
-                                            reinterpret_cast<const char8_t*>(args->store->data()), args->store->size()))
-                                      : bxbe::defaultStoreDir("BoxBlade", "BXBE"));
-  bxbe::log::open(store.dir() / "bxbe.log");
+  const Store store(args->store ? std::filesystem::path(std::u8string(
+                                      reinterpret_cast<const char8_t*>(args->store->data()), args->store->size()))
+                                : defaultStoreDir("BoxBlade", "BXBE"));
+  log::open(store.dir() / "bxbe.log");
   const int code = run(*args, store);
   // Any return here is a clean exit, a failed start included; only a crash
   // leaves the crash guard's lock behind.
   store.endSession();
-  bxbe::log::close();
+  log::close();
   return code;
 }

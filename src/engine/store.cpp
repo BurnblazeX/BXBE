@@ -17,11 +17,15 @@ std::optional<Tier> Store::loadTier() const {
   std::ifstream in(dir_ / "tier.txt");
   std::string word;
   if (!(in >> word)) return std::nullopt;
+  // The tiers' names before 2026-11-14.
+  if (word == "potato") return Tier::C;
+  if (word == "software") return Tier::B;
+  if (word == "hardware") return Tier::A;
   return parseTier(word);
 }
 
 void Store::saveTier(Tier tier) const {
-  saveText("tier.txt", std::string(tierName(tier)) + "\n");
+  saveText("tier.txt", std::string(tierKey(tier)) + "\n");
 }
 
 bool Store::beginSession() const {

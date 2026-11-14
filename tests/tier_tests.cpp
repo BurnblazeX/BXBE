@@ -39,79 +39,86 @@ bool mentions(const std::vector<std::string>& words, const std::string& w) {
 }  // namespace
 
 TEST_CASE("tier names round trip, any case") {
-  for (Tier t : {Tier::Potato, Tier::Software, Tier::Hardware}) CHECK(parseTier(tierName(t)) == t);
-  CHECK(parseTier("Hardware") == Tier::Hardware);
-  CHECK_FALSE(parseTier("ultra"));
+  for (Tier t : {Tier::C, Tier::B, Tier::A}) {
+    CHECK(parseTier(tierName(t)) == t);
+    CHECK(parseTier(tierKey(t)) == t);
+  }
+  CHECK(std::string(tierName(Tier::A)) == "Tier A");
+  CHECK(parseTier("B") == Tier::B);
+  CHECK(parseTier("tier c") == Tier::C);
+  CHECK_FALSE(parseTier("hardware"));  // the old names are only read from an old tier.txt
+  CHECK_FALSE(parseTier("d"));
+  CHECK_FALSE(parseTier("tier"));
 }
 
 TEST_CASE("the ceiling comes from the device") {
-  CHECK(tierCeiling(phone()) == Tier::Software);
-  CHECK(tierCeiling(rtx()) == Tier::Hardware);
+  CHECK(tierCeiling(phone()) == Tier::B);
+  CHECK(tierCeiling(rtx()) == Tier::A);
 
   DeviceCaps old = phone();
   old.apiVersion = VK_MAKE_API_VERSION(0, 1, 0, 61);
   CHECK_FALSE(tierCeiling(old));
-  CHECK(mentions(missingFor(Tier::Potato, old), "Vulkan 1.1"));
+  CHECK(mentions(missingFor(Tier::C, old), "Vulkan 1.1"));
 
   DeviceCaps noQueue = phone();
   noQueue.queueFamily = -1;
   CHECK_FALSE(tierCeiling(noQueue));
 
-  // A phone that gains ray queries gets Hardware: no platform cap.
+  // A phone that gains ray queries gets Tier A: no platform cap.
   DeviceCaps newPhone = phone();
   newPhone.apiVersion = VK_MAKE_API_VERSION(0, 1, 3, 0);
   newPhone.accelerationStructure = newPhone.rayQuery = newPhone.bufferDeviceAddress = true;
   newPhone.deferredHostOperations = true;
-  CHECK(tierCeiling(newPhone) == Tier::Hardware);
+  CHECK(tierCeiling(newPhone) == Tier::A);
 
   DeviceCaps noRayQuery = rtx();
   noRayQuery.rayQuery = false;
-  CHECK(tierCeiling(noRayQuery) == Tier::Software);
-  CHECK(missingFor(Tier::Hardware, noRayQuery) == std::vector<std::string>{"ray queries"});
+  CHECK(tierCeiling(noRayQuery) == Tier::B);
+  CHECK(missingFor(Tier::A, noRayQuery) == std::vector<std::string>{"ray queries"});
 }
 
-TEST_CASE("the first launch is Potato") {
+TEST_CASE("the first launch is Tier C") {
   TierInputs in;
-  in.ceiling = Tier::Hardware;
+  in.ceiling = Tier::A;
   const TierChoice c = chooseTier(in);
-  CHECK(c.tier == Tier::Potato);
-  CHECK(c.save == Tier::Potato);
+  CHECK(c.tier == Tier::C);
+  CHECK(c.save == Tier::C);
 }
 
 TEST_CASE("the saved choice is used, held to the ceiling but kept") {
   TierInputs in;
-  in.ceiling = Tier::Hardware;
-  in.saved = Tier::Hardware;
-  CHECK(chooseTier(in).tier == Tier::Hardware);
+  in.ceiling = Tier::A;
+  in.saved = Tier::A;
+  CHECK(chooseTier(in).tier == Tier::A);
 
-  in.ceiling = Tier::Software;  // another GPU, or a driver lost a feature
+  in.ceiling = Tier::B;  // another GPU, or a driver lost a feature
   const TierChoice c = chooseTier(in);
-  CHECK(c.tier == Tier::Software);
-  CHECK(c.save == Tier::Hardware);
+  CHECK(c.tier == Tier::B);
+  CHECK(c.save == Tier::A);
 }
 
-TEST_CASE("a crash drops to Potato and forgets the choice") {
+TEST_CASE("a crash drops to Tier C and forgets the choice") {
   TierInputs in;
-  in.ceiling = Tier::Hardware;
-  in.saved = Tier::Hardware;
+  in.ceiling = Tier::A;
+  in.saved = Tier::A;
   in.lastRunCrashed = true;
   const TierChoice c = chooseTier(in);
-  CHECK(c.tier == Tier::Potato);
-  CHECK(c.save == Tier::Potato);
+  CHECK(c.tier == Tier::C);
+  CHECK(c.save == Tier::C);
 }
 
 TEST_CASE("--tier is this run only") {
   TierInputs in;
-  in.ceiling = Tier::Software;
-  in.saved = Tier::Software;
-  in.override = Tier::Potato;
+  in.ceiling = Tier::B;
+  in.saved = Tier::B;
+  in.override = Tier::C;
   TierChoice c = chooseTier(in);
-  CHECK(c.tier == Tier::Potato);
-  CHECK(c.save == Tier::Software);
+  CHECK(c.tier == Tier::C);
+  CHECK(c.save == Tier::B);
 
-  in.override = Tier::Hardware;  // above the ceiling
+  in.override = Tier::A;  // above the ceiling
   c = chooseTier(in);
-  CHECK(c.tier == Tier::Software);
+  CHECK(c.tier == Tier::B);
 }
 
 TEST_CASE("the device pick: discrete first, then tier, presenting when asked") {

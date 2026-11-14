@@ -69,6 +69,7 @@ bool Swapchain::build(uint32_t width, uint32_t height) {
 
   uint32_t imageCount = caps.minImageCount + 1;
   if (caps.maxImageCount) imageCount = std::min(imageCount, caps.maxImageCount);
+  minImageCount_ = std::max(2u, caps.minImageCount);
 
   VkCompositeAlphaFlagBitsKHR alpha = VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR;
   if (!(caps.supportedCompositeAlpha & alpha)) {
@@ -211,7 +212,7 @@ void Swapchain::destroy() {
   gpu_ = nullptr;
 }
 
-Swapchain::Frame Swapchain::draw(const std::array<float, 4>& clear) {
+Swapchain::Frame Swapchain::draw(const std::array<float, 4>& clear, const PassFn& inPass) {
   if (images_.empty()) return Frame::Stale;  // minimised
   VkDevice dev = gpu_->device;
   const uint32_t f = frame_;
@@ -240,6 +241,7 @@ Swapchain::Frame Swapchain::draw(const std::array<float, 4>& clear) {
   pass.clearValueCount = 1;
   pass.pClearValues = &value;
   vkCmdBeginRenderPass(cmd, &pass, VK_SUBPASS_CONTENTS_INLINE);
+  if (inPass) inPass(cmd);
   vkCmdEndRenderPass(cmd);
   vkEndCommandBuffer(cmd);
 

@@ -4,7 +4,7 @@
 //
 // One graphics+compute queue. The base path is Vulkan 1.1 core (render passes,
 // pipeline barriers, binary semaphores and fences): the Adreno 610 has nothing
-// newer on every driver (plan §2.2). Hardware enables the ray-query features.
+// newer on every driver (plan §2.2). Tier A enables the ray-query features.
 #include <volk.h>
 #include <vma/vk_mem_alloc.h>
 

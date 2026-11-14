@@ -25,7 +25,7 @@ BXBE is the native rewrite of the BoxBlade engine. The old engine, **WebBXB**, i
 
 - **Tile:** a 1.5 m block cell. **Grid** (BoxGrid): 3×3×3 cells of 0.5 m in a tile.
 - **Texel density:** 24 texels a block in BXBE (6.25 cm); WebBXB was 12.
-- **Tiers:** Potato (box light, voxel AO, no effects), Software (every WebBXB shader, tracing in compute), Hardware (Software on RT cores, plus whatever Software can't do).
+- **Tiers:** Tier A, hardware supported (Tier B on RT cores, plus whatever B can't do); Tier B, software supported (every WebBXB shader, tracing in compute); Tier C, neither supported (box light, voxel AO, no effects). They were Hardware, Software and Potato until 2026-11-14; WebBXB's docs still use the old names.
 - **Zone** = what loads behind a loading screen; **region** = storage (32×32 chunks); **area** = camera settings.
 
 ## Building

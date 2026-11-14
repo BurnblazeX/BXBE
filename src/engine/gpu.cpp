@@ -150,7 +150,7 @@ bool Gpu::createDevice(size_t index, Tier tier) {
   VkPhysicalDeviceAccelerationStructureFeaturesKHR accel{
       VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ACCELERATION_STRUCTURE_FEATURES_KHR};
   VkPhysicalDeviceRayQueryFeaturesKHR rayQuery{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_QUERY_FEATURES_KHR};
-  const bool hardware = tier == Tier::Hardware;
+  const bool hardware = tier == Tier::A;  // hardware ray tracing
   if (hardware) {  // the ceiling guarantees 1.3 and these features
     v12.bufferDeviceAddress = VK_TRUE;
     accel.accelerationStructure = VK_TRUE;

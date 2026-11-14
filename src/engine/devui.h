@@ -1,0 +1,76 @@
+#pragma once
+
+// --- Dev UI: Dear ImGui over the frame (plan §8) ---
+//
+// The console (opened with the key under Esc), and the perf overlay. ImGui's
+// context lives for the whole run; its backends (SDL and Vulkan, together) are
+// torn down and rebuilt with the device (a tier change).
+#include <volk.h>
+
+#include <cstdint>
+#include <filesystem>
+#include <string>
+#include <vector>
+
+#include "engine/console.h"
+#include "engine/log.h"
+
+struct SDL_Window;
+union SDL_Event;
+struct ImGuiInputTextCallbackData;
+
+namespace bxbe {
+
+class Gpu;
+class Swapchain;
+
+struct OverlayInfo {
+  std::string version;
+  std::string device;
+  std::string tier;
+  double frameMs = 0;
+  double fps = 0;
+};
+
+class DevUi {
+ public:
+  bool init(SDL_Window* window, const std::filesystem::path& iniFile);
+  bool initGpu(Gpu& gpu, const Swapchain& swapchain);
+  void swapchainRebuilt(const Swapchain& swapchain);
+  void shutdownGpu();
+  void shutdown();
+
+  // Returns true when the event was the console key (and is used up).
+  bool processEvent(const SDL_Event& event);
+
+  void newFrame();
+  void drawConsole(Console& console);
+  void drawOverlay(const OverlayInfo& info);
+  void render(VkCommandBuffer cmd);  // inside the frame's render pass
+
+  bool consoleOpen() const { return consoleOpen_; }
+  void setConsoleOpen(bool open);
+
+ private:
+  static int inputCallback(ImGuiInputTextCallbackData* data);
+
+  SDL_Window* window_ = nullptr;
+  bool context_ = false;
+  bool gpu_ = false;  // both backends are running
+  bool frame_ = false;
+  std::string iniFile_;
+  VkRenderPass renderPass_ = VK_NULL_HANDLE;
+
+  bool consoleOpen_ = false;
+  bool focusInput_ = false;
+  bool swallowText_ = false;  // the console key's character
+  bool scrollToBottom_ = true;
+  char input_[512] = {};
+  std::vector<log::Line> lines_;
+  uint64_t lastSeq_ = 0;
+  std::vector<std::string> history_;
+  int historyPos_ = -1;  // -1: editing a new line
+  Console* console_ = nullptr;  // for the input callback
+};
+
+}  // namespace bxbe

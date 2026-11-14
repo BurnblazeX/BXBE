@@ -7,6 +7,7 @@
 #include <volk.h>
 
 #include <array>
+#include <functional>
 #include <vector>
 
 #include "engine/gpu.h"
@@ -22,10 +23,15 @@ class Swapchain {
   void destroy();
 
   enum class Frame { Drawn, Stale, Failed };  // Stale: recreate, then draw again
-  Frame draw(const std::array<float, 4>& clear);
+  // Clears, then lets `inPass` record into the same render pass (the dev UI).
+  using PassFn = std::function<void(VkCommandBuffer)>;
+  Frame draw(const std::array<float, 4>& clear, const PassFn& inPass = {});
 
   VkExtent2D extent() const { return extent_; }
   VkFormat format() const { return format_; }
+  VkRenderPass renderPass() const { return renderPass_; }
+  uint32_t imageCount() const { return static_cast<uint32_t>(images_.size()); }
+  uint32_t minImageCount() const { return minImageCount_; }
 
  private:
   bool build(uint32_t width, uint32_t height);
@@ -37,6 +43,7 @@ class Swapchain {
   VkFormat format_ = VK_FORMAT_UNDEFINED;
   VkColorSpaceKHR colorSpace_ = VK_COLOR_SPACE_SRGB_NONLINEAR_KHR;
   VkExtent2D extent_{};
+  uint32_t minImageCount_ = 2;
   VkRenderPass renderPass_ = VK_NULL_HANDLE;
 
   std::vector<VkImage> images_;

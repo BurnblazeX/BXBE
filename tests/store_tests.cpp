@@ -31,10 +31,21 @@ TEST_CASE("the tier is saved and read back") {
   TempDir dir;
   Store store(dir.path);
   CHECK_FALSE(store.loadTier());
-  store.saveTier(Tier::Software);
-  CHECK(store.loadTier() == Tier::Software);
-  store.saveTier(Tier::Potato);
-  CHECK(store.loadTier() == Tier::Potato);
+  store.saveTier(Tier::B);
+  CHECK(store.loadTier() == Tier::B);
+  store.saveTier(Tier::C);
+  CHECK(store.loadTier() == Tier::C);
+}
+
+TEST_CASE("a tier file from before the rename still reads") {
+  TempDir dir;
+  Store store(dir.path);
+  store.saveText("tier.txt", "hardware\n");
+  CHECK(store.loadTier() == Tier::A);
+  store.saveText("tier.txt", "potato\n");
+  CHECK(store.loadTier() == Tier::C);
+  store.saveTier(Tier::B);
+  CHECK(store.loadTier() == Tier::B);
 }
 
 TEST_CASE("a tier file that isn't a tier reads as none") {
