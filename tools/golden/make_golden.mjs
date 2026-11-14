@@ -20,6 +20,9 @@
 //                     sampled on the test area's shapes, and A* paths
 //   collision.json    the test area with model bounds dropped in: bodyFits,
 //                     canCross and paths round them
+//   rng.json          hashes, seeds, streams and noise (core/rng.js)
+//   movement.json     a character walking on the keys and along paths over
+//                     the test area, frame by frame (game/movement.js)
 import { readFileSync, writeFileSync, mkdirSync, copyFileSync, readdirSync } from 'node:fs';
 import { pathToFileURL, fileURLToPath } from 'node:url';
 import { dirname, join } from 'node:path';
@@ -270,6 +273,102 @@ for (const [a, b] of [[[8, 0, 8], [13, 0, 8]], [[11, 0, 10], [13, 0, 14]], [[14,
   }
 }
 json('collision.json', { bounds, cells: [...world.gridSolidCells()].sort(), fits, crosses, paths: around });
+world.World.clear();
+world.clearWorldModels();
+
+// --- Seeded randomness ---
+const rng = await load('js/core/rng.js');
+{
+  const mixIn = [0, 1, 2, 0xdeadbeef, 0xffffffff, 123456789, 0x80000000, 42];
+  const strings = ['', 'a', 'village', 'Highport', 'Over the River', 'Hïghport', 'tree\u{1F333}'];
+  const parts = [[1, 2], [2, 1], ['village', -3, 7], [0], [0, 0], [-1], [1], ['a'], [rng.hashString('a')],
+                 [12345, 2, -1, 'scatter'], [0xffffffff, -2147483648, 'x', 'y']];
+  const seeds = [' +007 ', '-0', '-4172', '9223372036854775807', '9223372036854775808', '-9223372036854775808',
+                 '-9223372036854775809', '  Over the River ', '   ', 'BoxBlade', '7', '12a', '+', '00'];
+  const r1 = rng.createRng(1);
+  const r = rng.createRng('village', -3, 7);
+  const calls = [];
+  for (let i = 0; i < 40; i++) {
+    calls.push(['u32', r.u32()], ['int6', r.int(6)], ['range', r.range(10, 20)], ['float', r.float()],
+               ['chance', r.chance(0.3)], ['int32', r.int(4294967296)], ['int7', r.int(7)]);
+  }
+  const list = Array.from({ length: 10 }, (_, i) => i);
+  r.shuffle(list);
+  const weights = [{ weight: 1 }, { weight: 0 }, { weight: 3 }, { weight: 0.5 }];
+  const picks = Array.from({ length: 30 }, () => weights.indexOf(r.weighted(weights)));
+  const state = r.state();
+  const resumed = rng.rngFromState(state);
+  const noise = [], fbm = [];
+  for (let x = -2; x <= 2; x += 0.35) for (let z = -1.5; z <= 1.5; z += 0.6) {
+    noise.push([x, z, rng.valueNoise2(7, x, z)]);
+    fbm.push([x, z, rng.fbm2(7, x * 3, z * 3)]);
+  }
+  json('rng.json', {
+    version: rng.RNG_VERSION,
+    mix: mixIn.map(v => [v, rng.mix32(v)]),
+    strings: strings.map(t => [t, rng.hashString(t)]),
+    hash: parts.map(p => [p, rng.hash32(...p)]),
+    seeds: seeds.map(t => [t, rng.normaliseSeed(t), rng.normaliseSeed(t) === null ? null : rng.seedKey(t)]),
+    first: Array.from({ length: 20 }, () => r1.u32()),
+    calls, shuffled: list, picks, state, resumed: Array.from({ length: 5 }, () => resumed.u32()),
+    noise, fbm
+  });
+}
+
+// --- Characters moving (game/movement.js), with the model bounds in the way ---
+const move = await load('js/game/movement.js');
+{
+  const scenario = (start, others, run) => {
+    world.World.clear();
+    world.clearWorldModels();
+    world.loadLevel(testArea, new Map(), 'test_area');
+    world.WorldModels.push({ bounds });
+    for (const [id, x, z] of others) move.occupy({ id, gridPos: { x, y: 0, z } });
+    const e = { id: 'p', gridPos: { x: start[0], y: start[1], z: start[2] } };
+    move.occupy(e);
+    const sprite = { position: move.getSpriteWorldPos(e.gridPos), userData: {},
+                     material: { map: { repeat: { x: 1 }, offset: { x: 0 } } } };
+    const frames = [];
+    const record = f => frames.push([f, sprite.position.x, sprite.position.y, sprite.position.z,
+                                     e.gridPos.x, e.gridPos.y, e.gridPos.z, sprite.material.map.repeat.x === -1 ? 1 : 0]);
+    run(e, sprite, record);
+    return frames;
+  };
+  const dt = 1 / 60;
+  // Segments of a second each: the keys held and the camera's heading.
+  const walks = [
+    { start: [8, 0, 8], others: [['q', 12, 8]], segs: [[{ d: true }, 0], [{ d: true, s: true }, 0.3], [{ s: true }, 0], [{ a: true }, 1.2],
+      [{ w: true, a: true }, 0], [{ w: true }, -0.7], [{ d: true, w: true }, 0], [{ d: true }, 0], [{ s: true }, 2.0], [{ a: true, s: true }, 0]] },
+    { start: [24, 0, 29], others: [], segs: [[{ d: true }, 0], [{ d: true }, 0], [{ s: true, d: true }, 0], [{ w: true }, 0.4], [{ a: true }, 0]] },
+    { start: [14, 0, 5], others: [], segs: [[{ d: true, s: true }, 0], [{ d: true }, 0], [{ s: true }, 0], [{ a: true, w: true }, 0]] }
+  ];
+  const walkRuns = walks.map(w => ({ start: w.start, others: w.others, segs: w.segs,
+    frames: scenario(w.start, w.others, (e, sprite, record) => {
+      let f = 0;
+      for (const [keys, heading] of w.segs) {
+        for (let i = 0; i < 60; i++, f++) {
+          move.walk(e, sprite, keys, heading, dt);
+          world.followGround(sprite, e.gridPos, dt);
+          if (f % 5 === 0) record(f);
+        }
+      }
+      record(f);
+    }) }));
+  const paths = [[[8, 0, 8], [30, 1, 30], false, 0.5], [[11, 0, 10], [13, 0, 14], true, 0], [[5, 0, 1], [5, 0, 5], false, 0]];
+  const pathRuns = paths.map(([a, b, continuous, heading]) => ({ from: a, to: b, continuous, heading,
+    frames: scenario(a, [], (e, sprite, record) => {
+      const path = world.findPath(e.gridPos, { x: b[0], y: b[1], z: b[2] }, false);
+      let f = 0;
+      while (path.length && f < 3000) {
+        move.followPath(e, sprite, path, move.WALK_SPEED, dt, heading, continuous);
+        world.followGround(sprite, e.gridPos, dt);
+        if (f % 5 === 0) record(f);
+        f++;
+      }
+      record(f);
+    }) }));
+  json('movement.json', { speed: move.WALK_SPEED, walks: walkRuns, paths: pathRuns });
+}
 world.World.clear();
 world.clearWorldModels();
 

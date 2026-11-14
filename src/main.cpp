@@ -42,6 +42,7 @@
 #include "engine/offscreen.h"
 #include "engine/renderdoc.h"
 #include "engine/renderer.h"
+#include "engine/sim/clock.h"
 #include "engine/store.h"
 #include "engine/swapchain.h"
 #include "engine/tier.h"
@@ -229,6 +230,30 @@ int run(const Args& args, const Store& store) {
     const char* base = SDL_GetBasePath();
     addWorldCommands(console, world, {store.dir() / "levels", utf8Path(base ? base : "") / "levels"});
   }
+  // Game time (sim/clock.h): 60 Hz ticks, and the world clock's hour. The day
+  // cycle starts stopped, as WebBXB's does. Headless, each frame is one tick
+  // (times timescale), so a run comes out the same every time.
+  TickClock ticks;
+  WorldClock worldClock(9);
+  ticks.every(1, [&](double, int64_t) { worldClock.tick(); });
+  Cvar& timeScale = cvars.addFloat("timescale", 1, 0, 10, "game speed: real seconds to game seconds", CvarSession);
+  Cvar& dayCycle = cvars.addBool("daycycle", false, "whether the world clock's hour moves");
+  worldClock.running = dayCycle.getBool();
+  dayCycle.onChange([&](Cvar& c) { worldClock.running = c.getBool(); });
+  console.addCommand("time", "time [hour]", "the world clock: the day and hour, or set the hour (0-24)",
+                     [&](const CommandArgs& a, CommandOutput& out) {
+                       if (a.size() > 2) return out.fail("usage: time [hour]");
+                       if (a.size() == 2) {
+                         double h = 0;
+                         const auto r = std::from_chars(a[1].data(), a[1].data() + a[1].size(), h);
+                         if (r.ec != std::errc{} || r.ptr != a[1].data() + a[1].size()) return out.fail("usage: time [hour]");
+                         worldClock.setHour(h);
+                       }
+                       const double h = worldClock.hour();
+                       const int minutes = static_cast<int>(h * 60);
+                       out.print(std::format("day {}, {:02}:{:02} (tick {}), the day cycle {}", worldClock.day(), minutes / 60,
+                                             minutes % 60, ticks.tick(), worldClock.running ? "running" : "stopped"));
+                     });
   ModuleRegistry modules(cvars);
   modules.add(std::make_unique<OverlayModule>());
   DevUi devui;
@@ -548,6 +573,7 @@ int run(const Args& args, const Store& store) {
   int statsFrames = 0;
   OverlayInfo overlay{VERSION, caps.name, "", 0.0, 0.0, {}};
 
+  Uint64 lastFrame = SDL_GetPerformanceCounter();
   while (running && (args.frames < 0 || drawn < args.frames)) {
     ZoneScopedN("frame");
     control.poll(console);
@@ -625,6 +651,8 @@ int run(const Args& args, const Store& store) {
     }
 
     const Uint64 now = SDL_GetPerformanceCounter();
+    ticks.advance((windowed ? static_cast<double>(now - lastFrame) / ticksPerSecond : kTickSeconds) * timeScale.getFloat());
+    lastFrame = now;
     ++statsFrames;
     if (now - statsStart >= static_cast<Uint64>(ticksPerSecond / 2)) {
       const double seconds = static_cast<double>(now - statsStart) / ticksPerSecond;
