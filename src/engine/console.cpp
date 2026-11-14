@@ -138,7 +138,10 @@ void Console::runFile(const std::filesystem::path& file, CommandOutput& out) {
   std::ifstream in(file);
   if (!in) return out.fail(std::format("can't open {}", file.string()));
   std::string line;
+  bool first = true;
   while (std::getline(in, line)) {
+    if (first && line.starts_with("\xEF\xBB\xBF")) line.erase(0, 3);  // a UTF-8 byte-order mark
+    first = false;
     if (!line.empty() && line.back() == '\r') line.pop_back();
     runLine(line, out);
   }

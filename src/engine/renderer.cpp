@@ -5,7 +5,7 @@
 #include "engine/gpu.h"
 #include "engine/log.h"
 #include "engine/module.h"
-#include "engine/swapchain.h"
+#include "engine/rendertarget.h"
 
 namespace bxbe {
 namespace {
@@ -92,7 +92,7 @@ Renderer::Renderer(ModuleRegistry& modules, RecordFn uiPass) : modules_(modules)
 
 Renderer::~Renderer() = default;
 
-bool Renderer::create(Gpu& gpu, const Swapchain& swapchain, const ShaderLibrary::Paths& shaderPaths,
+bool Renderer::create(Gpu& gpu, const RenderTarget& swapchain, const ShaderLibrary::Paths& shaderPaths,
                       const std::filesystem::path& storeDir) {
   gpu_ = &gpu;
   VkDevice dev = gpu.device;
@@ -106,7 +106,7 @@ bool Renderer::create(Gpu& gpu, const Swapchain& swapchain, const ShaderLibrary:
   }
   if (!shaders_.init(dev, shaderPaths, std::move(list))) return false;
   cache_.create(dev, gpu.caps, pipelineCacheFile(storeDir, gpu.caps));
-  if (!graph_.createGpu(gpu, Swapchain::kFramesInFlight)) return false;
+  if (!graph_.createGpu(gpu, RenderTarget::kFramesInFlight)) return false;
 
   // Layouts, the sampler and the descriptor sets; pipelines come after.
   VkDescriptorSetLayoutBinding storage{0, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
@@ -276,7 +276,7 @@ void Renderer::destroy() {
   gpu_ = nullptr;
 }
 
-void Renderer::swapchainChanged(const Swapchain& swapchain) {
+void Renderer::swapchainChanged(const RenderTarget& swapchain) {
   if (!gpu_) return;
   graph_.resize(swapchain.extent());
   if (graph_.imageGeneration() != imageGeneration_) writeDescriptors();

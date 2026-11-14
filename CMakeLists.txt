@@ -19,6 +19,7 @@ find_package(VulkanMemoryAllocator CONFIG REQUIRED)
 find_package(imgui CONFIG REQUIRED)
 find_package(Tracy CONFIG REQUIRED)
 find_package(doctest CONFIG REQUIRED)
+find_package(Stb REQUIRED)
 
 if(MSVC)
   add_compile_options(/W4 /permissive- /utf-8)
@@ -55,19 +56,32 @@ add_library(bxbe_engine STATIC
   src/engine/shaders.cpp
   src/engine/pipecache.cpp
   src/engine/framegraph.cpp
-  src/engine/renderer.cpp)
+  src/engine/renderer.cpp
+  src/engine/rendertarget.cpp
+  src/engine/offscreen.cpp
+  src/engine/net.cpp
+  src/engine/control.cpp
+  src/engine/stb.cpp)
 target_include_directories(bxbe_engine PUBLIC src)
+target_include_directories(bxbe_engine PRIVATE ${Stb_INCLUDE_DIR})
 target_link_libraries(bxbe_engine PUBLIC SDL3::SDL3 volk::volk GPUOpen::VulkanMemoryAllocator imgui::imgui imgui_vulkan
                                          Tracy::TracyClient)
-# VMA's implementation is third-party code; keep its warnings out of ours.
+if(WIN32)
+  target_link_libraries(bxbe_engine PUBLIC ws2_32)
+endif()
+# VMA's and stb's implementations are third-party code; keep their warnings out of ours.
 if(MSVC)
-  set_source_files_properties(src/engine/vma.cpp PROPERTIES COMPILE_OPTIONS "/W0")
+  set_source_files_properties(src/engine/vma.cpp src/engine/stb.cpp PROPERTIES COMPILE_OPTIONS "/W0")
 else()
-  set_source_files_properties(src/engine/vma.cpp PROPERTIES COMPILE_OPTIONS "-w")
+  set_source_files_properties(src/engine/vma.cpp src/engine/stb.cpp PROPERTIES COMPILE_OPTIONS "-w")
 endif()
 
 add_executable(bxbe src/main.cpp)
 target_link_libraries(bxbe PRIVATE bxbe_engine)
+
+# bxbe-ctl: the control channel's command-line client.
+add_executable(bxbe-ctl tools/bxbe_ctl.cpp)
+target_link_libraries(bxbe-ctl PRIVATE bxbe_engine)
 
 # --- Shaders: Slang to SPIR-V at build time (plan §9) ---
 #
@@ -76,7 +90,7 @@ target_link_libraries(bxbe PRIVATE bxbe_engine)
 # change rebuilds them all (one may import another). The flags must match
 # slangcArgs() in src/engine/shaders.cpp, which hot reload uses.
 find_program(SLANGC slangc HINTS "$ENV{VULKAN_SDK}/Bin" "$ENV{VULKAN_SDK}/bin" REQUIRED)
-option(BXBE_DEV "A dev build: shader hot reload (and, from A00//04, the control channel)" ON)
+option(BXBE_DEV "A dev build: shader hot reload, and the control channel on by default" ON)
 
 set(SHADER_DIR "${CMAKE_SOURCE_DIR}/shaders")
 set(SHADER_OUT "${CMAKE_BINARY_DIR}/$<CONFIG>/shaders")
@@ -115,7 +129,7 @@ endif()
 
 enable_testing()
 add_executable(bxbe_tests tests/main.cpp tests/tier_tests.cpp tests/store_tests.cpp tests/console_tests.cpp
-                          tests/render_tests.cpp)
+                          tests/render_tests.cpp tests/control_tests.cpp)
 target_link_libraries(bxbe_tests PRIVATE bxbe_engine doctest::doctest)
 target_compile_definitions(bxbe_tests PRIVATE BXBE_SOURCE_DIR="${CMAKE_SOURCE_DIR}")
 add_test(NAME bxbe_tests COMMAND bxbe_tests)

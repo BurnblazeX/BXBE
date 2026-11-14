@@ -232,3 +232,17 @@ TEST_CASE("modules follow their cvar, the tier, the device and each other") {
   m.disableAll();
   CHECK(on == off);
 }
+
+TEST_CASE("a script saved with a byte-order mark still runs") {
+  const fs::path file = fs::temp_directory_path() /
+                        ("bxbe_bom_test_" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()) +
+                         ".cfg");
+  std::ofstream(file, std::ios::binary) << "\xEF\xBB\xBF" << "set gi 0\r\n";
+  CvarRegistry r;
+  r.addBool("gi", true, "gi");
+  Console c(r);
+  CHECK(c.execFile(file).ok);
+  CHECK_FALSE(r.find("gi")->getBool());
+  std::error_code ec;
+  fs::remove(file, ec);
+}

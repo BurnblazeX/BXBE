@@ -1,10 +1,12 @@
 // --- BoxBlade: the program on BXBE ---
 //
-// A00//03: the window, the hardware check, the tier and the device; the
-// console, cvars and modules; the renderer (frame graph, Slang shaders with
-// hot reload, the test pattern) under the dev UI. Options come first, then console lines:
-//   --frames N        run N frames, then exit (tests)
-//   --hidden          don't show the window (tests)
+// A00//04: the window (or --headless), the hardware check, the tier and the
+// device; the console, cvars and modules; the renderer under the dev UI; the
+// control channel and screenshots. Options come first, then console lines:
+//   --frames N        run N frames, then exit
+//   --headless        no window: draw offscreen (screenshots), no dev UI
+//   --size WxH        the offscreen size for --headless (1280x720)
+//   --hidden          a window that isn't shown (tests that need the dev UI)
 //   --tier a|b|c      the tier for this run (A hardware RT, B software, C neither); never saved
 //   --store DIR       where the tier, the config, the crash guard and the log live
 //   --validation / --no-validation   (on by default in debug builds)
@@ -16,6 +18,7 @@
 
 #include <array>
 #include <charconv>
+#include <chrono>
 #include <deque>
 #include <format>
 #include <memory>
@@ -28,11 +31,13 @@
 
 #include "engine/caps.h"
 #include "engine/console.h"
+#include "engine/control.h"
 #include "engine/cvar.h"
 #include "engine/devui.h"
 #include "engine/gpu.h"
 #include "engine/log.h"
 #include "engine/module.h"
+#include "engine/offscreen.h"
 #include "engine/renderer.h"
 #include "engine/store.h"
 #include "engine/swapchain.h"
@@ -43,8 +48,16 @@ namespace {
 
 using namespace bxbe;
 
+#ifdef BXBE_DEV
+constexpr bool kDevBuild = true;
+#else
+constexpr bool kDevBuild = false;
+#endif
+
 struct Args {
   long long frames = -1;
+  bool headless = false;
+  uint32_t width = 1280, height = 720;
   bool hidden = false;
   std::optional<Tier> tier;
   std::optional<std::string_view> store;
@@ -55,6 +68,10 @@ struct Args {
 #endif
   std::vector<std::string> consoleLines;  // from the + arguments
 };
+
+std::filesystem::path utf8Path(std::string_view s) {
+  return std::filesystem::path(std::u8string(reinterpret_cast<const char8_t*>(s.data()), s.size()));
+}
 
 std::optional<Args> parseArgs(int argc, char** argv) {
   Args a;
@@ -72,6 +89,19 @@ std::optional<Args> parseArgs(int argc, char** argv) {
       auto v = value();
       if (!v || std::from_chars(v->data(), v->data() + v->size(), a.frames).ec != std::errc{} || a.frames < 0) {
         log::error("--frames takes a count");
+        return std::nullopt;
+      }
+    } else if (arg == "--headless") {
+      a.headless = true;
+    } else if (arg == "--size") {
+      auto v = value();
+      const size_t x = v ? v->find('x') : std::string_view::npos;
+      const bool ok = x != std::string_view::npos &&
+                      std::from_chars(v->data(), v->data() + x, a.width).ec == std::errc{} &&
+                      std::from_chars(v->data() + x + 1, v->data() + v->size(), a.height).ec == std::errc{} &&
+                      a.width >= 16 && a.height >= 16 && a.width <= 8192 && a.height <= 8192;
+      if (!ok) {
+        log::error("--size takes WxH, e.g. 1920x1080");
         return std::nullopt;
       }
     } else if (arg == "--hidden") {
@@ -125,7 +155,7 @@ class OverlayModule : public Module {
 ShaderLibrary::Paths shaderPaths() {
   ShaderLibrary::Paths p;
   const char* base = SDL_GetBasePath();
-  p.spirvDir = std::filesystem::path(std::u8string(reinterpret_cast<const char8_t*>(base ? base : ""))) / "shaders";
+  p.spirvDir = utf8Path(base ? base : "") / "shaders";
 #ifdef BXBE_DEV
   p.sourceDir = BXBE_SHADER_SOURCE_DIR;
   p.slangc = BXBE_SLANGC;
@@ -136,10 +166,12 @@ ShaderLibrary::Paths shaderPaths() {
 }
 
 // Everything the GPU side owns, rebuilt together when the tier changes.
+// Windowed: the swapchain and the dev UI. Headless: an offscreen target only.
 struct GpuStack {
   Gpu& gpu;
-  Swapchain& swapchain;
-  DevUi& devui;
+  Swapchain* swapchain;      // null headless
+  OffscreenTarget* offscreen;  // null windowed
+  DevUi* devui;              // null headless
   ModuleRegistry& modules;
   Renderer& renderer;
   ShaderLibrary::Paths shaderPaths;
@@ -147,11 +179,13 @@ struct GpuStack {
   VkSurfaceKHR surface;
   size_t device;
 
-  bool build(Tier tier, int w, int h) {
+  RenderTarget& target() { return swapchain ? static_cast<RenderTarget&>(*swapchain) : *offscreen; }
+
+  bool build(Tier tier, uint32_t w, uint32_t h) {
     if (!gpu.createDevice(device, tier)) return false;
-    if (!swapchain.create(gpu, surface, static_cast<uint32_t>(w), static_cast<uint32_t>(h))) return false;
-    if (!devui.initGpu(gpu, swapchain)) return false;
-    if (!renderer.create(gpu, swapchain, shaderPaths, storeDir)) return false;
+    if (swapchain ? !swapchain->create(gpu, surface, w, h) : !offscreen->create(gpu, w, h)) return false;
+    if (devui && !devui->initGpu(gpu, target())) return false;
+    if (!renderer.create(gpu, target(), shaderPaths, storeDir)) return false;
     modules.resolve(tier, gpu.caps);
     return true;
   }
@@ -159,16 +193,17 @@ struct GpuStack {
     modules.disableAll();
     if (gpu.device) vkDeviceWaitIdle(gpu.device);
     renderer.destroy();
-    devui.shutdownGpu();
-    swapchain.destroy();
+    if (devui) devui->shutdownGpu();
+    target().destroy();
     gpu.destroyDevice();
   }
 };
 
 int run(const Args& args, const Store& store) {
-  log::info("BXBE {}", VERSION);
+  log::info("BXBE {}{}", VERSION, args.headless ? ", headless" : "");
   const bool crashed = store.beginSession();
   if (crashed) log::warn("the last run didn't exit cleanly");
+  const bool windowed = !args.headless;
 
   // Cvars, commands and modules exist before the config is read.
   CvarRegistry cvars;
@@ -180,31 +215,41 @@ int run(const Args& args, const Store& store) {
   Renderer renderer(modules, [&devui](VkCommandBuffer cmd, const PassContext&) { devui.render(cmd); });
   Cvar& shaderWatch =
       cvars.addBool("shader_watch", true, "recompile shaders as their sources change (dev builds; reload does it by hand)");
+  Cvar& controlOn = cvars.addBool("control", kDevBuild, "the control channel on 127.0.0.1, for bxbe-ctl (plan 7.2)");
+  Cvar& controlPort = cvars.addInt("control_port", kDefaultControlPort, 1024, 65535, "the control channel's port");
 
   const std::filesystem::path configFile = store.dir() / "config.cfg";
   if (std::filesystem::exists(configFile)) console.execFile(configFile);
   cvars.clearDirty();
 
-  if (!SDL_Init(SDL_INIT_VIDEO)) {
+  if (!SDL_Init(windowed ? SDL_INIT_VIDEO : SDL_INIT_EVENTS)) {
     log::error("SDL_Init: {}", SDL_GetError());
     return 1;
   }
-  SDL_WindowFlags flags = SDL_WINDOW_VULKAN | SDL_WINDOW_RESIZABLE | SDL_WINDOW_HIGH_PIXEL_DENSITY;
-  if (args.hidden) flags |= SDL_WINDOW_HIDDEN;
-  SDL_Window* window = SDL_CreateWindow("BoxBlade", 1280, 720, flags);
-  if (!window) {
-    log::error("SDL_CreateWindow: {}", SDL_GetError());
+  SDL_Window* window = nullptr;
+  std::vector<const char*> instanceExtensions;
+  if (windowed) {
+    SDL_WindowFlags flags = SDL_WINDOW_VULKAN | SDL_WINDOW_RESIZABLE | SDL_WINDOW_HIGH_PIXEL_DENSITY;
+    if (args.hidden) flags |= SDL_WINDOW_HIDDEN;
+    window = SDL_CreateWindow("BoxBlade", 1280, 720, flags);
+    if (!window) {
+      log::error("SDL_CreateWindow: {}", SDL_GetError());
+      return 1;
+    }
+    // volk loads through SDL's loader, so both use the same Vulkan.
+    volkInitializeCustom(reinterpret_cast<PFN_vkGetInstanceProcAddr>(SDL_Vulkan_GetVkGetInstanceProcAddr()));
+    Uint32 extCount = 0;
+    const char* const* sdlExts = SDL_Vulkan_GetInstanceExtensions(&extCount);
+    instanceExtensions.assign(sdlExts, sdlExts + extCount);
+  } else if (volkInitialize() != VK_SUCCESS) {
+    log::error("no Vulkan loader found");
     return 1;
   }
-  // volk loads through SDL's loader, so both use the same Vulkan.
-  volkInitializeCustom(reinterpret_cast<PFN_vkGetInstanceProcAddr>(SDL_Vulkan_GetVkGetInstanceProcAddr()));
 
-  Uint32 extCount = 0;
-  const char* const* sdlExts = SDL_Vulkan_GetInstanceExtensions(&extCount);
   Gpu gpu;
-  if (!gpu.createInstance(std::vector<const char*>(sdlExts, sdlExts + extCount), args.validation)) return 1;
+  if (!gpu.createInstance(instanceExtensions, args.validation)) return 1;
   VkSurfaceKHR surface = VK_NULL_HANDLE;
-  if (!SDL_Vulkan_CreateSurface(window, gpu.instance, nullptr, &surface)) {
+  if (windowed && !SDL_Vulkan_CreateSurface(window, gpu.instance, nullptr, &surface)) {
     log::error("SDL_Vulkan_CreateSurface: {}", SDL_GetError());
     return 1;
   }
@@ -220,9 +265,10 @@ int run(const Args& args, const Store& store) {
               ceiling ? tierName(*ceiling) : "none");
     if (ceiling && *ceiling != Tier::A) log::info("  no Tier A: needs {}", joined(missingFor(Tier::A, d)));
   }
-  const auto picked = pickDevice(devices, true);
+  const auto picked = pickDevice(devices, windowed);
   if (!picked) {
-    log::error("no device can run BoxBlade (it needs Vulkan 1.1 with graphics, compute and present)");
+    log::error("no device can run BoxBlade (it needs Vulkan 1.1 with graphics and compute{})",
+               windowed ? ", presenting to the window" : "");
     return 1;
   }
   const DeviceCaps& caps = devices[*picked];
@@ -256,20 +302,27 @@ int run(const Args& args, const Store& store) {
     pendingTier = t;  // rebuilt between frames
   });
 
-  if (!devui.init(window, store.dir() / "imgui.ini")) {
+  if (windowed && !devui.init(window, store.dir() / "imgui.ini")) {
     log::error("the dev UI didn't start");
     return 1;
   }
   Swapchain swapchain;
-  GpuStack stack{gpu, swapchain, devui, modules, renderer, shaderPaths(), store.dir(), surface, *picked};
-  int w = 0, h = 0;
-  SDL_GetWindowSizeInPixels(window, &w, &h);
-  if (!stack.build(choice.tier, w, h)) return 1;
+  OffscreenTarget offscreen;
+  GpuStack stack{gpu,      windowed ? &swapchain : nullptr, windowed ? nullptr : &offscreen,
+                 windowed ? &devui : nullptr, modules, renderer, shaderPaths(), store.dir(), surface, *picked};
+  auto targetSize = [&]() -> std::pair<uint32_t, uint32_t> {
+    if (!windowed) return {args.width, args.height};
+    int w = 0, h = 0;
+    SDL_GetWindowSizeInPixels(window, &w, &h);
+    return {static_cast<uint32_t>(w), static_cast<uint32_t>(h)};
+  };
+  if (auto [w, h] = targetSize(); !stack.build(choice.tier, w, h)) return 1;
 
   bool running = true;
   console.addCommand("quit", "quit", "exits", [&](const CommandArgs&, CommandOutput&) { running = false; });
   console.addCommand("console", "console [0|1]", "opens or closes the console (also the key under Esc)",
                      [&](const CommandArgs& a, CommandOutput& out) {
+                       if (!windowed) return out.fail("there's no window (headless)");
                        if (a.size() > 2) return out.fail("usage: console [0|1]");
                        devui.setConsoleOpen(a.size() == 2 ? a[1] != "0" : !devui.consoleOpen());
                      });
@@ -306,10 +359,35 @@ int run(const Args& args, const Store& store) {
                          json = nl == std::string_view::npos ? std::string_view{} : json.substr(nl + 1);
                        }
                      });
+  int shotNumber = 0;
+  console.addCommand(
+      "screenshot", "screenshot [file.png]",
+      "saves the next frame as a PNG; a relative name goes in the store's screenshots folder",
+      [&](const CommandArgs& a, CommandOutput& out) {
+        if (a.size() > 2) return out.fail("usage: screenshot [file.png]");
+        std::filesystem::path file;
+        if (a.size() == 2) {
+          file = utf8Path(a[1]);
+        } else {
+          const auto now = std::chrono::floor<std::chrono::seconds>(std::chrono::system_clock::now());
+          file = std::format("shot-{:%Y%m%d-%H%M%S}-{}.png", now, ++shotNumber);
+        }
+        if (file.is_relative()) file = store.dir() / "screenshots" / file;
+        if (file.extension() != ".png") file += ".png";
+        auto deferred = std::make_shared<Deferred>();
+        out.deferred = deferred;
+        stack.target().requestCapture(file, [deferred](bool ok, const std::string& message) {
+          if (ok) {
+            log::info("{}", message);
+          } else {
+            log::warn("{}", message);
+          }
+          deferred->finish(ok, message);
+        });
+      });
 
-  // Scripted input for headless tests: `after` delays a line by frames, and
-  // `type` sends text and Enter through SDL as if typed, so it takes the same
-  // path as the keyboard.
+  // Scripted input for tests: `after` delays a line by frames, and `type`
+  // sends text and Enter through SDL as if typed, so it takes the keyboard's path.
   long long drawn = 0;
   std::vector<std::pair<long long, std::string>> scheduled;
   std::deque<std::string> typedText;  // SDL keeps the pointer until the event is read
@@ -327,6 +405,7 @@ int run(const Args& args, const Store& store) {
                      });
   console.addCommand("type", "type <text>", "types text and Enter into the window, through SDL",
                      [&](const CommandArgs& a, CommandOutput& out) {
+                       if (!windowed) return out.fail("there's no window (headless)");
                        if (a.size() < 2) return out.fail("usage: type <text>");
                        std::string text;
                        for (size_t i = 1; i < a.size(); ++i) text += (i > 1 ? " " : "") + a[i];
@@ -350,15 +429,30 @@ int run(const Args& args, const Store& store) {
 
   for (const std::string& line : args.consoleLines) console.exec(line);
 
+  // The control channel starts after the command line, so +set control_port works.
+  ControlServer control;
+  auto applyControl = [&]() {
+    if (!controlOn.getBool()) {
+      control.stop();
+      return;
+    }
+    std::string error;
+    if (!control.start(static_cast<uint16_t>(controlPort.getInt()), &error)) log::warn("control channel: {}", error);
+  };
+  applyControl();
+  controlOn.onChange([&](Cvar&) { applyControl(); });
+  controlPort.onChange([&](Cvar&) { applyControl(); });
+
   const std::array<float, 4> clear{0.06f, 0.07f, 0.09f, 1.0f};
   bool minimised = false, stale = false;
   int exitCode = 0;
   const double ticksPerSecond = static_cast<double>(SDL_GetPerformanceFrequency());
   Uint64 statsStart = SDL_GetPerformanceCounter();
   int statsFrames = 0;
-  OverlayInfo overlay{VERSION, caps.name, "", 0.0, 0.0};
+  OverlayInfo overlay{VERSION, caps.name, "", 0.0, 0.0, {}};
 
   while (running && (args.frames < 0 || drawn < args.frames)) {
+    control.poll(console);
     for (size_t i = 0; i < scheduled.size();) {
       if (scheduled[i].first > drawn) {
         ++i;
@@ -370,7 +464,7 @@ int run(const Args& args, const Store& store) {
     }
     SDL_Event e;
     while (SDL_PollEvent(&e)) {
-      if (devui.processEvent(e)) continue;
+      if (windowed && devui.processEvent(e)) continue;
       switch (e.type) {
         case SDL_EVENT_QUIT: running = false; break;
         case SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED:
@@ -394,8 +488,7 @@ int run(const Args& args, const Store& store) {
       pendingTier.reset();
       log::info("{}: rebuilding the device", tierName(t));
       stack.tearDown();
-      SDL_GetWindowSizeInPixels(window, &w, &h);
-      if (!stack.build(t, w, h)) {
+      if (auto [w, h] = targetSize(); !stack.build(t, w, h)) {
         exitCode = 1;
         break;
       }
@@ -405,13 +498,13 @@ int run(const Args& args, const Store& store) {
       continue;
     }
     if (stale) {
-      SDL_GetWindowSizeInPixels(window, &w, &h);
-      if (!swapchain.recreate(static_cast<uint32_t>(w), static_cast<uint32_t>(h))) {
+      auto [w, h] = targetSize();
+      if (!stack.target().recreate(w, h)) {
         exitCode = 1;
         break;
       }
-      devui.swapchainRebuilt(swapchain);
-      renderer.swapchainChanged(swapchain);
+      if (windowed) devui.swapchainRebuilt(stack.target());
+      renderer.swapchainChanged(stack.target());
       stale = false;
     }
 
@@ -424,32 +517,37 @@ int run(const Args& args, const Store& store) {
       statsStart = now;
       statsFrames = 0;
     }
-    overlay.tier = tierName(*parseTier(tierCvar.getString()));
-    overlay.gpu.clear();
-    for (const auto& t : renderer.timings()) overlay.gpu.emplace_back(t.name, t.ms);
 
-    devui.newFrame();
-    devui.drawConsole(console);
-    if (modules.active("overlay")) devui.drawOverlay(overlay);
+    if (windowed) {
+      overlay.tier = tierName(*parseTier(tierCvar.getString()));
+      overlay.gpu.clear();
+      for (const auto& t : renderer.timings()) overlay.gpu.emplace_back(t.name, t.ms);
+      devui.newFrame();
+      devui.drawConsole(console);
+      if (modules.active("overlay")) devui.drawOverlay(overlay);
+    }
     renderer.update(shaderWatch.getBool());
     const auto before = [&](VkCommandBuffer cmd, uint32_t f) { renderer.recordOffscreen(cmd, f); };
     const auto inPass = [&](VkCommandBuffer cmd, uint32_t f) { renderer.recordInPass(cmd, f); };
-    switch (swapchain.draw(clear, before, inPass)) {
-      case Swapchain::Frame::Drawn: ++drawn; break;
-      case Swapchain::Frame::Stale: stale = true; break;
-      case Swapchain::Frame::Failed: running = false; exitCode = 1; break;
+    switch (stack.target().draw(clear, before, inPass)) {
+      case RenderTarget::Frame::Drawn: ++drawn; break;
+      case RenderTarget::Frame::Stale: stale = true; break;
+      case RenderTarget::Frame::Failed: running = false; exitCode = 1; break;
     }
+    stack.target().pollCaptures();
     FrameMark;
   }
   log::info("{} frames drawn", drawn);
   if (cvars.dirty()) store.saveText("config.cfg", cvars.configText());
 
-  stack.tearDown();
-  devui.shutdown();
-  SDL_Vulkan_DestroySurface(gpu.instance, surface, nullptr);
+  stack.tearDown();  // finishes any screenshot still in flight
+  control.poll(console);  // and sends its reply
+  control.stop();
+  if (windowed) devui.shutdown();
+  if (surface) SDL_Vulkan_DestroySurface(gpu.instance, surface, nullptr);
   const uint32_t errors = gpu.validationErrors();
   gpu.destroyInstance();
-  SDL_DestroyWindow(window);
+  if (window) SDL_DestroyWindow(window);
   SDL_Quit();
 
   if (errors) {
@@ -464,9 +562,7 @@ int run(const Args& args, const Store& store) {
 int main(int argc, char** argv) {
   const std::optional<Args> args = parseArgs(argc, argv);
   if (!args) return 2;
-  const Store store(args->store ? std::filesystem::path(std::u8string(
-                                      reinterpret_cast<const char8_t*>(args->store->data()), args->store->size()))
-                                : defaultStoreDir("BoxBlade", "BXBE"));
+  const Store store(args->store ? utf8Path(*args->store) : defaultStoreDir("BoxBlade", "BXBE"));
   log::open(store.dir() / "bxbe.log");
   const int code = run(*args, store);
   // Any return here is a clean exit, a failed start included; only a crash

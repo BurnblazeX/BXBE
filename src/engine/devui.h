@@ -7,6 +7,7 @@
 // torn down and rebuilt with the device (a tier change).
 #include <volk.h>
 
+#include <array>
 #include <cstdint>
 #include <filesystem>
 #include <string>
@@ -18,11 +19,12 @@
 struct SDL_Window;
 union SDL_Event;
 struct ImGuiInputTextCallbackData;
+struct ImVec4;
 
 namespace bxbe {
 
 class Gpu;
-class Swapchain;
+class RenderTarget;
 
 struct OverlayInfo {
   std::string version;
@@ -36,8 +38,8 @@ struct OverlayInfo {
 class DevUi {
  public:
   bool init(SDL_Window* window, const std::filesystem::path& iniFile);
-  bool initGpu(Gpu& gpu, const Swapchain& swapchain);
-  void swapchainRebuilt(const Swapchain& swapchain);
+  bool initGpu(Gpu& gpu, const RenderTarget& swapchain);
+  void swapchainRebuilt(const RenderTarget& swapchain);
   void shutdownGpu();
   void shutdown();
 
@@ -54,8 +56,11 @@ class DevUi {
 
  private:
   static int inputCallback(ImGuiInputTextCallbackData* data);
+  ImVec4 colour(const std::array<float, 4>& srgb) const;  // as the target wants it
 
   SDL_Window* window_ = nullptr;
+  std::vector<std::array<float, 4>> styleColours_;  // the theme, in sRGB
+  bool linear_ = false;                             // the target is sRGB: colours go in linear
   bool context_ = false;
   bool gpu_ = false;  // both backends are running
   bool frame_ = false;

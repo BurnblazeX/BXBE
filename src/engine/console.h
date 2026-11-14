@@ -5,11 +5,12 @@
 // One line can hold several statements split by ';'; "//" starts a comment;
 // quotes keep spaces together. A statement is a command, or a cvar name alone
 // (print it) or with a value (set it). The same lines come from the in-game
-// console, config.cfg, `+set`/`+exec` on the command line and, from A00//04,
-// the control channel, which is why exec returns its output.
+// console, config.cfg, `+set`/`+exec` on the command line and the control
+// channel, which is why exec returns its output.
 #include <filesystem>
 #include <functional>
 #include <map>
+#include <memory>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -18,13 +19,31 @@
 
 namespace bxbe {
 
+struct OutputLine {
+  std::string text;
+  bool error = false;
+};
+
+// The rest of a command's answer, when it comes after the command returns
+// (a screenshot waits for its frame). The control channel holds its reply
+// until done; the command logs the result itself.
+struct Deferred {
+  bool done = false;
+  bool ok = true;
+  std::vector<OutputLine> lines;
+
+  void finish(bool success, std::string line) {
+    lines.push_back({std::move(line), !success});
+    ok = success;
+    done = true;
+  }
+};
+
 struct CommandOutput {
-  struct Line {
-    std::string text;
-    bool error = false;
-  };
+  using Line = OutputLine;
   std::vector<Line> lines;
   bool ok = true;  // false once any line failed
+  std::shared_ptr<Deferred> deferred;  // set by a command that answers later
 
   void print(std::string text) { lines.push_back({std::move(text), false}); }
   void fail(std::string text) {

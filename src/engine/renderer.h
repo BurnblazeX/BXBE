@@ -21,7 +21,7 @@ namespace bxbe {
 
 class Gpu;
 class ModuleRegistry;
-class Swapchain;
+class RenderTarget;
 
 class Renderer {
  public:
@@ -30,11 +30,11 @@ class Renderer {
   Renderer(ModuleRegistry& modules, RecordFn uiPass);
   ~Renderer();
 
-  bool create(Gpu& gpu, const Swapchain& swapchain, const ShaderLibrary::Paths& shaderPaths,
+  bool create(Gpu& gpu, const RenderTarget& swapchain, const ShaderLibrary::Paths& shaderPaths,
               const std::filesystem::path& storeDir);
   void destroy();
 
-  void swapchainChanged(const Swapchain& swapchain);  // a resize or a new surface format
+  void swapchainChanged(const RenderTarget& swapchain);  // a resize or a new surface format
   // Once a frame, before recording: shader watching and pipeline rebuilds.
   void update(bool watchShaders);
   bool reloadShaders();
