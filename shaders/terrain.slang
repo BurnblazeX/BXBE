@@ -17,10 +17,12 @@
 // Two fragment entries: fsMain for solid and cut-out art (a texel under half
 // alpha is discarded), fsBlend for translucent art (its alpha blended).
 //
-// Sprites shadow the sun through cards (render/terrain.h): from the texel's
-// centre toward the sun, each card - upright at the sprite's feet, facing the
-// sun, its frame as the sun sees it - blocks the sun where the ray meets a
-// solid pixel.
+// Sprites shadow the sun through cards (render/terrain.h): each card -
+// upright at the sprite's feet, facing the sun, its frame as the sun sees it -
+// blocks the sun where a ray toward it meets a solid pixel. The rays start
+// where the box light's do, at the centres of the light cells in front of the
+// face, and blend as its read does (the four nearest across the face), so a
+// sprite's shadow steps and softens like the blocks'.
 
 #include "lightread.slang"
 
@@ -130,6 +132,29 @@ float spriteSun(float3 p) {
   return 1.0;
 }
 
+// The sprites' shadow at a face, on the box light's scale: the cards tested
+// from the four light-cell centres nearest p in the layer in front of the
+// face (n: its normal), blended with the weights the box light's filtered
+// read gives them.
+float spriteSunCells(float3 p, float3 n) {
+  const float3 u = cellAt(p + n * (0.5 / grid.origin.w));  // light cell coordinates, centres whole
+  const float3 an = abs(n);
+  const int axis = an.x >= an.y && an.x >= an.z ? 0 : (an.y >= an.z ? 1 : 2);
+  const int t1 = axis == 0 ? 1 : 0, t2 = axis == 2 ? 1 : 2;
+  const float3 base = floor(u);
+  const float3 w = u - base;
+  float sum = 0.0;
+  for (int k = 0; k < 4; ++k) {
+    float3 c = base;
+    c[axis] = round(u[axis]);
+    c[t1] += float(k & 1);
+    c[t2] += float(k >> 1);
+    const float weight = ((k & 1) != 0 ? w[t1] : 1.0 - w[t1]) * ((k >> 1) != 0 ? w[t2] : 1.0 - w[t2]);
+    if (weight > 0.0) sum += weight * spriteSun((c + grid.origin.xyz) / grid.origin.w);
+  }
+  return sum;
+}
+
 // The face lit: its art's colour (alpha in a) under the light.
 float4 shade(VertexOut in) {
   const float3 n = normalize(float3(snorm8(in.packed), snorm8(in.packed >> 8), snorm8(in.packed >> 16)));
@@ -145,7 +170,7 @@ float4 shade(VertexOut in) {
   const float2 lit = params.light.z > 0.5 ? boxLightAt(texelCentre(in.world, n), n) : float2(1.0, 1.0);
   const float ambient = params.light.x * ao * kAmbientDiffuse * lerp(params.light.y, 1.0, lit.y);
   float sun = params.sun.w * lit.x * max(dot(n, params.sun.xyz), 0.0);
-  if (sun > 0.0) sun *= spriteSun(texelCentre(in.world, n) + n * 0.01);
+  if (sun > 0.0) sun *= spriteSunCells(texelCentre(in.world, n), n);
   return float4(albedo.rgb * (ambient + sun) / kPi, albedo.a);
 }
 
