@@ -5,7 +5,7 @@
 // One sRGB image the frame is drawn into instead of a window; screenshots
 // copy it straight out. No surface, no present, no vsync.
 #include <volk.h>
-#include <vma/vk_mem_alloc.h>
+#include <vk_mem_alloc.h>
 
 #include "engine/rendertarget.h"
 

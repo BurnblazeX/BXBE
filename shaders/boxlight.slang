@@ -170,5 +170,9 @@ void sunMain(uint3 id: SV_DispatchThreadID) {
   if (int(id.x) >= params.size.w) return;
   const int3 c = cellAt(cells[id.x]);
   const float3 sun = params.sun.y > 0.0 ? walk(c, params.sun.xyz, 1e30) : float3(0.0, 0.0, 0.0);
-  store(c, float4(dot(sun, float3(1.0, 1.0, 1.0)) / 3.0, sky[id.x], 1.0, 0.0), sun);
+  // a: the sun here is coloured by glass, so a read near it needs the tint
+  // texture; elsewhere r is the whole answer (the tint holds the same grey).
+  const float grey = dot(sun, float3(1.0, 1.0, 1.0)) / 3.0;
+  const float tinted = any(abs(sun - grey) > 0.5 / 255.0) ? 1.0 : 0.0;
+  store(c, float4(grey, sky[id.x], 1.0, tinted), sun);
 }

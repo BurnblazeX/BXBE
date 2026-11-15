@@ -78,9 +78,30 @@ bool Swapchain::build(uint32_t width, uint32_t height) {
   info.imageArrayLayers = 1;
   info.imageUsage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | (canCapture_ ? VK_IMAGE_USAGE_TRANSFER_SRC_BIT : 0u);
   info.imageSharingMode = VK_SHARING_MODE_EXCLUSIVE;
-  info.preTransform = caps.currentTransform;  // phones: rotation handled by the compositor for now
+  // Phones: the compositor turns the picture to the screen's rotation (no
+  // pre-rotation yet), so the swapchain asks for none; Android then calls
+  // every frame suboptimal, which isn't a reason to rebuild.
+  const bool identity = (caps.supportedTransforms & VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR) != 0;
+  info.preTransform = identity ? VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR : caps.currentTransform;
+  compositorRotates_ = info.preTransform != caps.currentTransform;
   info.compositeAlpha = alpha;
-  info.presentMode = VK_PRESENT_MODE_FIFO_KHR;
+  presentMode_ = VK_PRESENT_MODE_FIFO_KHR;
+  std::vector<VkPresentModeKHR> modes;
+  if (!vsync_) {
+    vkGetPhysicalDeviceSurfacePresentModesKHR(pd, surface_, &n, nullptr);
+    modes.resize(n);
+    vkGetPhysicalDeviceSurfacePresentModesKHR(pd, surface_, &n, modes.data());
+    // IMMEDIATE first: in a desktop window the compositor can pace MAILBOX to
+    // the refresh (NVIDIA on Windows held it at 240 on a 240 Hz screen).
+    // Phones rarely have IMMEDIATE; they get MAILBOX.
+    for (VkPresentModeKHR want : {VK_PRESENT_MODE_IMMEDIATE_KHR, VK_PRESENT_MODE_MAILBOX_KHR}) {
+      if (std::find(modes.begin(), modes.end(), want) != modes.end()) {
+        presentMode_ = want;
+        break;
+      }
+    }
+  }
+  info.presentMode = presentMode_;
   info.clipped = VK_TRUE;
   info.oldSwapchain = swapchain_;
   VkSwapchainKHR next = VK_NULL_HANDLE;
@@ -104,8 +125,19 @@ bool Swapchain::build(uint32_t width, uint32_t height) {
     if (vkCreateSemaphore(dev, &semInfo, nullptr, &s) != VK_SUCCESS) return false;
     rendered_.push_back(s);
   }
-  log::info("swapchain {}x{}, {} images, format {}", extent_.width, extent_.height, images_.size(),
-            static_cast<int>(format_));
+  log::info("swapchain {}x{}, {} images, format {}, {}", extent_.width, extent_.height, images_.size(),
+            static_cast<int>(format_), presentModeName());
+  if (!vsync_) {
+    std::string offered;
+    for (VkPresentModeKHR m : modes) {
+      offered += m == VK_PRESENT_MODE_IMMEDIATE_KHR  ? " immediate"
+                 : m == VK_PRESENT_MODE_MAILBOX_KHR  ? " mailbox"
+                 : m == VK_PRESENT_MODE_FIFO_KHR     ? " fifo"
+                 : m == VK_PRESENT_MODE_FIFO_RELAXED_KHR ? " fifo-relaxed"
+                                                     : " other";
+    }
+    log::info("  present modes offered:{}", offered);
+  }
   return true;
 }
 
@@ -134,6 +166,14 @@ void Swapchain::destroyOwn() {
   }
 }
 
+const char* Swapchain::presentModeName() const {
+  switch (presentMode_) {
+    case VK_PRESENT_MODE_MAILBOX_KHR: return "uncapped (mailbox)";
+    case VK_PRESENT_MODE_IMMEDIATE_KHR: return "uncapped (immediate)";
+    default: return vsync_ ? "vsync" : "vsync (the device can't go uncapped)";
+  }
+}
+
 RenderTarget::Acquired Swapchain::acquire(uint32_t frame) {
   Acquired a;
   VkResult r = vkAcquireNextImageKHR(gpu_->device, swapchain_, UINT64_MAX, acquired_[frame], VK_NULL_HANDLE, &a.image);
@@ -143,7 +183,7 @@ RenderTarget::Acquired Swapchain::acquire(uint32_t frame) {
     log::error("vkAcquireNextImageKHR failed ({})", static_cast<int>(r));
     a.result = Frame::Failed;
   } else {
-    a.suboptimal = r == VK_SUBOPTIMAL_KHR;
+    a.suboptimal = r == VK_SUBOPTIMAL_KHR && !compositorRotates_;
     a.wait = acquired_[frame];
     a.signal = rendered_[a.image];
   }
@@ -158,7 +198,8 @@ RenderTarget::Frame Swapchain::present(uint32_t image) {
   present.pSwapchains = &swapchain_;
   present.pImageIndices = &image;
   const VkResult p = vkQueuePresentKHR(gpu_->queue, &present);
-  if (p == VK_ERROR_OUT_OF_DATE_KHR || p == VK_SUBOPTIMAL_KHR) return Frame::Stale;
+  if (p == VK_SUBOPTIMAL_KHR) return compositorRotates_ ? Frame::Drawn : Frame::Stale;
+  if (p == VK_ERROR_OUT_OF_DATE_KHR) return Frame::Stale;
   if (p != VK_SUCCESS) {
     log::error("vkQueuePresentKHR failed ({})", static_cast<int>(p));
     return Frame::Failed;

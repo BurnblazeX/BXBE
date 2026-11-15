@@ -30,7 +30,8 @@ class RenderTarget;
 
 // What the perf panel shows beside the graph's series.
 struct PerfGraphInfo {
-  uint32_t width = 0, height = 0;  // the picture, in pixels
+  uint32_t width = 0, height = 0;  // the scene, in pixels
+  float renderScale = 1;           // of the picture's size, a side
   float displayScale = 1;
   size_t triangles = 0;  // the terrain's
   std::string device, tier;
@@ -51,6 +52,12 @@ class DevUi {
   void newFrame();
   void drawConsole(Console& console);
   void drawVersion(const std::string& version);  // bottom right
+  // Phones: Q, E and the console key as buttons, bottom left. Returns the
+  // one tapped ('q', 'e' or '`'), else 0.
+  char drawTouchButtons();
+  // Whether a point (window coordinates) is on last frame's buttons: a tap
+  // there isn't a click on the world.
+  bool overTouchButtons(float x, float y) const;
   // The perf panel, top right: the frame time graph (WebBXB tools/perf.js),
   // the device and tier, and the GPU's time a pass.
   void drawPerfGraph(const PerfGraph& graph, const PerfGraphInfo& info);
@@ -111,6 +118,7 @@ class DevUi {
   };
   void buildPerfPicture(const PerfGraph& graph, float width, float graphH);
   PerfPicture perf_;
+  float touchRect_[4] = {};  // x0, y0, x1, y1; empty when not drawn
 };
 
 }  // namespace bxbe

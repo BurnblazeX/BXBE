@@ -12,6 +12,7 @@ project(BXBE LANGUAGES CXX)
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
+set(CMAKE_CXX_SCAN_FOR_MODULES OFF)  # no C++ modules; Ninja would scan every source for them
 
 find_package(SDL3 CONFIG REQUIRED)
 find_package(volk CONFIG REQUIRED)
@@ -25,7 +26,8 @@ find_package(libdeflate CONFIG REQUIRED)
 if(MSVC)
   add_compile_options(/W4 /permissive- /utf-8)
 else()
-  add_compile_options(-Wall -Wextra)
+  # -Wno-missing-field-initializers: Vulkan structs start as {VK_STRUCTURE_TYPE_...}, the rest zero on purpose.
+  add_compile_options(-Wall -Wextra -Wno-missing-field-initializers)
 endif()
 
 # ImGui's Vulkan backend, compiled here rather than taken from vcpkg: vcpkg's
@@ -94,6 +96,9 @@ target_link_libraries(bxbe_engine PUBLIC SDL3::SDL3 volk::volk GPUOpen::VulkanMe
 if(WIN32)
   target_link_libraries(bxbe_engine PUBLIC ws2_32)
 endif()
+if(ANDROID)
+  target_link_libraries(bxbe_engine PUBLIC log android)  # logcat
+endif()
 # VMA's and stb's implementations are third-party code; keep their warnings out of ours.
 if(MSVC)
   set_source_files_properties(src/engine/vma.cpp src/engine/stb.cpp PROPERTIES COMPILE_OPTIONS "/W0")
@@ -101,12 +106,21 @@ else()
   set_source_files_properties(src/engine/vma.cpp src/engine/stb.cpp PROPERTIES COMPILE_OPTIONS "-w")
 endif()
 
-add_executable(bxbe src/main.cpp)
+# On Android the program is libmain.so, which SDL's Java activity loads and
+# calls into (tools/android/build_apk.py packs it with the shaders, levels and art).
+if(ANDROID)
+  add_library(bxbe SHARED src/main.cpp)
+  set_target_properties(bxbe PROPERTIES OUTPUT_NAME main)
+else()
+  add_executable(bxbe src/main.cpp)
+endif()
 target_link_libraries(bxbe PRIVATE bxbe_engine)
 
 # bxbe-ctl: the control channel's command-line client.
-add_executable(bxbe-ctl tools/bxbe_ctl.cpp)
-target_link_libraries(bxbe-ctl PRIVATE bxbe_engine)
+if(NOT ANDROID)
+  add_executable(bxbe-ctl tools/bxbe_ctl.cpp)
+  target_link_libraries(bxbe-ctl PRIVATE bxbe_engine)
+endif()
 
 # --- Shaders: Slang to SPIR-V at build time (plan §9) ---
 #
@@ -185,6 +199,9 @@ if(BXBE_DEV)
   endif()
 endif()
 
+if(ANDROID)
+  return()  # the tests run on the PC
+endif()
 enable_testing()
 add_executable(bxbe_tests tests/main.cpp tests/tier_tests.cpp tests/store_tests.cpp tests/console_tests.cpp
                           tests/render_tests.cpp tests/control_tests.cpp tests/zone_tests.cpp tests/block_tests.cpp

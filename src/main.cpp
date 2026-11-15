@@ -17,13 +17,18 @@
 #include <volk.h>
 #include <SDL3/SDL.h>
 #include <SDL3/SDL_vulkan.h>
+#ifdef __ANDROID__
+#include <SDL3/SDL_main.h>  // main becomes SDL_main, which SDL's Java activity calls
+#endif
 
 #include <array>
 #include <algorithm>
 #include <charconv>
 #include <chrono>
+#include <ctime>
 #include <deque>
 #include <format>
+#include <fstream>
 #include <memory>
 #include <optional>
 #include <string>
@@ -157,11 +162,70 @@ std::optional<Args> parseArgs(int argc, char** argv) {
   return a;
 }
 
-// For file names: 20261114-151303, in local time.
+// For file names: 20261114-151303, in local time. (Not std::chrono's time
+// zones: Android's C++ library has no time zone database.)
 std::string localStamp() {
-  const auto now = std::chrono::floor<std::chrono::seconds>(std::chrono::system_clock::now());
-  return std::format("{:%Y%m%d-%H%M%S}", std::chrono::zoned_time{std::chrono::current_zone(), now});
+  const std::time_t now = std::time(nullptr);
+  std::tm t{};
+#ifdef _WIN32
+  localtime_s(&t, &now);
+#else
+  localtime_r(&now, &t);
+#endif
+  char buf[32];
+  std::strftime(buf, sizeof(buf), "%Y%m%d-%H%M%S", &t);
+  return buf;
 }
+
+// Where the shaders, levels and art are: beside the program, or on Android
+// the APK's copied out (unpackApk). Set in main.
+std::filesystem::path g_programDir;
+
+#ifdef __ANDROID__
+// The APK's assets - shaders/, levels/, assets/, listed in files.txt after a
+// stamp line - copied to internal storage when the build changes, so the
+// rest reads them as ordinary files.
+std::filesystem::path unpackApk() {
+  const char* internal = SDL_GetAndroidInternalStoragePath();
+  const std::filesystem::path dir = utf8Path(internal ? internal : ".") / "apk";
+  size_t size = 0;
+  void* list = SDL_LoadFile("files.txt", &size);
+  if (!list) {
+    log::error("the APK has no files.txt: {}", SDL_GetError());
+    return dir;
+  }
+  const std::string text(static_cast<const char*>(list), size);
+  SDL_free(list);
+  {
+    std::ifstream old(dir / "files.txt", std::ios::binary);
+    const std::string last((std::istreambuf_iterator<char>(old)), std::istreambuf_iterator<char>());
+    if (last == text) return dir;
+  }
+  std::error_code ec;
+  std::filesystem::remove_all(dir, ec);
+  size_t count = 0, start = text.find('\n');  // the first line is the stamp
+  while (start != std::string::npos && start + 1 < text.size()) {
+    const size_t end = text.find('\n', start + 1);
+    std::string name = text.substr(start + 1, end == std::string::npos ? std::string::npos : end - start - 1);
+    start = end;
+    if (!name.empty() && name.back() == '\r') name.pop_back();
+    if (name.empty()) continue;
+    void* data = SDL_LoadFile(name.c_str(), &size);
+    if (!data) {
+      log::warn("APK: can't read {}: {}", name, SDL_GetError());
+      continue;
+    }
+    const std::filesystem::path file = dir / utf8Path(name);
+    std::filesystem::create_directories(file.parent_path(), ec);
+    std::ofstream(file, std::ios::binary).write(static_cast<const char*>(data), static_cast<std::streamsize>(size));
+    SDL_free(data);
+    ++count;
+  }
+  std::ofstream(dir / "files.txt", std::ios::binary) << text;
+  log::info("APK: unpacked {} files to {}", count, dir.string());
+  return dir;
+}
+#endif
 
 std::string joined(const std::vector<std::string>& words) {
   std::string out;
@@ -187,8 +251,7 @@ class OverlayModule : public Module {
 // folder and slangc, for hot reload; shipped builds don't.
 ShaderLibrary::Paths shaderPaths() {
   ShaderLibrary::Paths p;
-  const char* base = SDL_GetBasePath();
-  p.spirvDir = utf8Path(base ? base : "") / "shaders";
+  p.spirvDir = g_programDir / "shaders";
 #ifdef BXBE_DEV
   p.sourceDir = BXBE_SHADER_SOURCE_DIR;
   p.slangc = BXBE_SLANGC;
@@ -244,10 +307,7 @@ int run(const Args& args, const Store& store) {
   console.scriptDir = store.dir();
   // The world: empty until a zone loads (load dev_level).
   World world;
-  {
-    const char* base = SDL_GetBasePath();
-    addWorldCommands(console, world, {store.dir() / "levels", utf8Path(base ? base : "") / "levels"});
-  }
+  addWorldCommands(console, world, {store.dir() / "levels", g_programDir / "levels"});
   // The zone loaded at start, before the command line's + lines (which can
   // load another); empty for none.
   Cvar& startZone = cvars.addString("start_zone", "dev_level", "the zone loaded at start (empty: none)");
@@ -349,8 +409,7 @@ int run(const Args& args, const Store& store) {
     std::error_code ec;
     if (std::filesystem::exists(BXBE_ASSETS_SOURCE_DIR, ec)) return std::filesystem::path(BXBE_ASSETS_SOURCE_DIR);
 #endif
-    const char* base = SDL_GetBasePath();
-    return utf8Path(base ? base : "") / "assets";
+    return g_programDir / "assets";
   }();
   const std::filesystem::path terrainDir = assetsDir / "textures" / "terrain";
   const std::filesystem::path charactersDir = assetsDir / "sprites" / "character";
@@ -431,22 +490,55 @@ int run(const Args& args, const Store& store) {
                        freeCam = a.size() == 2 ? a[1] != "0" : !freeCam;
                        out.print(freeCam ? "free cam" : "following the player");
                      });
+  // Sprinting: toggled from the console or Shift held (a double click sprints a path, phones included).
+  bool sprint = false;
+  console.addCommand("sprint", "sprint [0|1]", "the player runs (kRunSpeed, the run animation) instead of walking",
+                     [&](const CommandArgs& a, CommandOutput& out) {
+                       if (a.size() > 2) return out.fail("usage: sprint [0|1]");
+                       sprint = a.size() == 2 ? a[1] != "0" : !sprint;
+                       out.print(sprint ? "sprinting" : "walking");
+                     });
+  // The player's animation: animName's, else walk, else the first there is.
+  auto playerAnim = [&]() -> const SpriteAnim* {
+    const SpriteAnim* anim = playerSprites.anim(animName(player));
+    if (!anim) anim = playerSprites.anim("walk");
+    if (!anim && !playerSprites.anims.empty()) anim = &playerSprites.anims.front();
+    return anim;
+  };
   static constexpr const char* kFacingNames[4] = {"N", "E", "S", "W"};
   console.addCommand("char", "char", "the player: where it stands, its facing and animation",
                      [&](const CommandArgs&, CommandOutput& out) {
                        if (!hasPlayer) return out.fail(playerSprites.empty() ? "no sprites for a player" : "no zone loaded");
                        const Walker& w = player.walker;
-                       out.print(std::format("{} at {:.2f} {:.2f} {:.2f} on cell {} {} {}, facing {}, {} ({:.2f} s)",
+                       const char* doing = player.running ? "running" : player.moving ? "walking" : "standing";
+                       out.print(std::format("{} at {:.2f} {:.2f} {:.2f} on cell {} {} {}, facing {}, {} ({:.2f} s), "
+                                             "sprint {:.2f} ({:.1f} m/s)",
                                              playerSprites.name, w.position.x, w.position.y, w.position.z, w.at.x, w.at.y,
-                                             w.at.z, kFacingNames[player.facing], player.moving ? "walking" : "standing",
-                                             player.animTime));
-                       if (const SpriteAnim* anim = playerSprites.anim(player.moving ? "walk" : "idle")) {
+                                             w.at.z, kFacingNames[player.facing], doing, player.animTime, player.sprint,
+                                             sprintSpeed(player.sprint)));
+                       if (const SpriteAnim* anim = playerAnim()) {
                          const double fps = anim->fps > 0 ? anim->fps : spriteFps.getFloat();
                          out.print(std::format("  {}: frame {} of {}, {} fps", anim->name,
                                                animFrame(player.animTime, fps, anim->frames, anim->name == "walk"),
                                                anim->frames, fps));
                        }
                      });
+
+#ifdef __ANDROID__
+  constexpr bool kTouch = true;
+#else
+  constexpr bool kTouch = false;
+#endif
+  Cvar& touchButtons = cvars.addBool("touch_buttons", kTouch, "Q, E and the console key as buttons, bottom left (phones)");
+  // The scene's resolution, a fraction of the picture's a side: phones start at half.
+  Cvar& renderScale = cvars.addFloat("render_scale", kTouch ? 0.5 : 1.0, 0.25, 1.0,
+                                     "the scene's resolution, a fraction of the screen's a side (0.5: a texel 2 x 2 pixels)");
+  renderScale.onChange([&](Cvar& c) { renderer.setRenderScale(c.getFloat()); });
+  Cvar& terrainSkip = cvars.addInt("terrain_skip", 0, 0, 15,
+                                   "profiling: leave out parts of the terrain's shading (1 sprite shadows, 2 glass tint, "
+                                   "4 box light, 8 textures; add them), then read gpuprofile",
+                                   CvarSession);
+  terrainSkip.onChange([&](Cvar& c) { renderer.setTerrainSkip(static_cast<uint32_t>(c.getInt())); });
 
   const std::filesystem::path configFile = store.dir() / "config.cfg";
   if (std::filesystem::exists(configFile)) console.execFile(configFile);
@@ -460,6 +552,9 @@ int run(const Args& args, const Store& store) {
   std::vector<const char*> instanceExtensions;
   if (windowed) {
     SDL_WindowFlags flags = SDL_WINDOW_VULKAN | SDL_WINDOW_RESIZABLE | SDL_WINDOW_HIGH_PIXEL_DENSITY;
+#ifdef __ANDROID__
+    flags |= SDL_WINDOW_FULLSCREEN;
+#endif
     if (args.hidden) flags |= SDL_WINDOW_HIDDEN;
     window = SDL_CreateWindow("BoxBlade", 1280, 720, flags);
     if (!window) {
@@ -540,6 +635,15 @@ int run(const Args& args, const Store& store) {
   }
   devui.setTheme(devuiTheme.getString() == "faded");
   Swapchain swapchain;
+  // Vsync, or uncapped for benchmarks (WebBXB's pacing 'uncapped'). Saved; a
+  // change rebuilds the swapchain.
+  Cvar& vsync = cvars.addBool("vsync", true, "wait for the display's refresh; 0 uncaps the frame rate (benchmarks)");
+  swapchain.setVsync(vsync.getBool());
+  bool presentChanged = false;  // the frame loop rebuilds the swapchain
+  vsync.onChange([&](Cvar& c) {
+    swapchain.setVsync(c.getBool());
+    presentChanged = true;
+  });
   OffscreenTarget offscreen;
   GpuStack stack{gpu,      windowed ? &swapchain : nullptr, windowed ? nullptr : &offscreen,
                  windowed ? &devui : nullptr, modules, renderer, shaderPaths(), store.dir(), surface, *picked};
@@ -549,6 +653,7 @@ int run(const Args& args, const Store& store) {
     SDL_GetWindowSizeInPixels(window, &w, &h);
     return {static_cast<uint32_t>(w), static_cast<uint32_t>(h)};
   };
+  renderer.setRenderScale(renderScale.getFloat());  // the default too, not only a change
   if (auto [w, h] = targetSize(); !stack.build(choice.tier, w, h)) return 1;
 
   // Click to move (WebBXB game/input.js clickToMove): the left button walks
@@ -559,6 +664,7 @@ int run(const Args& args, const Store& store) {
   std::optional<Cell> clickedTile;
   std::optional<std::pair<Cell, Cell>> failedClick;
   bool mouseHeld = false;
+  bool clickRun = false;  // the press is a double click: its paths are sprinted, held too
   // The hover border (WebBXB render/markers.js): blue on the tile under the
   // pointer while clicks walk the player; yellow with a short pop (a quarter
   // of a second) on a tile just clicked to walk to. `hover` points it for tests.
@@ -570,13 +676,17 @@ int run(const Args& args, const Store& store) {
     const Vec3 dir = rig.rayThrough(sx * 2 - 1, 1 - sy * 2, h ? static_cast<double>(w) / h : 1.0);
     return pickTile(world, rig.eye(), dir);
   };
-  auto clickAt = [&](double sx, double sy) -> std::optional<Cell> {
+  // run: a double click's, sprinting there.
+  auto clickAt = [&](double sx, double sy, bool run) -> std::optional<Cell> {
     const std::optional<Cell> tile = pickAt(sx, sy);
     if (!tile || !hasPlayer || freeCam) return tile;
-    if (tile == clickedTile && !player.path.empty()) return tile;  // still walking there
+    if (tile == clickedTile && !player.path.empty()) {  // still walking there; a double click sprints on
+      player.pathRun = run;
+      return tile;
+    }
     const std::pair<Cell, Cell> attempt{player.walker.at, *tile};
     if (failedClick == attempt) return tile;
-    if (walkTo(world, player, *tile)) {
+    if (walkTo(world, player, *tile, run)) {
       if (tile != clickedTile || pop <= 0) {
         pop = 1;
         popTile = *tile;
@@ -588,7 +698,8 @@ int run(const Args& args, const Store& store) {
     }
     return tile;
   };
-  console.addCommand("click", "click <x> <y>", "a left click at that pixel of the picture: walks the player to the tile there",
+  console.addCommand("click", "click <x> <y> [2]",
+                     "a left click at that pixel of the picture: walks the player to the tile there (2: a double click, sprinting)",
                      [&](const CommandArgs& a, CommandOutput& out) {
                        const auto [w, h] = targetSize();
                        double px = 0, py = 0;
@@ -596,10 +707,12 @@ int run(const Args& args, const Store& store) {
                          const auto res = std::from_chars(t.data(), t.data() + t.size(), *r);
                          return res.ec == std::errc{} && res.ptr == t.data() + t.size();
                        };
-                       if (a.size() != 3 || !num(a[1], &px) || !num(a[2], &py) || w == 0 || h == 0) {
-                         return out.fail("usage: click <x> <y> (pixels of the picture)");
+                       if (a.size() < 3 || a.size() > 4 || (a.size() == 4 && a[3] != "1" && a[3] != "2") ||
+                           !num(a[1], &px) || !num(a[2], &py) || w == 0 || h == 0) {
+                         return out.fail("usage: click <x> <y> [2] (pixels of the picture; 2: a double click)");
                        }
-                       const std::optional<Cell> tile = clickAt((px + 0.5) / w, (py + 0.5) / h);
+                       const bool twice = a.size() == 4 && a[3] == "2";
+                       const std::optional<Cell> tile = clickAt((px + 0.5) / w, (py + 0.5) / h, twice);
                        if (!tile) return out.fail("nothing to stand on there");
                        if (!hasPlayer || freeCam) {
                          return out.print(std::format("tile {} {} {} (no player to walk)", tile->x, tile->y, tile->z));
@@ -607,7 +720,8 @@ int run(const Args& args, const Store& store) {
                        const std::string what = *tile == player.walker.at ? std::string("where it stands")
                                                 : player.path.empty() || player.path.back() != *tile
                                                     ? std::string("no way there")
-                                                    : std::format("a path of {}", player.path.size());
+                                                    : std::format("a path of {}{}", player.path.size(),
+                                                                  player.pathRun ? ", sprinting" : "");
                        out.print(std::format("tile {} {} {}: {}", tile->x, tile->y, tile->z, what));
                      });
 
@@ -679,7 +793,8 @@ int run(const Args& args, const Store& store) {
                      });
   console.addCommand("device", "device", "prints the device's capabilities record",
                      [&](const CommandArgs&, CommandOutput& out) {
-                       std::string_view json = caps.toJson();
+                       const std::string text = caps.toJson();
+                       std::string_view json = text;
                        while (!json.empty()) {
                          const size_t nl = json.find('\n');
                          out.print(std::string(json.substr(0, nl)));
@@ -896,11 +1011,13 @@ int run(const Args& args, const Store& store) {
       switch (e.type) {
         case SDL_EVENT_QUIT: running = false; break;
         case SDL_EVENT_MOUSE_BUTTON_DOWN:
-          if (e.button.button == SDL_BUTTON_LEFT && !devui.wantsMouse()) {
+          if (e.button.button == SDL_BUTTON_LEFT && !devui.wantsMouse() &&
+              !(touchButtons.getBool() && devui.overTouchButtons(e.button.x, e.button.y))) {
             mouseHeld = true;
+            clickRun = e.button.clicks >= 2;
             int ww = 0, wh = 0;
             SDL_GetWindowSize(window, &ww, &wh);
-            if (ww > 0 && wh > 0) clickAt(e.button.x / ww, e.button.y / wh);
+            if (ww > 0 && wh > 0) clickAt(e.button.x / ww, e.button.y / wh, clickRun);
           }
           break;
         case SDL_EVENT_MOUSE_BUTTON_UP:
@@ -942,6 +1059,10 @@ int run(const Args& args, const Store& store) {
       SDL_WaitEventTimeout(nullptr, 100);
       continue;
     }
+    if (presentChanged) {
+      presentChanged = false;
+      stale = stale || windowed;  // built again with the new present mode
+    }
     if (stale) {
       auto [w, h] = targetSize();
       if (!stack.target().recreate(w, h)) {
@@ -964,8 +1085,16 @@ int run(const Args& args, const Store& store) {
       if (!renderer.ready()) devui.drawProgress(renderer.pipelinesBuilt(), renderer.pipelineCount());
       devui.drawConsole(console);
       if (modules.active("overlay")) devui.drawVersion(VERSION);
+      if (touchButtons.getBool()) {
+        const char tapped = devui.drawTouchButtons();
+        if (tapped == 'q') rig.turn(1);
+        if (tapped == 'e') rig.turn(-1);
+        if (tapped == '`') devui.setConsoleOpen(!devui.consoleOpen());
+      }
       if (perfGraphOn.getBool()) {
-        std::tie(perfInfo.width, perfInfo.height) = targetSize();
+        perfInfo.width = renderer.sceneExtent().width;
+        perfInfo.height = renderer.sceneExtent().height;
+        perfInfo.renderScale = static_cast<float>(renderScale.getFloat());
         perfInfo.displayScale = SDL_GetWindowDisplayScale(window);
         perfInfo.triangles = renderer.terrainTriangles();
         perfInfo.tier = tierName(*parseTier(tierCvar.getString()));
@@ -1014,22 +1143,25 @@ int run(const Args& args, const Store& store) {
       keys.a = keys.a || k[SDL_SCANCODE_A];
       keys.s = keys.s || k[SDL_SCANCODE_S];
       keys.d = keys.d || k[SDL_SCANCODE_D];
+      keys.run = k[SDL_SCANCODE_LSHIFT] || k[SDL_SCANCODE_RSHIFT];
     }
+    keys.run = keys.run || sprint;
     // Held, the button paths to the tile under the pointer as it moves.
     if (windowed && mouseHeld && !devui.wantsMouse()) {
       float mx = 0, my = 0;
       int ww = 0, wh = 0;
       SDL_GetMouseState(&mx, &my);
       SDL_GetWindowSize(window, &ww, &wh);
-      if (ww > 0 && wh > 0) clickAt(mx / ww, my / wh);
+      if (ww > 0 && wh > 0) clickAt(mx / ww, my / wh, clickRun);
     }
     const double dt = std::min(frameSeconds, 0.1);
     const bool following = hasPlayer && !freeCam;
     if (following) {
       updateCharacter(world, player, keys, rig.settledHeading(), dt);
-      rig.pivot = player.walker.position;
     }
-    rig.update(dt, following ? CameraKeys{} : CameraKeys{keys.w, keys.a, keys.s, keys.d});
+    // Following, the pivot eases after the player as WebBXB's does; free cam, WASD flies it.
+    rig.update(dt, following ? CameraKeys{} : CameraKeys{keys.w, keys.a, keys.s, keys.d},
+               following ? &player.walker.position : nullptr);
     lap(PerfGraph::Logic);
     {
       const auto [w, h] = targetSize();
@@ -1065,10 +1197,7 @@ int run(const Args& args, const Store& store) {
       // The quarter the sun looks from, as a camera turn: its shadow cards show that row.
       const int sunTurn = static_cast<int>(std::lround(std::atan2(view.sunDir.x, view.sunDir.z) / (std::numbers::pi / 2)));
       if (hasPlayer) {
-        const SpriteAnim* anim = playerSprites.anim(player.moving ? "walk" : "idle");
-        if (!anim) anim = playerSprites.anim("walk");
-        if (!anim && !playerSprites.anims.empty()) anim = &playerSprites.anims.front();
-        if (anim) {
+        if (const SpriteAnim* anim = playerAnim()) {
           SpriteDraw s;
           s.feet = player.walker.position;
           s.layer = anim->layer;
@@ -1154,6 +1283,13 @@ int run(const Args& args, const Store& store) {
 int main(int argc, char** argv) {
   const std::optional<Args> args = parseArgs(argc, argv);
   if (!args) return 2;
+#ifdef __ANDROID__
+  SDL_SetHint(SDL_HINT_ORIENTATIONS, "LandscapeLeft LandscapeRight");
+  g_programDir = unpackApk();
+#else
+  const char* base = SDL_GetBasePath();
+  g_programDir = utf8Path(base ? base : "");
+#endif
   const Store store(args->store ? utf8Path(*args->store) : defaultStoreDir("BoxBlade", "BXBE"));
   log::open(store.dir() / "bxbe.log");
   const int code = run(*args, store);

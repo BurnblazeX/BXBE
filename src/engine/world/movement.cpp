@@ -54,7 +54,7 @@ bool followPath(World& world, Walker& w, std::deque<Cell>& path, double speed, d
   return false;
 }
 
-void walk(World& world, Walker& w, const WalkKeys& keys, double heading, double dt) {
+void walk(World& world, Walker& w, const WalkKeys& keys, double heading, double dt, double speed) {
   double rawDx = 0, rawDz = 0;
   if (keys.w) rawDz -= 1;
   if (keys.s) rawDz += 1;
@@ -71,8 +71,8 @@ void walk(World& world, Walker& w, const WalkKeys& keys, double heading, double 
   const double cosH = std::cos(heading), sinH = std::sin(heading);
   const double dx = rawDx * cosH + rawDz * sinH;
   const double dz = -rawDx * sinH + rawDz * cosH;
-  const double newX = w.position.x + dx * kWalkSpeed * dt;
-  const double newZ = w.position.z + dz * kWalkSpeed * dt;
+  const double newX = w.position.x + dx * speed * dt;
+  const double newZ = w.position.z + dz * speed * dt;
 
   const Cell p = w.at;
   auto levelAt = [&](int gx, int gz) -> std::optional<int> {

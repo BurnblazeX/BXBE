@@ -39,6 +39,12 @@ class Renderer {
   void destroy();
 
   void swapchainChanged(const RenderTarget& swapchain);  // a resize or a new surface format
+  // The scene drawn at this fraction of the picture's size a side (0.25-1),
+  // shown with nearest sampling: 0.5 is a scene pixel to 2 x 2 screen pixels.
+  void setRenderScale(double scale);
+  VkExtent2D sceneExtent() const { return graph_.extent(); }
+  // Parts of the terrain's shading left out, for profiling (terrain.slang's kSkip*).
+  void setTerrainSkip(uint32_t mask) { terrain_.setSkip(mask); }
   // Once a frame, before recording: shader watching and pipeline rebuilds.
   void update(bool watchShaders);
   bool reloadShaders();
@@ -92,6 +98,9 @@ class Renderer {
   std::vector<std::function<bool()>> jobs_;
   size_t warmed_ = 0;
   int warmupDelayMs_ = 0;
+  double renderScale_ = 1;
+  VkExtent2D targetExtent_{};
+  VkExtent2D scaled(VkExtent2D target) const;
 };
 
 }  // namespace bxbe

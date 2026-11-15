@@ -7,7 +7,11 @@
     "volk",
     "vulkan-memory-allocator",
     { "name": "imgui", "features": ["docking-experimental", "sdl3-binding"] },
-    { "name": "tracy", "default-features": false, "features": ["on-demand", "cli-tools"] },
+    {
+      "name": "tracy",
+      "default-features": false,
+      "features": ["on-demand", { "name": "cli-tools", "platform": "!android" }]
+    },
     "doctest",
     "stb",
     "libdeflate"

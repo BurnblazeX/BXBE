@@ -8,7 +8,7 @@
 // staging buffer is kept until the image is destroyed. Whoever replaces one
 // waits for the device first: frames in flight may still read it.
 #include <volk.h>
-#include <vma/vk_mem_alloc.h>
+#include <vk_mem_alloc.h>
 
 #include <cstdint>
 

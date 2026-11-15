@@ -2,8 +2,11 @@
 
 // --- The window's swapchain ---
 //
-// FIFO (vsync, always available). Images can be copied from for screenshots
-// where the surface allows it (nearly everywhere).
+// FIFO (vsync, always available), or uncapped for benchmarks: IMMEDIATE
+// where the device has it (a desktop compositor can pace MAILBOX to the
+// refresh), else MAILBOX (phones), else FIFO after all.
+// Images can be copied from for screenshots where the surface allows it
+// (nearly everywhere).
 #include <volk.h>
 
 #include <array>
@@ -18,6 +21,9 @@ class Swapchain : public RenderTarget {
   bool create(Gpu& gpu, VkSurfaceKHR surface, uint32_t width, uint32_t height);
   bool recreate(uint32_t width, uint32_t height) override;
   uint32_t minImageCount() const override { return minImageCount_; }
+  // Takes effect at the next build (recreate).
+  void setVsync(bool on) { vsync_ = on; }
+  const char* presentModeName() const;
 
  protected:
   Acquired acquire(uint32_t frame) override;
@@ -31,6 +37,9 @@ class Swapchain : public RenderTarget {
   VkSurfaceKHR surface_ = VK_NULL_HANDLE;
   VkSwapchainKHR swapchain_ = VK_NULL_HANDLE;
   uint32_t minImageCount_ = 2;
+  bool vsync_ = true;
+  VkPresentModeKHR presentMode_ = VK_PRESENT_MODE_FIFO_KHR;
+  bool compositorRotates_ = false;  // the surface is turned (a phone) and we don't pre-rotate
   std::vector<VkSemaphore> rendered_;  // per image: a present may still hold it
   std::array<VkSemaphore, kFramesInFlight> acquired_{};
 };

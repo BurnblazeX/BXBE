@@ -30,6 +30,7 @@ struct Params {
   float4 row0, row1, row2, row3;  // the view-projection, by row
   float4 sun;                     // xyz toward the sun, w its light
   float4 light;                   // x the ambient's light, y the sky floor, z 1 with the box light on
+  float4 debug;                   // x the parts of the shading left out (kSkip*)
 };
 [[vk::push_constant]] ConstantBuffer<Params> params;
 
@@ -132,11 +133,39 @@ float spriteSun(float3 p) {
   return 1.0;
 }
 
+// Whether any card's shadow can reach the light cells round p (within two
+// cells of it): p's own ray to the sun meets a card's plane within that much
+// of the card. Most of the screen is far from every sprite; this one test
+// spares it the four below (they were half the terrain's cost on a phone).
+bool nearCard(float3 p) {
+  const float3 L = params.sun.xyz;
+  const float flat = length(L.xz);
+  if (flat < 1e-3) return false;
+  const float3 toward = float3(L.x, 0.0, L.z) / flat;
+  const float3 right = float3(toward.z, 0.0, -toward.x);
+  const float size = kFrame / kPixelsPerMetre;
+  const float m = 2.0 / grid.origin.w;                     // two light cells, in metres
+  const float mu = m / size, mv = m * (1.0 + abs(L.y) / flat) / size;  // a point m away moves the hit this much
+  const int count = int(cards[0].x);
+  for (int i = 0; i < count; ++i) {
+    const float3 feet = cards[1 + 2 * i].xyz;
+    const float4 frame = cards[2 + 2 * i];
+    const float t = dot(feet - p, toward) / flat;
+    if (t <= -m / flat) continue;
+    const float3 hit = p + L * t;
+    const float u = dot(hit - feet, right) / size + 0.5;
+    const float v = (hit.y - feet.y) / size + (kFrame - frame.w) / kFrame;
+    if (u >= -mu && u <= 1.0 + mu && v >= -mv && v <= 1.0 + mv) return true;
+  }
+  return false;
+}
+
 // The sprites' shadow at a face, on the box light's scale: the cards tested
 // from the four light-cell centres nearest p in the layer in front of the
 // face (n: its normal), blended with the weights the box light's filtered
 // read gives them.
 float spriteSunCells(float3 p, float3 n) {
+  if (!nearCard(p)) return 1.0;
   const float3 u = cellAt(p + n * (0.5 / grid.origin.w));  // light cell coordinates, centres whole
   const float3 an = abs(n);
   const int axis = an.x >= an.y && an.x >= an.z ? 0 : (an.y >= an.z ? 1 : 2);
@@ -156,10 +185,19 @@ float spriteSunCells(float3 p, float3 n) {
 }
 
 // The face lit: its art's colour (alpha in a) under the light.
+// Parts of the shading left out, for profiling (terrain_skip): each alone
+// shows what it costs in gpuprofile.
+static const uint kSkipSpriteShadow = 1;  // the cards' test (spriteSunCells)
+static const uint kSkipTint = 2;          // the sun's colour through glass
+static const uint kSkipBoxLight = 4;      // the box light's reads
+static const uint kSkipArt = 8;           // the texture read
+
 float4 shade(VertexOut in) {
+  const uint skip = uint(params.debug.x);
   const float3 n = normalize(float3(snorm8(in.packed), snorm8(in.packed >> 8), snorm8(in.packed >> 16)));
   const int2 texel = int2(floor(clamp(in.ab, 0.0, 0.99999) * kTexels));
-  const float4 albedo = art.Load(int4(artPixel(texel, (in.look >> 12) & 7u), int(in.look & 0xFFFu), 0));
+  const float4 albedo = (skip & kSkipArt) != 0 ? float4(0.8, 0.8, 0.8, 1.0)
+                                                 : art.Load(int4(artPixel(texel, (in.look >> 12) & 7u), int(in.look & 0xFFFu), 0));
   // The corners' openness, in thirds, and the blend at this texel's centre.
   const float c00 = float((in.packed >> 24) & 3) / 3.0, c10 = float((in.packed >> 26) & 3) / 3.0;
   const float c01 = float((in.packed >> 28) & 3) / 3.0, c11 = float((in.packed >> 30) & 3) / 3.0;
@@ -167,10 +205,12 @@ float4 shade(VertexOut in) {
   const float open = lerp(lerp(c00, c10, t.x), lerp(c01, c11, t.x), t.y);
   const float ao = kAOMin + (1.0 - kAOMin) * open;
 
-  const float4 lit = params.light.z > 0.5 ? boxLightAt(texelCentre(in.world, n), n) : float4(1.0, 1.0, 1.0, 1.0);
+  const float4 lit = params.light.z > 0.5 && (skip & kSkipBoxLight) == 0
+                         ? boxLightAt(texelCentre(in.world, n), n, (skip & kSkipTint) == 0)
+                         : float4(1.0, 1.0, 1.0, 1.0);
   const float ambient = params.light.x * ao * kAmbientDiffuse * lerp(params.light.y, 1.0, lit.a);
   float3 sun = params.sun.w * lit.rgb * max(dot(n, params.sun.xyz), 0.0);
-  if (any(sun > 0.0)) sun *= spriteSunCells(texelCentre(in.world, n), n);
+  if (any(sun > 0.0) && (skip & kSkipSpriteShadow) == 0) sun *= spriteSunCells(texelCentre(in.world, n), n);
   return float4(albedo.rgb * (ambient + sun) / kPi, albedo.a);
 }
 

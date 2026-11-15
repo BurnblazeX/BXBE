@@ -213,6 +213,16 @@ TEST_CASE("the camera orbits its pivot, and Q/E turn it a quarter") {
   const Vec3 moved = rig.pivot - before, away = (before - eyeBefore);
   CHECK(moved.x * away.x + moved.z * away.z > 0);
   CHECK(moved.length() == doctest::Approx(kFreeCamSpeed * 0.5));
+  // Following: the pivot eases toward the focus, a tenth of the way a 60 Hz
+  // frame, the same over time at 240 Hz.
+  const Vec3 start = rig.pivot, focus = start + Vec3{3, 0, 0};
+  CameraRig fast = rig;
+  rig.update(1.0 / 60, {}, &focus);
+  CHECK(rig.pivot.x - start.x == doctest::Approx(0.3));
+  for (int i = 0; i < 4; ++i) fast.update(1.0 / 240, {}, &focus);
+  CHECK(fast.pivot.x == doctest::Approx(rig.pivot.x));
+  for (int i = 0; i < 600; ++i) rig.update(1.0 / 60, {}, &focus);
+  CHECK(rig.pivot.x == doctest::Approx(focus.x));
 }
 
 TEST_CASE("the sun rises in the east and is gone at night") {

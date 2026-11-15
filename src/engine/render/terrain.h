@@ -30,7 +30,7 @@
 // with a cell of their neighbours' all round, so the filter never needs
 // another brick. A buffer holds each block's brick.
 #include <volk.h>
-#include <vma/vk_mem_alloc.h>
+#include <vk_mem_alloc.h>
 
 #include <array>
 #include <cstdint>
@@ -101,6 +101,8 @@ class TerrainPass {
   void setSprites(const SpriteSet* set, uint64_t generation) { sprites_ = set, spriteGeneration_ = generation; }
   // For measuring: walks again every frame, 1 the sun's, 2 the sky's too (gpuprofile's terrain then includes them).
   void setWalkEveryFrame(int which) { walkEveryFrame_ = which; }
+  // For profiling: parts of the shading left out (shaders/terrain.slang kSkip*).
+  void setSkip(uint32_t mask) { skip_ = mask; }
   // Before recording: remeshes and uploads if the world changed.
   void update();
   void record(VkCommandBuffer cmd, VkExtent2D extent);
@@ -168,6 +170,7 @@ class TerrainPass {
   bool walkSky_ = false, walkSun_ = false;
   uint64_t sunWalks_ = 0;  // since the world was built
   int walkEveryFrame_ = 0;
+  uint32_t skip_ = 0;
   Vec3 walkedSun_{0, -2, 0};
   VkImage depth_ = VK_NULL_HANDLE;
   VmaAllocation depthMemory_ = VK_NULL_HANDLE;

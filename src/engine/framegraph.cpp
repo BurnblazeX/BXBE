@@ -92,7 +92,8 @@ bool FrameGraph::createGpu(Gpu& gpu, uint32_t framesInFlight) {
   return true;
 }
 
-bool FrameGraph::resize(VkExtent2D extent) {
+bool FrameGraph::resize(VkExtent2D extent, VkExtent2D target) {
+  target_ = target.width && target.height ? target : extent;
   if (extent.width == 0 || extent.height == 0) return true;
   if (extent.width == extent_.width && extent.height == extent_.height && !images_.empty() && images_.front().image) {
     return true;
@@ -249,7 +250,7 @@ void FrameGraph::recordOffscreen(VkCommandBuffer cmd, uint32_t frame, double tim
   for (const PassDesc& p : passes_) {
     if (p.module.empty() || modules.active(p.module)) {
       chosen_.push_back({&p, &p.uses, &p.record, false});
-    } else if (p.fallback) {
+    } else if (p.fallback && (!p.fallbackWhen || p.fallbackWhen())) {
       chosen_.push_back({&p, &p.fallbackUses, &p.fallback, true});
     }
   }
@@ -270,7 +271,7 @@ void FrameGraph::recordOffscreen(VkCommandBuffer cmd, uint32_t frame, double tim
 
 void FrameGraph::recordSwapchain(VkCommandBuffer cmd, uint32_t frame, double time) {
   FrameQueries* q = queries_.empty() ? nullptr : &queries_[frame];
-  const PassContext ctx{extent_, time, frame};
+  const PassContext ctx{target_, time, frame};
   for (const Chosen& c : chosen_) {
     if (c.pass->stage == Stage::Swapchain) runPass(cmd, c, ctx, q);
   }

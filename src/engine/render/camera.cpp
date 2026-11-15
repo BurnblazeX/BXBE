@@ -4,7 +4,10 @@
 
 namespace bxbe {
 
-void CameraRig::update(double dt, const CameraKeys& keys) {
+void CameraRig::update(double dt, const CameraKeys& keys, const Vec3* focus) {
+  // The ease was tuned per frame at 60 Hz; this is the same fraction for any dt.
+  const double ease = 1 - std::pow(1 - kCameraEase, dt * 60);
+  if (focus) pivot = pivot + (*focus - pivot) * ease;  // following: WebBXB's pivot.lerp(focus, ease)
   // Free cam: WASD moves the pivot, screen-relative.
   double rx = 0, rz = 0;
   if (keys.w) rz -= 1;
@@ -17,8 +20,6 @@ void CameraRig::update(double dt, const CameraKeys& keys) {
     pivot.x += (rx * c + rz * s) * step;
     pivot.z += (-rx * s + rz * c) * step;
   }
-  // The ease was tuned per frame at 60 Hz; this is the same fraction for any dt.
-  const double ease = 1 - std::pow(1 - kCameraEase, dt * 60);
   const CameraFraming& f = framing(mode);
   fov += (f.fovDegrees - fov) * ease;
   pitch += (f.pitch - pitch) * ease;

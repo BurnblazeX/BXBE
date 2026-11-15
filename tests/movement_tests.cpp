@@ -108,16 +108,22 @@ TEST_CASE("walking on the keys") {
   {
     World w = floorWorld();
     Walker p = character(w, kP, 1, 1);
-    walk(w, p, {.d = true}, 0, 0.1);
-    CHECK(p.position.x == doctest::Approx(B + 0.8));
+    walk(w, p, {.d = true}, 0, 0.1, kRunSpeed);
+    CHECK(p.position.x == doctest::Approx(B + 0.1 * kRunSpeed));
     CHECK(p.at.x == 2);
     CHECK(w.occupant(2, 0, 1) == kP);
   }
   {
     World w = floorWorld();
     Walker p = character(w, kP, 1, 1);
-    character(w, kQ, 2, 1);
     walk(w, p, {.d = true}, 0, 0.1);
+    CHECK(p.position.x == doctest::Approx(B + 0.1 * kWalkSpeed));  // walking: half the sprint
+  }
+  {
+    World w = floorWorld();
+    Walker p = character(w, kP, 1, 1);
+    character(w, kQ, 2, 1);
+    walk(w, p, {.d = true}, 0, 0.1, kRunSpeed);  // a step that reaches into the next tile
     CHECK(p.position.x == doctest::Approx(B));  // blocked by another's block
     p.position.x = B + 0.7;
     walk(w, p, {.s = true, .d = true}, 0, 0.1);
@@ -128,7 +134,7 @@ TEST_CASE("walking on the keys") {
     World w = floorWorld();
     w.setBlock(2, 1, 1, grass());  // a full block up: a jump, not a step
     Walker p = character(w, kP, 1, 1);
-    walk(w, p, {.d = true}, 0, 0.1);
+    walk(w, p, {.d = true}, 0, 0.1, kRunSpeed);
     CHECK(p.position.x == doctest::Approx(B));
   }
   {
@@ -179,7 +185,7 @@ TEST_CASE("walks over the test area go as WebBXB's, frame by frame") {
       const WalkKeys wk{held("w"), held("a"), held("s"), held("d")};
       const double heading = seg.asArray()[1].asNumber();
       for (int i = 0; i < 60; ++i, ++f) {
-        walk(w, p, wk, heading, dt);
+        walk(w, p, wk, heading, dt, kRunSpeed);  // WebBXB's walk is BXBE's sprint
         followGround(w, p, dt);
         if (f % 5 == 0) checkFrame(p, frames[k++]);
       }
@@ -209,7 +215,7 @@ TEST_CASE("paths over the test area are walked as WebBXB walks them") {
     size_t k = 0;
     int f = 0;
     while (!path.empty() && f < 3000) {
-      followPath(w, p, path, kWalkSpeed, dt, heading, continuous);
+      followPath(w, p, path, kRunSpeed, dt, heading, continuous);  // WebBXB's walk
       followGround(w, p, dt);
       if (f % 5 == 0) checkFrame(p, frames[k++]);
       ++f;

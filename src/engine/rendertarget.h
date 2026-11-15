@@ -10,7 +10,7 @@
 // A screenshot copies the next drawn frame to a buffer and writes a PNG once
 // the GPU is done with it, then calls back on the main thread.
 #include <volk.h>
-#include <vma/vk_mem_alloc.h>
+#include <vk_mem_alloc.h>
 
 #include <array>
 #include <deque>

@@ -10,7 +10,7 @@
 // record inside it, after the graph has moved their images into place.
 // Every pass gets a GPU timer and a Tracy zone.
 #include <volk.h>
-#include <vma/vk_mem_alloc.h>
+#include <vk_mem_alloc.h>
 
 #include <cstdint>
 #include <functional>
@@ -50,6 +50,7 @@ struct PassDesc {
   RecordFn record;
   Uses fallbackUses;
   RecordFn fallback;  // in its place when the module is off; empty: nothing
+  std::function<bool()> fallbackWhen;  // when set, the fallback runs only while this says so
 };
 
 class FrameGraph {
@@ -58,12 +59,15 @@ class FrameGraph {
   void addPass(PassDesc pass);
 
   bool createGpu(Gpu& gpu, uint32_t framesInFlight);
-  bool resize(VkExtent2D extent);  // (re)allocates the images
+  // (Re)allocates the images at `extent` (the render scale's); swapchain
+  // passes get `target`, the picture's own size (default: the same).
+  bool resize(VkExtent2D extent, VkExtent2D target = {});
   void destroyGpu();
 
   VkImage image(ImageHandle h) const { return images_[h.index].image; }
   VkImageView view(ImageHandle h) const { return images_[h.index].view; }
   VkExtent2D extent() const { return extent_; }
+  VkExtent2D targetExtent() const { return target_; }
   uint64_t imageGeneration() const { return imageGeneration_; }
 
   void recordOffscreen(VkCommandBuffer cmd, uint32_t frame, double time, const ModuleRegistry& modules);
@@ -114,7 +118,7 @@ class FrameGraph {
   std::vector<Image> images_;
   std::vector<PassDesc> passes_;
   std::vector<Chosen> chosen_;  // this frame's passes
-  VkExtent2D extent_{};
+  VkExtent2D extent_{}, target_{};
   uint64_t imageGeneration_ = 0;
 
   std::vector<FrameQueries> queries_;

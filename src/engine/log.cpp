@@ -1,6 +1,9 @@
 #include "engine/log.h"
 
 #include <cstdio>
+#ifdef __ANDROID__
+#include <android/log.h>
+#endif
 #include <deque>
 #include <fstream>
 #include <mutex>
@@ -36,9 +39,15 @@ void close() {
 
 void write(Level level, std::string_view text) {
   std::lock_guard lock(g_mutex);
+#ifdef __ANDROID__
+  // Android drops stdout: the log goes to logcat (adb logcat -s BXBE).
+  const int priority = level == Level::Error ? ANDROID_LOG_ERROR : level == Level::Warn ? ANDROID_LOG_WARN : ANDROID_LOG_INFO;
+  __android_log_print(priority, "BXBE", "%.*s", static_cast<int>(text.size()), text.data());
+#else
   std::FILE* out = level == Level::Info ? stdout : stderr;
   std::fprintf(out, "%s%.*s\n", prefix(level), static_cast<int>(text.size()), text.data());
   std::fflush(out);
+#endif
   if (g_file.is_open()) {
     g_file << prefix(level) << text << '\n';
     g_file.flush();

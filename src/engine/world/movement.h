@@ -18,7 +18,8 @@
 
 namespace bxbe {
 
-inline constexpr double kWalkSpeed = 8;    // m/s: the player, on foot and along a clicked path
+inline constexpr double kWalkSpeed = 4;    // m/s: the player, on foot and along a clicked path
+inline constexpr double kRunSpeed = 8;     // m/s: the player sprinting, once up to speed (character.h)
 inline constexpr double kEnemySpeed = 5;   // m/s: an enemy wandering and in battle
 inline constexpr double kGroundJump = 0.4;  // metres: more than a slope moves in a frame
 
@@ -34,6 +35,7 @@ struct Walker {
 
 struct WalkKeys {
   bool w = false, a = false, s = false, d = false;  // up, left, down, right on the screen
+  bool run = false;  // sprinting: a Character speeds up toward kRunSpeed (walk itself takes a speed)
 };
 
 // Where a character standing on the cell stands, in world metres.
@@ -57,8 +59,8 @@ bool followPath(World& world, Walker& w, std::deque<Cell>& path, double speed, d
 // one a step from here reaches too, so it neither leans into a wall nor slips
 // between two meeting at a corner, and where it meets no model's Grid cell
 // (unless it's in one already, so a fence placed on it never traps it).
-// Blocked on both axes, it slides along whichever is free.
-void walk(World& world, Walker& w, const WalkKeys& keys, double heading, double dt);
+// Blocked on both axes, it slides along whichever is free. speed: m/s.
+void walk(World& world, Walker& w, const WalkKeys& keys, double heading, double dt, double speed = kWalkSpeed);
 
 // Keeps the feet on the ground under them: followed exactly on a slope, a
 // jump in it eased out over a few frames rather than snapped.

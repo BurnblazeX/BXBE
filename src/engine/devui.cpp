@@ -445,7 +445,11 @@ void DevUi::drawPerfGraph(const PerfGraph& g, const PerfGraphInfo& info) {
 
   std::snprintf(buf, sizeof(buf), "%.0f fps   %.2f ms", s.fps, s.avg);
   put(kText, buf);
-  std::snprintf(buf, sizeof(buf), "%ux%u", info.width, info.height);
+  if (info.renderScale < 0.999f) {
+    std::snprintf(buf, sizeof(buf), "%ux%u at %.2g", info.width, info.height, info.renderScale);
+  } else {
+    std::snprintf(buf, sizeof(buf), "%ux%u", info.width, info.height);
+  }
   right(width, kDim, buf);
   std::snprintf(buf, sizeof(buf), "1%% low %.0f   max %.1f ms", s.low1, s.max);
   put(kText, buf);
@@ -514,6 +518,36 @@ void DevUi::drawPerfGraph(const PerfGraph& g, const PerfGraphInfo& info) {
     }
   }
   ImGui::End();
+}
+
+char DevUi::drawTouchButtons() {
+  const ImGuiViewport* vp = ImGui::GetMainViewport();
+  const float scale = ImGui::GetStyle().FontScaleDpi;
+  const float pad = 12.0f * scale, size = 56.0f * scale;
+  ImGui::SetNextWindowPos(ImVec2(vp->WorkPos.x + pad, vp->WorkPos.y + vp->WorkSize.y - pad), ImGuiCond_Always,
+                          ImVec2(0.0f, 1.0f));
+  ImGui::SetNextWindowBgAlpha(0.35f);
+  const ImGuiWindowFlags flags = ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_AlwaysAutoResize |
+                                 ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoFocusOnAppearing |
+                                 ImGuiWindowFlags_NoNav | ImGuiWindowFlags_NoDocking;
+  char tapped = 0;
+  if (ImGui::Begin("##touch", nullptr, flags)) {
+    for (const auto& [label, key] : {std::pair{"Q", 'q'}, std::pair{"E", 'e'}, std::pair{"~", '`'}}) {
+      if (key != 'q') ImGui::SameLine();
+      if (ImGui::Button(label, ImVec2(size, size))) tapped = key;
+    }
+    const ImVec2 at = ImGui::GetWindowPos(), extent = ImGui::GetWindowSize();
+    touchRect_[0] = at.x;
+    touchRect_[1] = at.y;
+    touchRect_[2] = at.x + extent.x;
+    touchRect_[3] = at.y + extent.y;
+  }
+  ImGui::End();
+  return tapped;
+}
+
+bool DevUi::overTouchButtons(float x, float y) const {
+  return x >= touchRect_[0] && x < touchRect_[2] && y >= touchRect_[1] && y < touchRect_[3];
 }
 
 void DevUi::drawProgress(size_t done, size_t total) {

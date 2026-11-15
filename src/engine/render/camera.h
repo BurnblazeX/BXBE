@@ -51,8 +51,9 @@ class CameraRig {
   double settledHeading() const { return rotationStep * std::numbers::pi / 2 + framing(mode).headingOffset; }
 
   void turn(int quarters) { rotationStep += quarters; }
-  // One frame: the pivot flown by keys (free cam), the pose eased toward the mode's.
-  void update(double dt, const CameraKeys& keys);
+  // One frame: the pivot eased toward focus (the player) or, without one,
+  // flown by keys (free cam); the pose eased toward the mode's.
+  void update(double dt, const CameraKeys& keys, const Vec3* focus = nullptr);
   // Straight to the mode's pose, no easing (a zone loaded, a test's screenshot).
   void settle();
 

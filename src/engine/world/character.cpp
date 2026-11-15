@@ -1,5 +1,6 @@
 #include "engine/world/character.h"
 
+#include <algorithm>
 #include <cmath>
 
 #include "engine/world/ground.h"
@@ -15,17 +16,21 @@ void spawnCharacter(World& world, Character& c, const Cell& at, EntityId id) {
   occupy(world, c.walker);
   c.facing = kFaceS;
   c.moving = false;
+  c.running = false;
   c.animTime = 0;
+  c.sprint = 0;
   c.path.clear();
+  c.pathRun = false;
 }
 
-bool walkTo(const World& world, Character& c, const Cell& target) {
+bool walkTo(const World& world, Character& c, const Cell& target, bool run) {
   // A tile outside where it can get to is turned down without a search.
   if (!c.reach.covers(world, c.walker.at, true)) c.reach = Reach::flood(world, c.walker.at, true);
   if (!c.reach.has(target)) return false;
   std::vector<Cell> path = findPath(world, c.walker.at, target, {.diagonals = true});
   if (path.empty()) return false;
   c.path.assign(path.begin(), path.end());
+  c.pathRun = run;
   return true;
 }
 
@@ -42,23 +47,41 @@ void updateCharacter(World& world, Character& c, const WalkKeys& keys, double he
   // Where the keys push, in the world: movement.h walk's own turn of them.
   const double rawDx = (keys.d ? 1 : 0) - (keys.a ? 1 : 0), rawDz = (keys.s ? 1 : 0) - (keys.w ? 1 : 0);
   const Vec3 before = c.walker.position;
-  if (rawDx != 0 || rawDz != 0) {
+  const bool keyed = rawDx != 0 || rawDz != 0;
+  if (keyed) {
     c.path.clear();
+    c.pathRun = false;
+  }
+  const bool run = keys.run || (!c.path.empty() && c.pathRun);
+  c.sprint = std::clamp(c.sprint + (run ? dt / kSprintRamp : -dt / kSprintRampDown), 0.0, 1.0);
+  const double speed = sprintSpeed(c.sprint);
+  if (keyed) {
     const double cosH = std::cos(heading), sinH = std::sin(heading);
     c.facing = facingToward(rawDx * cosH + rawDz * sinH, -rawDx * sinH + rawDz * cosH, c.facing);
-    walk(world, c.walker, keys, heading, dt);
+    walk(world, c.walker, keys, heading, dt, speed);
   } else if (!c.path.empty()) {
-    followPath(world, c.walker, c.path, kWalkSpeed, dt, heading, true);
+    followPath(world, c.walker, c.path, speed, dt, heading, true);
+    if (c.path.empty()) c.pathRun = false;
     const double dx = c.walker.position.x - before.x, dz = c.walker.position.z - before.z;
     if (dx != 0 || dz != 0) c.facing = facingToward(dx, dz, c.facing);
   }
   followGround(world, c.walker, dt);
   const double moved = std::hypot(c.walker.position.x - before.x, c.walker.position.z - before.z);
-  const bool moving = moved > 1e-6;
-  if (moving != c.moving) c.animTime = 0;
+  const bool moving = moved > 1e-6, running = moving && run;
+  if (moving != c.moving || running != c.running) c.animTime = 0;
   c.moving = moving;
-  c.animTime += dt;
+  c.running = running;
+  if (!moving) c.sprint = 0;
+  // The animation keeps pace with the feet: its rate is for kWalkSpeed (walk) or kRunSpeed (run).
+  c.animTime += moving ? dt * speed / (running ? kRunSpeed : kWalkSpeed) : dt;
 }
+
+double sprintSpeed(double ramp) {
+  const double t = std::clamp(ramp, 0.0, 1.0);
+  return kWalkSpeed + (kRunSpeed - kWalkSpeed) * (1 - (1 - t) * (1 - t));
+}
+
+const char* animName(const Character& c) { return c.running ? "run" : c.moving ? "walk" : "idle"; }
 
 int animFrame(double animTime, double fps, int frames, bool lpcWalk) {
   if (frames <= 0) return 0;

@@ -228,6 +228,14 @@ TEST_CASE("animation frames loop at their rate; LPC's walk skips its standing fr
   CHECK(facingToward(0.2, 1, kFaceE) == kFaceS);
 }
 
+TEST_CASE("sprinting builds from walking to running, eased out") {
+  CHECK(sprintSpeed(0) == kWalkSpeed);
+  CHECK(sprintSpeed(1) == kRunSpeed);
+  CHECK(sprintSpeed(-1) == kWalkSpeed);
+  CHECK(sprintSpeed(0.5) > (kWalkSpeed + kRunSpeed) / 2);  // most of it early
+  CHECK(sprintSpeed(0.25) < sprintSpeed(0.5));
+}
+
 TEST_CASE("a clicked tile is walked to, facing the way; a key drops the path") {
   World w;
   w.load(unpackZone(golden::bytes(golden::dir() / "test_area.raw")), "test_area");
@@ -249,19 +257,39 @@ TEST_CASE("a clicked tile is walked to, facing the way; a key drops the path") {
   while (!c.path.empty() && frames < 600) {
     updateCharacter(w, c, {}, 0, 1.0 / 60);
     ++frames;
-    if (frames == 2) CHECK(c.moving);
+    if (frames == 2) CHECK((c.moving && !c.running && animName(c) == std::string("walk")));
   }
   CHECK(c.walker.at == *target);
-  CHECK(frames < far * 30);  // 8 m/s: a tile in 11 frames, diagonals 16
+  CHECK(frames < far * 45);  // 4 m/s: a tile in 23 frames, diagonals 32
   updateCharacter(w, c, {}, 0, 1.0 / 60);
   CHECK(!c.moving);
   // Back again, and a key mid-way stops it.
   REQUIRE(walkTo(w, c, {start->at[0], start->at[1], start->at[2]}));
-  updateCharacter(w, c, {}, 0, 1.0 / 60);
+  updateCharacter(w, c, {.run = true}, 0, 1.0 / 60);
+  CHECK((c.running && animName(c) == std::string("run")));
   updateCharacter(w, c, {false, false, true, false}, 0, 1.0 / 60);
   CHECK(c.path.empty());
   CHECK(c.facing == kFaceS);
   CHECK(!walkTo(w, c, c.walker.at));  // no path to where it stands
+  // A double click's path is sprinted to its end, the keys up; then it walks again.
+  spawnCharacter(w, c, {start->at[0], start->at[1], start->at[2]}, 7);
+  REQUIRE(walkTo(w, c, *target, true));
+  int runFrames = 0;
+  while (!c.path.empty() && runFrames < 600) {
+    updateCharacter(w, c, {}, 0, 1.0 / 60);
+    ++runFrames;
+    if (runFrames == 2) CHECK(c.running);
+    if (runFrames == 30) CHECK(c.sprint == doctest::Approx(0.5));  // building over kSprintRamp
+  }
+  CHECK(c.walker.at == *target);
+  CHECK(runFrames < frames * 0.8);  // up to twice the speed
+  CHECK(!c.pathRun);
+  updateCharacter(w, c, {}, 0, 1.0 / 60);
+  CHECK(!c.running);
+  // A key drops a sprinted path too.
+  REQUIRE(walkTo(w, c, {start->at[0], start->at[1], start->at[2]}, true));
+  updateCharacter(w, c, {false, false, true, false}, 0, 1.0 / 60);
+  CHECK((c.path.empty() && !c.pathRun));
 }
 
 TEST_CASE("where clicks can reach agrees with the search, and a tile outside it isn't searched") {

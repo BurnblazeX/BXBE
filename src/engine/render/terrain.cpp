@@ -25,6 +25,7 @@ struct Push {
   float rows[4][4];
   float sun[4];    // xyz toward the sun, w its light
   float light[4];  // x the ambient's light, y the sky floor, z 1 with the box light on
+  float debug[4];  // x the parts of the shading left out (profiling)
 };
 static_assert(sizeof(Push) <= 128);
 
@@ -821,6 +822,7 @@ void TerrainPass::record(VkCommandBuffer cmd, VkExtent2D extent) {
     push.light[0] = static_cast<float>(frame_.ambient);
     push.light[1] = static_cast<float>(frame_.skyFloor);
     push.light[2] = frame_.boxLight ? 1.0f : 0.0f;
+    push.debug[0] = static_cast<float>(skip_);
     constexpr VkShaderStageFlags kStages = VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT;
     vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, layout_, 0, 1, &drawSet_, 0, nullptr);
     const VkDeviceSize offset = 0;

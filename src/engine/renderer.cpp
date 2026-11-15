@@ -88,6 +88,9 @@ Renderer::Renderer(ModuleRegistry& modules, RecordFn uiPass)
     const VkImageSubresourceRange range{VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
     vkCmdClearColorImage(cmd, graph_.image(scene_), VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &kClear, 1, &range);
   };
+  // Only when nothing else fills the scene: the terrain clears it itself (it
+  // cost 2 ms a frame on a phone).
+  pattern.fallbackWhen = [this] { return !modules_.active("terrain"); };
   graph_.addPass(std::move(pattern));
 
   // Over whatever came before: it clears to the sky. Off, nothing is drawn
@@ -189,7 +192,8 @@ bool Renderer::create(Gpu& gpu, const RenderTarget& swapchain, const ShaderLibra
   p_->outputSet = sets[1];
 
   renderPass_ = swapchain.renderPass();
-  if (!graph_.resize(swapchain.extent())) return false;
+  targetExtent_ = swapchain.extent();
+  if (!graph_.resize(scaled(targetExtent_), targetExtent_)) return false;
   writeDescriptors();
   shaderGeneration_ = shaders_.generation();
   jobs_ = {[this] { return buildPattern(); }, [this] { return buildOutput(); }, [this] { return buildTerrain(); }};
@@ -354,9 +358,23 @@ void Renderer::destroy() {
   gpu_ = nullptr;
 }
 
+VkExtent2D Renderer::scaled(VkExtent2D target) const {
+  auto side = [&](uint32_t v) { return std::max(1u, static_cast<uint32_t>(std::lround(v * renderScale_))); };
+  return {side(target.width), side(target.height)};
+}
+
+void Renderer::setRenderScale(double scale) {
+  renderScale_ = std::clamp(scale, 0.25, 1.0);
+  if (!gpu_ || !targetExtent_.width) return;
+  vkDeviceWaitIdle(gpu_->device);  // the old scene image may be in a frame in flight
+  graph_.resize(scaled(targetExtent_), targetExtent_);
+  if (graph_.imageGeneration() != imageGeneration_) writeDescriptors();
+}
+
 void Renderer::swapchainChanged(const RenderTarget& swapchain) {
   if (!gpu_) return;
-  graph_.resize(swapchain.extent());
+  targetExtent_ = swapchain.extent();
+  graph_.resize(scaled(targetExtent_), targetExtent_);
   if (graph_.imageGeneration() != imageGeneration_) writeDescriptors();
   if (swapchain.renderPass() != renderPass_) {
     vkDeviceWaitIdle(gpu_->device);
@@ -397,7 +415,7 @@ void Renderer::recordOffscreen(VkCommandBuffer cmd, uint32_t frame) {
 
 void Renderer::recordInPass(VkCommandBuffer cmd, uint32_t frame) {
   if (!ready()) {
-    uiPass_(cmd, PassContext{graph_.extent(), 0.0, frame});
+    uiPass_(cmd, PassContext{graph_.targetExtent(), 0.0, frame});
     return;
   }
   const double time = static_cast<double>(SDL_GetTicksNS() - startNs_) / 1e9;

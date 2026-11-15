@@ -12,7 +12,8 @@ struct LightGrid {
   int4 atlas;       // xyz bricks along the texture's axes, w a brick's texels a side (n + 2)
   float4 atlasInv;  // xyz one over the texture's size in texels; w 1 with the tint texture
 };
-// The bricks: r the sun, g the sky, b 1 at a surface cell (0 elsewhere).
+// The bricks: r the sun, g the sky, b 1 at a surface cell (0 elsewhere), a
+// above 0 near a cell where glass colours the sun (only there is boxTint read).
 [[vk::binding(0, 0)]] Sampler3D<float4> boxLight;
 [[vk::binding(1, 0)]] StructuredBuffer<uint> bricks;  // per block: its brick, or none
 [[vk::binding(2, 0)]] ConstantBuffer<LightGrid> grid;
@@ -50,7 +51,7 @@ float4 lightAt(float3 u) {
 // along n, and divided by how much of the blend was surface cells. Where none
 // were (a slope's plane over a step), a cell further out. Off the region:
 // unshadowed and open. rgb the sun (its colour through glass), a the sky.
-float4 boxLightAt(float3 p, float3 n) {
+float4 boxLightAt(float3 p, float3 n, bool tint = true) {
   const float cell = 1.0 / grid.origin.w;
   float3 u = cellAt(p + n * (cell * 0.5));
   const float3 last = float3(grid.blocks.xyz * grid.blocks.w) - 0.5;
@@ -63,6 +64,6 @@ float4 boxLightAt(float3 p, float3 n) {
   const float k = min(a.b * 100.0, 1.0) / max(a.b, 1e-3);
   float3 sun = float3(a.r, a.r, a.r);
   float3 at;
-  if (grid.atlasInv.w > 0.5 && brickAt(u, at)) sun = boxTint.SampleLevel(at, 0.0).rgb;
+  if (tint && grid.atlasInv.w > 0.5 && a.a > 0.0 && brickAt(u, at)) sun = boxTint.SampleLevel(at, 0.0).rgb;
   return float4(sun, a.g) * k;
 }
