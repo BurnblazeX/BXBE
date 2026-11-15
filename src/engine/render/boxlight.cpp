@@ -360,6 +360,25 @@ Vec3 boxSun(const BoxRegion& region, const BoxMasks& masks, int top, const std::
   return boxRay(region, masks, c, sunDir, std::numeric_limits<double>::infinity(), top);
 }
 
+BoxLamp boxLamp(const BoxRegion& region, const BoxMasks& masks, int top, const std::array<int, 3>& c,
+                const std::vector<Light>& lights) {
+  BoxLamp out;
+  const double m = region.cellMetres();
+  for (const Light& l : lights) {
+    const Vec3 at{l.at.x / m - region.box0[0] - region.offset(), l.at.y / m - region.box0[1] - region.offset(),
+                  l.at.z / m - region.box0[2] - region.offset()};
+    const Vec3 d = at - Vec3{static_cast<double>(c[0]), static_cast<double>(c[1]), static_cast<double>(c[2])};
+    const double k = l.drawnAt(d.length() * m);
+    if (k <= 0) continue;
+    const Vec3 t = boxRay(region, masks, c, d.normalized(), d.length(), top);
+    if (t.x + t.y + t.z <= 0) continue;
+    out.rgb = {std::max(out.rgb.x, l.colour.x * k * t.x), std::max(out.rgb.y, l.colour.y * k * t.y),
+               std::max(out.rgb.z, l.colour.z * k * t.z)};
+    out.level = std::max(out.level, k);
+  }
+  return out;
+}
+
 double boxSky(const BoxRegion& region, const BoxMasks& masks, int top, const std::array<int, 3>& c) {
   const double reach = kSkyReachMetres / region.cellMetres();
   double sum = 0;

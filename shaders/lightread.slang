@@ -18,6 +18,11 @@ struct LightGrid {
 [[vk::binding(1, 0)]] StructuredBuffer<uint> bricks;  // per block: its brick, or none
 [[vk::binding(2, 0)]] ConstantBuffer<LightGrid> grid;
 [[vk::binding(6, 0)]] Sampler3D<float4> boxTint;
+// The lights (boxlight.slang lampMain): their list (lampcommon.slang has the
+// layout) and their light, laid out as the bricks (rgb, a the level).
+[[vk::binding(9, 0)]] StructuredBuffer<float4> lamps;
+[[vk::binding(10, 0)]] Sampler3D<float4> lampLight;
+#include "lampcommon.slang"
 
 // A world point as light cell coordinates: cell centres on whole numbers.
 float3 cellAt(float3 q) { return q * grid.origin.w - grid.origin.xyz; }
@@ -46,24 +51,39 @@ float4 lightAt(float3 u) {
   return brickAt(u, at) ? boxLight.SampleLevel(at, 0.0) : float4(0.0, 0.0, 0.0, 0.0);
 }
 
-// The sun and sky at a face at p, normal n (WebBXB gpu/boxlight.js
+// The sun, sky and lights at a face at p, normal n (WebBXB gpu/boxlight.js
 // boxLightAtTSL): read in the layer of cells in front of it, at their centres
 // along n, and divided by how much of the blend was surface cells. Where none
 // were (a slope's plane over a step), a cell further out. Off the region:
-// unshadowed and open. rgb the sun (its colour through glass), a the sky.
-float4 boxLightAt(float3 p, float3 n, bool tint = true) {
+// unshadowed and open, and unlit by the lights. sun its colour through glass;
+// lamp the lights' irradiance (no N.L: they light what sees them).
+struct BoxLit {
+  float3 sun;
+  float sky;
+  float3 lamp;
+};
+BoxLit boxLitAt(float3 p, float3 n, bool tint = true) {
+  BoxLit out;
+  out.sun = float3(1.0, 1.0, 1.0);
+  out.sky = 1.0;
+  out.lamp = float3(0.0, 0.0, 0.0);
   const float cell = 1.0 / grid.origin.w;
   float3 u = cellAt(p + n * (cell * 0.5));
   const float3 last = float3(grid.blocks.xyz * grid.blocks.w) - 0.5;
-  if (any(u < -0.5) || any(u > last)) return float4(1.0, 1.0, 1.0, 1.0);
-  float4 a = lightAt(u);
+  if (any(u < -0.5) || any(u > last)) return out;
+  float3 at;
+  bool has = brickAt(u, at);
+  float4 a = has ? boxLight.SampleLevel(at, 0.0) : float4(0.0, 0.0, 0.0, 0.0);
   if (a.b < 0.01) {
     u = cellAt(p + n * (cell * 1.5));
-    a = lightAt(u);
+    has = brickAt(u, at);
+    a = has ? boxLight.SampleLevel(at, 0.0) : float4(0.0, 0.0, 0.0, 0.0);
   }
   const float k = min(a.b * 100.0, 1.0) / max(a.b, 1e-3);
-  float3 sun = float3(a.r, a.r, a.r);
-  float3 at;
-  if (tint && grid.atlasInv.w > 0.5 && a.a > 0.0 && brickAt(u, at)) sun = boxTint.SampleLevel(at, 0.0).rgb;
-  return float4(sun, a.g) * k;
+  out.sun = float3(a.r, a.r, a.r);
+  if (tint && grid.atlasInv.w > 0.5 && a.a > 0.0 && has) out.sun = boxTint.SampleLevel(at, 0.0).rgb;
+  out.sun *= k;
+  out.sky = a.g * k;
+  if (has && lamps[0].x > 0.5) out.lamp = lampLight.SampleLevel(at, 0.0).rgb * (k * lamps[0].y);
+  return out;
 }

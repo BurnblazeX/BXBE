@@ -7,7 +7,7 @@
 // is 32 x 32 pixels, two metres at 16 a metre, with the feet pixel row at the
 // sprite's feet and the frame's middle column over them. Pixels under half
 // alpha are discarded; the rest are lit as the terrain is, by the box light
-// read where the sprite stands - its sun and sky - with the sun on the card
+// read where the sprite stands - its sun, sky and lights - with the sun on the card
 // wrapped (0.5 + 0.5 N.L) so a sprite with the sun behind it isn't black.
 
 #include "lightread.slang"
@@ -62,9 +62,12 @@ float4 fsMain(VertexOut in) : SV_Target {
   if (albedo.a < 0.5) discard;
   const float h = params.card.w;
   const float3 toward = float3(sin(h), 0.0, cos(h));  // the card's face, toward the camera
-  const float4 lit = params.light.z > 0.5 ? boxLightAt(params.card.xyz + float3(0.0, 0.01, 0.0), float3(0.0, 1.0, 0.0))
-                                          : float4(1.0, 1.0, 1.0, 1.0);
-  const float ambient = params.light.x * kAmbientDiffuse * lerp(params.light.y, 1.0, lit.a);
-  const float3 sun = params.sun.w * lit.rgb * (0.5 + 0.5 * dot(toward, params.sun.xyz));
-  return float4(albedo.rgb * (ambient + sun) / kPi, 1.0);
+  BoxLit lit;
+  lit.sun = float3(1.0, 1.0, 1.0);
+  lit.sky = 1.0;
+  lit.lamp = float3(0.0, 0.0, 0.0);
+  if (params.light.z > 0.5) lit = boxLitAt(params.card.xyz + float3(0.0, 0.01, 0.0), float3(0.0, 1.0, 0.0));
+  const float ambient = params.light.x * kAmbientDiffuse * lerp(params.light.y, 1.0, lit.sky);
+  const float3 sun = params.sun.w * lit.sun * (0.5 + 0.5 * dot(toward, params.sun.xyz));
+  return float4(albedo.rgb * (ambient + sun + lit.lamp) / kPi, 1.0);
 }

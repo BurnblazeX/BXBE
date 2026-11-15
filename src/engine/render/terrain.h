@@ -42,6 +42,11 @@
 // Only the blocks with surface cells have a brick: their n x n x n cells
 // with a cell of their neighbours' all round, so the filter never needs
 // another brick. A buffer holds each block's brick.
+//
+// The lights (world/lights.h): a third kernel walks every surface cell to
+// the lights in reach when they or the world change, into a texture laid out
+// as the box light's (made full size once there's a light; a texel until
+// then), read with it.
 #include <volk.h>
 #include <vk_mem_alloc.h>
 
@@ -63,6 +68,7 @@ class PipelineCache;
 class ShaderLibrary;
 class World;
 class SmokeClouds;
+class Lights;
 struct TerrainArt;
 struct SpriteSet;
 
@@ -71,6 +77,7 @@ struct SpriteDraw {
   Vec3 feet;
   int layer = 0, column = 0, row = 0;
   int shadowRow = 0;  // the row the sun sees, for its shadow card
+  int facing = -1;    // its world facing, for the rows the lights see (-1: one row)
 };
 inline constexpr int kMaxSpriteCards = 64;  // sprites casting shadows in a frame
 
@@ -110,6 +117,7 @@ struct TerrainFrame {
   double sun = 1.2;       // the sun's light (WebBXB's DirectionalLight)
   double ambient = 0.6;   // the ambient's (its AmbientLight)
   double skyFloor = 0.1;  // the ambient left where a box sees no sky
+  double lampLight = 1.2; // bright light's irradiance (dim is kDimLevel of it)
   bool boxLight = true;   // off: the sun unshadowed, the sky open
   Vec3 sky{0.47, 0.66, 0.85};  // the clear colour, linear
 };
@@ -131,6 +139,7 @@ class TerrainPass {
   // The clouds, and the smoke's clock now (seconds); null for none.
   void setSmoke(const SmokeClouds* smoke, double now) { smoke_ = smoke, smokeNow_ = now; }
   void setInterior(const InteriorFrame& interior) { interior_ = interior; }
+  void setLights(const Lights* lights) { lights_ = lights; }
   // For measuring: walks again every frame, 1 the sun's, 2 the sky's too (gpuprofile's terrain then includes them).
   void setWalkEveryFrame(int which) { walkEveryFrame_ = which; }
   // For profiling: parts of the shading left out (shaders/terrain.slang kSkip*).
@@ -167,6 +176,8 @@ class TerrainPass {
   void buildRevealed();
   void recordLiftUpload(VkCommandBuffer cmd);
   void recordRoom(VkCommandBuffer cmd);
+  bool makeLampImage(bool full);
+  bool recordLamps(VkCommandBuffer cmd);  // true when the lights were walked or their list changed
   uint32_t slice(uint32_t total) const;
 
   Gpu* gpu_ = nullptr;
@@ -229,6 +240,21 @@ class TerrainPass {
   VkBuffer roomBuffer_ = VK_NULL_HANDLE;  // the room meter: sums, a count, the eased mean
   VmaAllocation roomMemory_ = VK_NULL_HANDLE;
   bool roomPrimed_ = true;  // so the first frame clears it
+  // The lights: their list (set 0 binding 9 of the draws, 13 of the walks),
+  // their walk, and its texture and per-cell buffer (for the room meter).
+  const Lights* lights_ = nullptr;
+  VkPipeline lampPipeline_ = VK_NULL_HANDLE;
+  VkBuffer lampsBuffer_ = VK_NULL_HANDLE, lampWalkedBuffer_ = VK_NULL_HANDLE;
+  VmaAllocation lampsMemory_ = VK_NULL_HANDLE, lampWalkedMemory_ = VK_NULL_HANDLE;
+  VkImage lamp_ = VK_NULL_HANDLE;
+  VmaAllocation lampMemory_ = VK_NULL_HANDLE;
+  VkImageView lampView_ = VK_NULL_HANDLE;
+  VkExtent3D lightExtent_{1, 1, 1};
+  bool lampFull_ = false, lampFresh_ = false, walkLamps_ = false, lampGrowFailed_ = false;
+  uint64_t lampsUploaded_ = UINT64_MAX, lampsWalked_ = UINT64_MAX, lampSmoke_ = UINT64_MAX;
+  uint32_t lampCursor_ = 0;  // where the slices go on from while a cloud rolls out
+  float lampStrength_ = -1;
+  size_t lampCount_ = 0;
   VkImage light_ = VK_NULL_HANDLE;
   VmaAllocation lightMemory_ = VK_NULL_HANDLE;
   VkImageView lightView_ = VK_NULL_HANDLE;

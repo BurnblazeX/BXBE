@@ -16,6 +16,11 @@
 // quarter cube at a time, and the sky over it.
 //   smoke the light on each smoke cube drawn, every frame: the sun walked to
 //         from its centre, through the smoke, and the sky straight up.
+//   lamp  the lights (world/lights.h): from each surface cell, a walk to every
+//         light in reach; the brightest that gets through, its colour at its
+//         drawn level (lampBand), into the lamp texture (laid
+//         out as lit; a its level) and a buffer (for the room meter). When the
+//         lights or the world change.
 
 struct Params {
   int4 dims;   // the region in cells; w the top (local y over the highest solid cell)
@@ -24,7 +29,8 @@ struct Params {
   int4 grid;   // cells a block, bricks along the texture's x and y, u32s of a block's mask
   int4 glass;  // x 1 when the world has glass: walks take tints, and the sun's colour is stored;
                // y the smoke cubes drawn; z, w the slice compose and smoke take this
-               // frame (from z, w of them, wrapping round)
+               // frame (from z, w of them, wrapping round); lamp: y 1 with the lights' texture full
+               // size, z, w its slice
   float4 world;  // xyz the light cell coordinate of world 0 (minus), w metres a cell
   float4 room0;  // the interior: xyz the lift mask's origin, w the room's floor (block y)
   float4 room1;  // x the roof (block y), y the ambient's light, z the sun's, w the sky floor
@@ -45,6 +51,10 @@ struct Params {
 [[vk::binding(10, 0)]] StructuredBuffer<uint> liftMask;     // the interiors' (interiorcommon.slang's layout)
 // The room meter: rgb sums and a count (fixed point, 1/256), then the eased mean light (floats), primed.
 [[vk::binding(11, 0)]] RWStructuredBuffer<uint> room;
+[[vk::binding(12, 0)]] [[vk::image_format("rgba8")]] RWTexture3D<float4> lampLit;  // the lights, laid out as lit
+[[vk::binding(13, 0)]] StructuredBuffer<float4> lamps;  // the lights (lampcommon.slang has the layout)
+[[vk::binding(14, 0)]] RWStructuredBuffer<uint> lampWalked;  // per cell: the lights, rgb and level a byte each
+#include "lampcommon.slang"
 
 #include "smokecommon.slang"
 // Per smoke cube, three float4: the sun direct, the sun scattered in the smoke, the sky (smoke.slang).
@@ -91,25 +101,33 @@ uint glassOf(int3 c) {
 
 float3 unpackTint(uint v) { return float3(float(v & 255u), float((v >> 8) & 255u), float((v >> 16) & 255u)) / 255.0; }
 
-// Cell c's texel, into every brick that holds it: its block's, and the
+// Cell c's texel, in every brick that holds it: its block's, and the
 // neighbours' whose border it is (at the block's first cell along an axis,
 // the brick before's last border texel; at its last, the next one's first).
-void store(int3 c, float4 v, float3 sun) {
+// The k-th of up to eight; false where there's none.
+bool texelOf(int3 c, int k, out uint3 at) {
+  at = uint3(0, 0, 0);
   const int n = params.grid.x;
   const int3 b = c / n;
   const int3 l = c - b * n;
   const int3 other = int3(l.x == 0 ? -1 : (l.x == n - 1 ? 1 : 0), l.y == 0 ? -1 : (l.y == n - 1 ? 1 : 0),
                           l.z == 0 ? -1 : (l.z == n - 1 ? 1 : 0));
+  const int3 pick = int3(k & 1, (k >> 1) & 1, (k >> 2) & 1);
+  if ((pick.x == 1 && other.x == 0) || (pick.y == 1 && other.y == 0) || (pick.z == 1 && other.z == 0)) return false;
+  const int3 to = b + pick * other;
+  if (to.x < 0 || to.y < 0 || to.z < 0 || to.x >= params.size.x || to.y >= params.size.y || to.z >= params.size.z) return false;
+  const uint brick = bricks[blockIndex(to)];
+  if (brick == kNoBrick) return false;
+  const uint X = uint(params.grid.y), Y = uint(params.grid.z);
+  const int3 origin = int3(uint3(brick % X, (brick / X) % Y, brick / (X * Y))) * (n + 2);
+  at = uint3(origin + l + 1 - pick * other * n);
+  return true;
+}
+
+void store(int3 c, float4 v, float3 sun) {
   for (int k = 0; k < 8; ++k) {
-    const int3 pick = int3(k & 1, (k >> 1) & 1, (k >> 2) & 1);
-    if ((pick.x == 1 && other.x == 0) || (pick.y == 1 && other.y == 0) || (pick.z == 1 && other.z == 0)) continue;
-    const int3 to = b + pick * other;
-    if (to.x < 0 || to.y < 0 || to.z < 0 || to.x >= params.size.x || to.y >= params.size.y || to.z >= params.size.z) continue;
-    const uint brick = bricks[blockIndex(to)];
-    if (brick == kNoBrick) continue;
-    const uint X = uint(params.grid.y), Y = uint(params.grid.z);
-    const int3 origin = int3(uint3(brick % X, (brick / X) % Y, brick / (X * Y))) * (n + 2);
-    const uint3 at = uint3(origin + l + 1 - pick * other * n);
+    uint3 at;
+    if (!texelOf(c, k, at)) continue;
     lit[at] = v;
     if (params.glass.x != 0) tint[at] = float4(sun, 1.0);
   }
@@ -214,6 +232,52 @@ void composeMain(uint3 id: SV_DispatchThreadID) {
   store(c, float4(grey, sky[at] * smokeSky(p), 1.0, tinted), sun);
 }
 
+// The lights on cell c (its world point p): rgb the brightest that gets
+// there, each its colour at its drawn level through the blocks, glass and the
+// smoke (exp of minus the smoke's optical depth to it, as WebBXB's lights
+// took it); a the highest level (boxLamp in render/boxlight.cpp, smoke aside).
+float4 lampsOn(int3 c, float3 p) {
+  const int count = int(lamps[0].x);
+  float3 rgb = float3(0.0, 0.0, 0.0);
+  float level = 0.0;
+  for (int i = 0; i < count; ++i) {
+    const float4 a = lamps[1 + 2 * i], b = lamps[2 + 2 * i];
+    const float3 d = a.xyz - float3(c);
+    const float len = length(d);
+    if (len > b.w) continue;
+    const float k = lampBand(len, a.w, b.w, lamps[0].z, lamps[0].w);
+    if (k <= 0.0) continue;
+    const float3 dir = d / max(len, 1e-4);
+    float3 t = walk(c, dir, len);
+    if (t.x + t.y + t.z <= 0.0) continue;
+    t *= exp(-smokeAlong(p, dir, len * params.world.w).y);
+    rgb = max(rgb, b.rgb * k * t);
+    level = max(level, k);
+  }
+  return float4(rgb, level);
+}
+
+// The lights on the surface cells: all of them (glass.z 0, glass.w all), or
+// a slice while a cloud rolls out (from z, w of them, wrapping round).
+// glass.y 1 with the texture full size.
+[shader("compute")]
+[numthreads(64, 1, 1)]
+void lampMain(uint3 id: SV_DispatchThreadID) {
+  if (int(id.x) >= params.glass.w) return;
+  const uint idx = (uint(params.glass.z) + id.x) % uint(params.size.w);
+  const int3 c = cellAt(cells[idx]);
+  const float4 lit = lampsOn(c, cellWorld(c));
+  const uint4 q = uint4(round(saturate(lit) * 255.0));
+  lampWalked[idx] = q.x | (q.y << 8) | (q.z << 16) | (q.w << 24);
+  if (params.glass.y == 0) return;  // the texture is a texel (no lights yet)
+  const float3 rgb = lit.rgb;
+  const float level = lit.a;
+  for (int k = 0; k < 8; ++k) {
+    uint3 at;
+    if (texelOf(c, k, at)) lampLit[at] = float4(rgb, level);
+  }
+}
+
 // Whether smoke cube i is seen now (smoke.slang has the same test).
 bool cubeShown(int i) {
   const float4 a = smokeCubes[3 * i], e = smokeCubes[3 * i + 1], s = smokeCubes[3 * i + 2];
@@ -227,14 +291,16 @@ bool cubeShown(int i) {
 void smokeMain(uint3 id: SV_DispatchThreadID) {
   if (int(id.x) >= params.glass.w) return;
   const int i = int((uint(params.glass.z) + id.x) % uint(params.glass.y));
-  float3 direct = float3(0.0, 0.0, 0.0), scattered = direct, iso = direct;
+  float3 direct = float3(0.0, 0.0, 0.0), scattered = direct, iso = direct, lamp = direct;
+  bool inside = false;
+  int3 c = int3(0, 0, 0);
   if (cubeShown(i)) {
     const float3 p = smokeCubes[3 * i].xyz;
     // The light cell at the cube's centre (a corner of eight: the one up and
     // along +x, +z), and the world's sun and sky from there.
-    const int3 c = int3(floor(p / params.world.w - params.world.xyz + 0.5 + 1e-3));
+    c = int3(floor(p / params.world.w - params.world.xyz + 0.5 + 1e-3));
     const int3 d = params.dims.xyz;
-    const bool inside = all(c >= 0) && all(c < d);
+    inside = all(c >= 0) && all(c < d);
     float3 sunIn = params.sun.y > 0.0 ? (inside ? walk(c, params.sun.xyz, 1e30) : float3(1.0, 1.0, 1.0)) : float3(0.0, 0.0, 0.0);
     const float open = inside ? dot(walk(c, float3(0.0, 1.0, 0.0), params.sun.w), float3(1.0, 1.0, 1.0)) / 3.0 : 1.0;
     // Through the smoke: the sun falls off to nothing at eight cubes, and
@@ -244,10 +310,12 @@ void smokeMain(uint3 id: SV_DispatchThreadID) {
     direct = sunIn * (transmission - glow);
     scattered = sunIn * glow;
     iso = float3(open, open, open) * smokeSky(p);
+    // The lights, their irradiance (the w's: smoke.slang).
+    if (inside && lamps[0].x > 0.5) lamp = lampsOn(c, p).rgb * lamps[0].y;
   }
-  smokeLight[3 * i] = float4(direct, 0.0);
-  smokeLight[3 * i + 1] = float4(scattered, 0.0);
-  smokeLight[3 * i + 2] = float4(iso, 0.0);
+  smokeLight[3 * i] = float4(direct, lamp.r);
+  smokeLight[3 * i + 1] = float4(scattered, lamp.g);
+  smokeLight[3 * i + 2] = float4(iso, lamp.b);
 }
 
 // --- The room meter (WebBXB gpu/roommeter.js) ---
@@ -255,7 +323,7 @@ void smokeMain(uint3 id: SV_DispatchThreadID) {
 // the room's light: the mean over every 7th surface cell inside the building
 // (its column inside, between the floor and the roof) of what a face there
 // gets - the ambient by the sky it sees, the sun (through glass, coloured) at
-// a mean slant. One value for every cut face, eased.
+// a mean slant, the lights. One value for every cut face, eased.
 static const uint kRoomStride = 7u;
 static const float kRoomFixed = 256.0;
 
@@ -275,7 +343,9 @@ void roomMain(uint3 id: SV_DispatchThreadID) {
   const float3 sun = float3(float(w & 255u), float((w >> 8) & 255u), float((w >> 16) & 255u)) / 255.0 *
                      smokeSun(cellWorld(c), params.sun.xyz);
   const float open = sky[at] * smokeSky(cellWorld(c));
-  const float3 light = params.room1.y * 0.95 * lerp(params.room1.w, 1.0, open) + params.room1.z * sun * 0.5;
+  const uint lw = lampWalked[at];
+  const float3 lamp = float3(float(lw & 255u), float((lw >> 8) & 255u), float((lw >> 16) & 255u)) / 255.0 * lamps[0].y;
+  const float3 light = params.room1.y * 0.95 * lerp(params.room1.w, 1.0, open) + params.room1.z * sun * 0.5 + lamp;
   const uint3 q = uint3(round(saturate(light / 4.0) * 4.0 * kRoomFixed));
   InterlockedAdd(room[0], q.x);
   InterlockedAdd(room[1], q.y);

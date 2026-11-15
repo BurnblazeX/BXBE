@@ -75,6 +75,7 @@ add_library(bxbe_engine STATIC
   src/engine/world/world.cpp
   src/engine/world/ground.cpp
   src/engine/world/smoke.cpp
+  src/engine/world/lights.cpp
   src/engine/world/interior.cpp
   src/engine/world/path.cpp
   src/engine/world/movement.cpp

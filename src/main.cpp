@@ -63,6 +63,7 @@
 #include "engine/world/ground.h"
 #include "engine/world/interior.h"
 #include "engine/world/movement.h"
+#include "engine/world/lights.h"
 #include "engine/world/smoke.h"
 #include "engine/world/world_commands.h"
 #include "version.h"
@@ -571,6 +572,7 @@ int run(const Args& args, const Store& store) {
 #endif
   Cvar& interiorsOn = cvars.addBool("interiors", true, "under a roof, the roof and the walls facing the camera lift away");
   Cvar& interiorDark = cvars.addFloat("interior_dark", kOutsideDark, 0, 1, "how far outside the building darkens under a lifted roof");
+  Cvar& torchLight = cvars.addFloat("torch_light", 1.2, 0, 8, "a light's bright light (dim is half of it), as the sun's 1.2");
   Cvar& touchButtons = cvars.addBool("touch_buttons", kTouch, "Q, E, Cast and the console key as buttons, bottom left (phones)");
   // The scene's resolution, a fraction of the picture's a side: phones start at half.
   Cvar& renderScale = cvars.addFloat("render_scale", kTouch ? 0.5 : 1.0, 0.25, 1.0,
@@ -866,6 +868,59 @@ int run(const Args& args, const Store& store) {
         }
         smokeSpell = spell;
         out.print(std::format("F casts {}", spell->name));
+      });
+
+  // The lights (world/lights.h): T lights or puts out the torch the player
+  // holds (the Torch button on phones); `torch` places others, for testing.
+  Lights lights;
+  bool holdingTorch = false;
+  auto toggleTorch = [&](const Cell& tile) -> std::string {
+    if (lights.removeOn(tile)) return std::format("torch taken off block {} {} {}", tile.x, tile.y, tile.z);
+    const Light t = torchOn(world, tile);
+    if (!lights.add(t)) return std::format("no more lights: {} is the most", Lights::kMax);
+    return std::format("torch on block {} {} {}: bright to {:.0f} ft, dim to {:.0f} ft ({} lights)", tile.x, tile.y,
+                       tile.z, t.brightFeet, t.reachFeet, lights.all().size());
+  };
+  console.addCommand(
+      "torch", "torch [hold [0|1] | <x> <z> | at <px> <py> | clear]",
+      "the player's held torch (T in the window), or a torch put on a column's ground or the tile at a pixel of the "
+      "picture (or the one there taken away); clear takes the placed ones away; alone, the lights",
+      [&](const CommandArgs& a, CommandOutput& out) {
+        const auto integer = [](const std::string& t, int* r) {
+          const auto res = std::from_chars(t.data(), t.data() + t.size(), *r);
+          return res.ec == std::errc{} && res.ptr == t.data() + t.size();
+        };
+        if (a.size() == 1) {
+          out.print(std::format("{} light{}", lights.all().size(), lights.all().size() == 1 ? "" : "s"));
+          for (const Light& l : lights.all()) {
+            out.print(std::format("  {} on block {} {} {} at {:.2f} {:.2f} {:.2f}: bright {:.0f} ft, dim to {:.0f} ft",
+                                  l.kind, l.tile.x, l.tile.y, l.tile.z, l.at.x, l.at.y, l.at.z, l.brightFeet,
+                                  l.reachFeet));
+          }
+          return;
+        }
+        if (a[1] == "hold" && a.size() <= 3) {
+          holdingTorch = a.size() == 3 ? a[2] != "0" : !holdingTorch;
+          return out.print(holdingTorch ? "the player holds a torch" : "the player's torch is out");
+        }
+        if (a[1] == "clear" && a.size() == 2) {
+          lights.clear();
+          return out.print("lights cleared");
+        }
+        const bool at = a[1] == "at";
+        int u = 0, v = 0;
+        if (a.size() != (at ? 4u : 3u) || !integer(a[at ? 2 : 1], &u) || !integer(a[at ? 3 : 2], &v)) {
+          return out.fail("usage: torch <x> <z> | torch at <px> <py> | torch clear");
+        }
+        std::optional<Cell> tile;
+        if (!at) {
+          if (const auto y = columnTop(world, u, v)) tile = Cell{u, *y, v};
+        } else {
+          const auto [w, h] = targetSize();
+          if (w && h) tile = pickAt((u + 0.5) / w, (v + 0.5) / h);
+        }
+        if (!tile) return out.fail("nothing to stand a torch on there");
+        out.print(toggleTorch(*tile));
       });
 
   bool running = true;
@@ -1164,6 +1219,8 @@ int run(const Args& args, const Store& store) {
           // Q/E turn the camera a quarter (as WebBXB's do).
           if (!e.key.repeat && e.key.scancode == SDL_SCANCODE_Q) rig.turn(1);
           if (!e.key.repeat && e.key.scancode == SDL_SCANCODE_E) rig.turn(-1);
+          // T lights or puts out the player's torch.
+          if (!e.key.repeat && e.key.scancode == SDL_SCANCODE_T) holdingTorch = !holdingTorch;
           // F casts the chosen cloud spell on the tile under the pointer; Shift+F clears.
           if (!e.key.repeat && e.key.scancode == SDL_SCANCODE_F) {
             if (e.key.mod & SDL_KMOD_SHIFT) {
@@ -1238,7 +1295,8 @@ int run(const Args& args, const Store& store) {
       devui.drawConsole(console);
       if (modules.active("overlay")) devui.drawVersion(VERSION);
       if (touchButtons.getBool()) {
-        const char tapped = devui.drawTouchButtons(castArmed);
+        const char tapped = devui.drawTouchButtons(castArmed, holdingTorch);
+        if (tapped == 't') holdingTorch = !holdingTorch;
         if (tapped == 'q') rig.turn(1);
         if (tapped == 'e') rig.turn(-1);
         if (tapped == '`') devui.setConsoleOpen(!devui.consoleOpen());
@@ -1361,6 +1419,7 @@ int run(const Args& args, const Store& store) {
       }
       view.sunDir = sunForHour(worldClock.hour(ticks.alpha()));
       view.sun = 1.2 * sunAboveHorizon(view.sunDir);
+      view.lampLight = torchLight.getFloat();
       // The quarter the sun looks from, as a camera turn: its shadow cards show that row.
       const int sunTurn = static_cast<int>(std::lround(std::atan2(view.sunDir.x, view.sunDir.z) / (std::numbers::pi / 2)));
       if (hasPlayer) {
@@ -1372,6 +1431,7 @@ int run(const Args& args, const Store& store) {
           s.column = animFrame(player.animTime, fps, anim->frames, anim->name == "walk");
           s.row = anim->rows >= 4 ? lpcRow(player.facing, rig.rotationStep) : 0;
           s.shadowRow = anim->rows >= 4 ? lpcRow(player.facing, sunTurn) : 0;
+          s.facing = anim->rows >= 4 ? player.facing : -1;
           view.sprites.push_back(s);
         }
       }
@@ -1475,6 +1535,8 @@ int run(const Args& args, const Store& store) {
         if (hasPlayer && !playerProfile.radii.empty()) profileCells(playerProfile, player.walker.position, bodies);
         smoke.update(bodies, smokeNow());
         renderer.setSmoke(&smoke, smokeNow());
+        lights.setCarried(hasPlayer && holdingTorch ? std::optional<Light>(torchHeld(player.walker.position, player.facing)) : std::nullopt);
+        renderer.setLights(&lights);
       }
       renderer.setScene(&world, view);
     }

@@ -54,7 +54,7 @@ class DevUi {
   void drawVersion(const std::string& version);  // bottom right
   // Phones: Q, E, Cast and the console key as buttons, bottom left.
   // Returns the one tapped ('q', 'e', 'c' or '`'), else 0. casting lights Cast.
-  char drawTouchButtons(bool casting);
+  char drawTouchButtons(bool casting, bool torching = false);
   // Whether a point (window coordinates) is on last frame's buttons: a tap
   // there isn't a click on the world.
   bool overTouchButtons(float x, float y) const;

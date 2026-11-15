@@ -26,12 +26,19 @@
 // wherever it has any alpha (stained glass colours all the light through it,
 // however see-through it's painted) and white where it has none (a hole), so
 // stained glass throws its panes' colours (WebBXB took the colour whole, alpha
-// ignored). Without art, glass is white. Lamps and placed models come with their systems.
+// ignored). Without art, glass is white. Placed models come with their system.
+//
+// Lights (world/lights.h) are walked to as the sun is: from each surface cell
+// to every light in reach, straight at it, stopping at it. What gets through
+// is the light's colour at its drawn level (Light::drawnAt), and
+// where several reach a cell the brightest wins, channel by channel (D&D
+// doesn't add lights up).
 #include <array>
 #include <cstdint>
 #include <vector>
 
 #include "engine/vec.h"
+#include "engine/world/lights.h"
 
 namespace bxbe {
 
@@ -145,6 +152,15 @@ Vec3 boxSun(const BoxRegion& region, const BoxMasks& masks, int top, const std::
 // The sky over cell c, 0..1: the share of the sky's walks that get out
 // (through glass, its tint's mean).
 double boxSky(const BoxRegion& region, const BoxMasks& masks, int top, const std::array<int, 3>& c);
+
+// The lights on cell c: rgb the brightest that reach it, each its colour at
+// its drawn level through any glass; level the highest drawn level.
+struct BoxLamp {
+  Vec3 rgb;
+  double level = 0;
+};
+BoxLamp boxLamp(const BoxRegion& region, const BoxMasks& masks, int top, const std::array<int, 3>& c,
+                const std::vector<Light>& lights);
 
 // One world's box light, as the GPU is handed it.
 struct BoxLightBuild {

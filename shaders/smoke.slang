@@ -64,6 +64,7 @@ struct VertexOut {
   nointerpolation float3 direct : TEXCOORD2;
   nointerpolation float3 scattered : TEXCOORD3;
   nointerpolation float3 iso : TEXCOORD4;
+  nointerpolation float3 lamp : TEXCOORD6;
   nointerpolation float3 colour : TEXCOORD5;
 };
 
@@ -89,6 +90,7 @@ VertexOut vsMain(uint vertex: SV_VulkanVertexID, uint instance: SV_VulkanInstanc
   out.direct = smokeLight[3 * i].xyz;
   out.scattered = smokeLight[3 * i + 1].xyz;
   out.iso = smokeLight[3 * i + 2].xyz;
+  out.lamp = float3(smokeLight[3 * i].w, smokeLight[3 * i + 1].w, smokeLight[3 * i + 2].w);
   out.colour = clouds.slot[k].colour.xyz;
   return out;
 }
@@ -118,6 +120,7 @@ float4 fsMain(VertexOut in) : SV_Target {
   const float sunL = params.sun.w * kSunGain / kPi, skyL = params.light.x * kSkyGain / kPi;
   const float3 c = in.direct * sunL * (0.45 + 0.55 * max(dot(in.normal, params.sun.xyz), 0.0)) +
                    in.scattered * sunL * (1.0 + thin) +
-                   in.iso * skyL * (0.8 + 0.2 * in.normal.y) * (1.0 + thin * 0.25);
+                   in.iso * skyL * (0.8 + 0.2 * in.normal.y) * (1.0 + thin * 0.25) +
+                   in.lamp / kPi * (1.0 + thin * 0.25);
   return float4(c * in.colour * outsideShade(in.world, params.debug.yzw, params.light.w), 1.0);
 }

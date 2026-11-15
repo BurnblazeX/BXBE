@@ -24,6 +24,13 @@
 // face, and blend as its read does (the four nearest across the face), so a
 // sprite's shadow steps and softens like the blocks'.
 //
+// Sprites shadow the lights the same way (WebBXB gpu/cards.js): for each
+// light reaching the face, each card turned to face THAT light, showing the
+// row it sees, between the face and the light (a sprite past a light casts
+// nothing toward it). Bob's own card shadows his own torch: it's held clear of
+// it, ahead and to his right. The lights' read is the brightest that reached
+// through the blocks; a card takes out its light's share of it.
+//
 // Interiors (interiorcommon.slang): a lifted block shrinks into its cell's
 // centre, then collapses; only the clip position moves, so it's lit as it
 // was. Faces a lifted block hid (revealed, look bit 15) take the room's
@@ -46,7 +53,8 @@ struct Params {
 // The art: 24 x 24 layers, sRGB (read linear), rows top-down as the PNGs have them.
 [[vk::binding(3, 0)]] Texture2DArray<float4> art;
 // The sprite sheets (sprite.slang has the frame layout) and this frame's shadow
-// cards: [0].x the count, then per card (feet xyz, -) and (layer, column, row, feet's pixel row).
+// cards: [0].x the count, then per card (feet xyz, world facing or -1) and (layer, column, row the sun
+// sees, feet's pixel row).
 [[vk::binding(4, 0)]] Texture2DArray<float4> sheets;
 [[vk::binding(5, 0)]] StructuredBuffer<float4> cards;
 static const float kFrame = 32.0;
@@ -207,10 +215,111 @@ float spriteSunCells(float3 p, float3 n) {
   return sum;
 }
 
+// Whether a card stands between p and a light at L, solid where the ray meets it.
+static const int kRowFor[4] = {0, 3, 2, 1};  // render/sprites.cpp lpcRow: a facing on screen, LPC's row
+bool cardBlocks(float3 p, float3 L) {
+  const float size = kFrame / kPixelsPerMetre;
+  const float3 dir = L - p;
+  const int count = int(cards[0].x);
+  for (int i = 0; i < count; ++i) {
+    const float4 feet = cards[1 + 2 * i];
+    const float4 frame = cards[2 + 2 * i];
+    const float2 to = L.xz - feet.xz;
+    const float flat = length(to);
+    if (flat < 1e-3) continue;
+    const float3 toward = float3(to.x, 0.0, to.y) / flat;
+    const float denom = dot(dir, toward);
+    if (abs(denom) < 1e-6) continue;
+    const float t = dot(feet.xyz - p, toward) / denom;
+    if (t <= 0.0 || t >= 1.0) continue;
+    const float3 hit = p + dir * t;
+    const float3 right = float3(toward.z, 0.0, -toward.x);
+    const float u = dot(hit - feet.xyz, right) / size + 0.5;
+    const float v = (hit.y - feet.y) / size + (kFrame - frame.w) / kFrame;
+    if (u < 0.0 || u >= 1.0 || v < 0.0 || v >= 1.0) continue;
+    // The row the light sees: as lpcRow takes the sun's quarter.
+    int row = int(frame.z);
+    if (feet.w >= 0.0) {
+      const int turn = int(round(atan2(to.x, to.y) / (kPi * 0.5)));
+      row = kRowFor[(((int(feet.w) + turn) % 4) + 4) % 4];
+    }
+    const int2 pixel = int2(floor(float2(u, 1.0 - v) * kFrame));
+    const int2 at = int2(int(frame.y), row) * int(kFrame) + clamp(pixel, 0, int(kFrame) - 1);
+    if (sheets.Load(int4(at, int(frame.x), 0)).a >= 0.5) return true;
+  }
+  return false;
+}
+
+// Whether any card's shadow from a light at L can reach the light cells round
+// p (within two cells of it): p's own ray meets a card within that much of
+// it (moving p moves the hit no further). The four tests below run only then.
+bool nearLampCard(float3 p, float3 L) {
+  const float size = kFrame / kPixelsPerMetre;
+  const float m = 2.0 / grid.origin.w;
+  const float mu = m / size;
+  const float3 dir = L - p;
+  const int count = int(cards[0].x);
+  for (int i = 0; i < count; ++i) {
+    const float4 feet = cards[1 + 2 * i];
+    const float4 frame = cards[2 + 2 * i];
+    const float2 to = L.xz - feet.xz;
+    const float flat = length(to);
+    if (flat < 1e-3) continue;
+    const float3 toward = float3(to.x, 0.0, to.y) / flat;
+    const float denom = dot(dir, toward);
+    if (abs(denom) < 1e-6) continue;
+    const float t = dot(feet.xyz - p, toward) / denom;
+    if (t >= 1.0 || t * abs(denom) < -m) continue;
+    const float3 hit = p + dir * t;
+    const float u = dot(hit - feet.xyz, float3(toward.z, 0.0, -toward.x)) / size + 0.5;
+    const float v = (hit.y - feet.y) / size + (kFrame - frame.w) / kFrame;
+    if (u >= -mu && u <= 1.0 + mu && v >= -mu && v <= 1.0 + mu) return true;
+  }
+  return false;
+}
+
+// What's left of the lights' read at a face past the cards: per channel, the
+// brightest light no card blocks over the brightest of all that reach it. On
+// the box light's scale, as spriteSunCells: tested from the four light-cell
+// centres nearest p in the layer in front of the face, blended.
+float3 lampCards(float3 p, float3 n) {
+  const int count = int(lamps[0].x);
+  const float3 u = cellAt(p + n * (0.5 / grid.origin.w));
+  const float3 an = abs(n);
+  const int axis = an.x >= an.y && an.x >= an.z ? 0 : (an.y >= an.z ? 1 : 2);
+  const int t1 = axis == 0 ? 1 : 0, t2 = axis == 2 ? 1 : 2;
+  const float3 base = floor(u);
+  const float3 w = u - base;
+  float3 all = float3(0.0, 0.0, 0.0), open = all;
+  for (int i = 0; i < count; ++i) {
+    const float4 a = lamps[1 + 2 * i], b = lamps[2 + 2 * i];
+    const float3 L = (a.xyz + grid.origin.xyz) / grid.origin.w;
+    const float d = length(L - p) * grid.origin.w;  // in cells, as the list has the reaches
+    const float3 v = b.rgb * lampBand(d, a.w, b.w, lamps[0].z, lamps[0].w);
+    if (!any(v > 0.0)) continue;
+    all = max(all, v);
+    if (!nearLampCard(p, L)) {
+      open = max(open, v);
+      continue;
+    }
+    float seen = 0.0;
+    for (int k = 0; k < 4; ++k) {
+      float3 c = base;
+      c[axis] = round(u[axis]);
+      c[t1] += float(k & 1);
+      c[t2] += float(k >> 1);
+      const float weight = ((k & 1) != 0 ? w[t1] : 1.0 - w[t1]) * ((k >> 1) != 0 ? w[t2] : 1.0 - w[t2]);
+      if (weight > 0.0 && !cardBlocks((c + grid.origin.xyz) / grid.origin.w, L)) seen += weight;
+    }
+    open = max(open, v * seen);
+  }
+  return float3(all.x > 0.0 ? open.x / all.x : 1.0, all.y > 0.0 ? open.y / all.y : 1.0, all.z > 0.0 ? open.z / all.z : 1.0);
+}
+
 // The face lit: its art's colour (alpha in a) under the light.
 // Parts of the shading left out, for profiling (terrain_skip): each alone
 // shows what it costs in gpuprofile.
-static const uint kSkipSpriteShadow = 1;  // the cards' test (spriteSunCells)
+static const uint kSkipSpriteShadow = 1;  // the cards' tests (spriteSunCells, lampCards)
 static const uint kSkipTint = 2;          // the sun's colour through glass
 static const uint kSkipBoxLight = 4;      // the box light's reads
 static const uint kSkipArt = 8;           // the texture read
@@ -237,13 +346,18 @@ float4 shade(VertexOut in) {
   const float open = lerp(lerp(c00, c10, t.x), lerp(c01, c11, t.x), t.y);
   const float ao = kAOMin + (1.0 - kAOMin) * open;
 
-  const float4 lit = params.light.z > 0.5 && (skip & kSkipBoxLight) == 0
-                         ? boxLightAt(texelCentre(in.world, n), n, (skip & kSkipTint) == 0)
-                         : float4(1.0, 1.0, 1.0, 1.0);
-  const float ambient = params.light.x * ao * kAmbientDiffuse * lerp(params.light.y, 1.0, lit.a);
-  float3 sun = params.sun.w * lit.rgb * max(dot(n, params.sun.xyz), 0.0);
+  BoxLit lit;
+  lit.sun = float3(1.0, 1.0, 1.0);
+  lit.sky = 1.0;
+  lit.lamp = float3(0.0, 0.0, 0.0);
+  if (params.light.z > 0.5 && (skip & kSkipBoxLight) == 0) lit = boxLitAt(texelCentre(in.world, n), n, (skip & kSkipTint) == 0);
+  const float ambient = params.light.x * ao * kAmbientDiffuse * lerp(params.light.y, 1.0, lit.sky);
+  float3 sun = params.sun.w * lit.sun * max(dot(n, params.sun.xyz), 0.0);
   if (any(sun > 0.0) && (skip & kSkipSpriteShadow) == 0) sun *= spriteSunCells(texelCentre(in.world, n), n);
-  return float4(albedo.rgb * (ambient + sun) / kPi, albedo.a);
+  if (any(lit.lamp > 0.0) && cards[0].x > 0.5 && (skip & kSkipSpriteShadow) == 0) {
+    lit.lamp *= lampCards(texelCentre(in.world, n), n);
+  }
+  return float4(albedo.rgb * (ambient + sun + lit.lamp * ao) / kPi, albedo.a);
 }
 
 [shader("fragment")]

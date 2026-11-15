@@ -7,6 +7,7 @@
 #include "engine/render/boxlight.h"
 #include "engine/render/textures.h"
 #include "engine/world/ground.h"
+#include "engine/world/materials.h"
 #include "engine/world/world.h"
 #include "engine/world/zone.h"
 #include "golden.h"
@@ -218,4 +219,101 @@ TEST_CASE("glass tints the light through it, a clear texel not at all") {
     }
   }
   CHECK(differ == 0);
+}
+
+TEST_CASE("a torch lights bright to 20 feet and dim to 40, blended, and walls shadow it") {
+  World w;
+  Part stone;
+  stone.material = materialId("stone");
+  for (int x = -12; x <= 12; ++x) {
+    for (int z = -1; z <= 1; ++z) w.setBlock(x, 0, z, Block(stone));
+  }
+  for (int z = -1; z <= 1; ++z) {  // a wall two blocks high, three west of the torch
+    w.setBlock(-3, 1, z, Block(stone));
+    w.setBlock(-3, 2, z, Block(stone));
+  }
+  Lights lights;
+  REQUIRE(lights.add(torchOn(w, {0, 0, 0})));
+  const Light t = lights.all()[0];
+  CHECK(t.at.y == doctest::Approx(0.75 + 1.0));
+  CHECK(t.brightMetres() == doctest::Approx(6.0));  // 4 tiles
+  CHECK(t.reachMetres() == doctest::Approx(12.0));  // 8 tiles
+  CHECK(t.colour.y == doctest::Approx(0.3515327).epsilon(1e-4));  // 0xA0, linear
+  // Drawn: bright blends into dim across 20 ft, and fades out over the last 5 ft.
+  CHECK(t.drawnAt(5.0) == 1.0);
+  CHECK(t.drawnAt(6.0) == doctest::Approx((1 + kDimLevel) / 2));
+  CHECK(t.drawnAt(9.0) == kDimLevel);
+  CHECK(t.drawnAt(11.25) == doctest::Approx(kDimLevel / 2));
+  CHECK(t.drawnAt(12.0) == 0.0);
+
+  const BoxLightBuild b = buildBoxLight(w, kLightCells);
+  // The cell over the floor's top at block x (z 0).
+  const auto floorCell = [&](double x) {
+    const double m = b.region.cellMetres();
+    const Vec3 p{x * kBlockMetres, 0.75 + m / 2, 0};
+    return std::array<int, 3>{static_cast<int>(std::lround(p.x / m - b.region.offset())) - b.region.box0[0],
+                              static_cast<int>(std::lround(p.y / m - b.region.offset())) - b.region.box0[1],
+                              static_cast<int>(std::lround(p.z / m - b.region.offset())) - b.region.box0[2]};
+  };
+  const auto at = [&](double x) { return boxLamp(b.region, b.masks, b.cells.top, floorCell(x), lights.all()); };
+  CHECK(at(3).level == 1.0);
+  CHECK(at(3).rgb.x == doctest::Approx(t.colour.x));
+  CHECK(at(6).level == kDimLevel);
+  CHECK(at(6).rgb.y == doctest::Approx(t.colour.y * kDimLevel));
+  CHECK(at(9).level == 0.0);
+  CHECK(at(-2).level == 1.0);  // this side of the wall
+  CHECK(at(-5).level == 0.0);  // behind it
+  // A second torch past the wall: the brightest wins, they don't add up.
+  REQUIRE(lights.add(torchOn(w, {-7, 0, 0})));
+  CHECK(at(-5).level == 1.0);
+  CHECK(at(-5).rgb.x == doctest::Approx(t.colour.x));
+}
+
+TEST_CASE("lights are placed on tiles and taken off them") {
+  World w;
+  Part stone;
+  stone.material = materialId("stone");
+  w.setBlock(2, 0, 3, Block(stone));
+  Lights lights;
+  const uint64_t r0 = lights.revision();
+  CHECK(lights.add(torchOn(w, {2, 0, 3})));
+  CHECK(lights.revision() != r0);
+  CHECK(lights.on({2, 0, 3}) != nullptr);
+  CHECK_FALSE(lights.removeOn({1, 0, 3}));
+  CHECK(lights.removeOn({2, 0, 3}));
+  CHECK(lights.empty());
+  CHECK(Light{}.levelAt(6.0) == LightLevel::Bright);
+  CHECK(Light{}.levelAt(6.01) == LightLevel::Dim);
+  CHECK(Light{}.levelAt(12.01) == LightLevel::Dark);
+}
+
+TEST_CASE("a carried torch follows its holder, a texel at a time, after the placed ones") {
+  World w;
+  Part stone;
+  stone.material = materialId("stone");
+  w.setBlock(0, 0, 0, Block(stone));
+  Lights lights;
+  lights.setCarried(torchHeld({1, 0.75, 1}, 0));  // facing north: ahead is -z, the right hand +x
+  REQUIRE(lights.carried());
+  CHECK(lights.carried()->at.y == doctest::Approx(0.75 + kHeldHeight));
+  CHECK(lights.carried()->at.z == doctest::Approx(1 - kHeldForward));
+  CHECK(lights.carried()->at.x == doctest::Approx(1 + kHeldSide));
+  const Vec3 west = torchHeld({0, 0, 0}, 3).at;  // ahead -x, the right hand -z
+  CHECK(west.x == doctest::Approx(-kHeldForward));
+  CHECK(west.z == doctest::Approx(-kHeldSide));
+  CHECK(lights.add(torchOn(w, {0, 0, 0})));
+  CHECK(lights.all().back().kind == "held torch");  // still last
+  const uint64_t r = lights.revision();
+  lights.setCarried(torchHeld({1 + kMoveStep / 2, 0.75, 1}, 0));
+  CHECK(lights.revision() == r);  // under a texel: not moved
+  const uint64_t walked = lights.walkRevision();
+  lights.setCarried(torchHeld({1 + kMoveStep, 0.75, 1}, 0));
+  CHECK(lights.revision() != r);
+  CHECK(lights.walkRevision() == walked);  // moved, but not walked to again
+  lights.setCarried(torchHeld({1 + kWalkStep, 0.75, 1}, 0));
+  CHECK(lights.walkRevision() != walked);
+  lights.clear();  // the placed ones only
+  CHECK(lights.all().size() == 1);
+  lights.setCarried(std::nullopt);
+  CHECK(lights.empty());
 }

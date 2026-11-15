@@ -520,7 +520,7 @@ void DevUi::drawPerfGraph(const PerfGraph& g, const PerfGraphInfo& info) {
   ImGui::End();
 }
 
-char DevUi::drawTouchButtons(bool casting) {
+char DevUi::drawTouchButtons(bool casting, bool torching) {
   const ImGuiViewport* vp = ImGui::GetMainViewport();
   const float scale = ImGui::GetStyle().FontScaleDpi;
   const float pad = 12.0f * scale, size = 56.0f * scale;
@@ -533,9 +533,9 @@ char DevUi::drawTouchButtons(bool casting) {
   char tapped = 0;
   if (ImGui::Begin("##touch", nullptr, flags)) {
     for (const auto& [label, key] :
-         {std::pair{"Q", 'q'}, std::pair{"E", 'e'}, std::pair{"Cast", 'c'}, std::pair{"~", '`'}}) {
+         {std::pair{"Q", 'q'}, std::pair{"E", 'e'}, std::pair{"Cast", 'c'}, std::pair{"Torch", 't'}, std::pair{"~", '`'}}) {
       if (key != 'q') ImGui::SameLine();
-      const bool lit = key == 'c' && casting;
+      const bool lit = (key == 'c' && casting) || (key == 't' && torching);
       if (lit) ImGui::PushStyleColor(ImGuiCol_Button, ImGui::GetStyleColorVec4(ImGuiCol_ButtonActive));
       if (ImGui::Button(label, ImVec2(size, size))) tapped = key;
       if (lit) ImGui::PopStyleColor();
