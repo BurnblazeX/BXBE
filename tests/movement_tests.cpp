@@ -172,6 +172,7 @@ TEST_CASE("walks over the test area go as WebBXB's, frame by frame") {
       occupy(w, other);
     }
     Walker p;
+    p.alongGround = false;  // WebBXB set speeds across the ground
     p.id = kP;
     p.at = cellOf(*run.get("start"));
     p.position = standPosition(w, p.at);
@@ -202,6 +203,7 @@ TEST_CASE("paths over the test area are walked as WebBXB walks them") {
   for (const JsonValue& run : g.get("paths")->asArray()) {
     World w = testArea(bounds);
     Walker p;
+    p.alongGround = false;  // WebBXB set speeds across the ground
     p.id = kP;
     p.at = cellOf(*run.get("from"));
     p.position = standPosition(w, p.at);
@@ -224,4 +226,50 @@ TEST_CASE("paths over the test area are walked as WebBXB walks them") {
     CHECK(k == frames.size());
     CHECK(p.at == cellOf(*run.get("to")));
   }
+}
+
+TEST_CASE("speeds are along the ground: a slope or stairs is climbed no faster than the flat") {
+  World w;
+  for (int x = -2; x <= 6; ++x) w.setBlock(x, 0, 0, grass());
+  w.setBlock(1, 0, 0, *blockFromRows(JsonValue::array({JsonValue::array({"grass", "slope", "E", "high"})})));
+  for (int x = 2; x <= 6; ++x) w.setBlock(x, 1, 0, grass());
+  Walker p = character(w, kP, 1, 0);
+  const double scale = climbScale(w, p, 1, 0);
+  const double ahead = groundHeightAt(w, p.at, B + kGradeWindow / 2, 0) - groundHeightAt(w, p.at, B - kGradeWindow / 2, 0);
+  const double grade = std::abs(ahead) / kGradeWindow;
+  CHECK(grade > 0.3);  // it's a climb
+  CHECK(scale == doctest::Approx(1 / std::sqrt(1 + grade * grade)));
+  // The step along the ground is the speed's: horizontal and vertical together.
+  const double dt = 1.0 / 60;
+  const Vec3 was = p.position;
+  walk(w, p, WalkKeys{.d = true}, 0, dt, kWalkSpeed);
+  const double run = std::abs(p.position.x - was.x);
+  CHECK(run == doctest::Approx(kWalkSpeed * dt * scale));
+  CHECK(std::sqrt(run * run + (run * grade) * (run * grade)) == doctest::Approx(kWalkSpeed * dt));
+  // On the flat, nothing changes; and off, it's across the ground as WebBXB.
+  Walker f = character(w, kQ, -1, 0);
+  CHECK(climbScale(w, f, 1, 0) == 1.0);
+  p.alongGround = false;
+  CHECK(climbScale(w, p, 1, 0) == 1.0);
+}
+
+TEST_CASE("stairs are climbed at their mean slope, not a step at a time") {
+  World w;
+  for (int x = -2; x <= 6; ++x) w.setBlock(x, 0, 0, grass());
+  w.setBlock(1, 0, 0, *blockFromRows(JsonValue::array({JsonValue::array({"grass", "steps", "E", "three"})})));
+  for (int x = 2; x <= 6; ++x) w.setBlock(x, 1, 0, grass());
+  Walker p = character(w, kP, 1, 0);
+  // Across the block, wherever the window lies within it (its treads are
+  // half a metre, as the window), the same scale.
+  double lo = 1, hi = 0;
+  for (int i = 0; i < 10; ++i) {
+    p.position.x = B - B / 2 + kGradeWindow / 2 + (B - kGradeWindow) * i / 10;
+    const double s = climbScale(w, p, 1, 0);
+    lo = std::min(lo, s);
+    hi = std::max(hi, s);
+  }
+  CAPTURE(lo);
+  CAPTURE(hi);
+  CHECK(hi < 0.99);  // a climb
+  CHECK(hi - lo < 1e-9);
 }

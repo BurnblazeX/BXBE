@@ -21,6 +21,16 @@ void trackColumn(World& world, Walker& w) {
 
 }  // namespace
 
+double climbScale(const World& world, const Walker& w, double dx, double dz) {
+  const double l = std::sqrt(dx * dx + dz * dz);
+  if (!w.alongGround || l < 1e-9) return 1;
+  const double h = kGradeWindow / 2 / l;
+  const double ahead = groundHeightAt(world, w.at, w.position.x + dx * h, w.position.z + dz * h);
+  const double behind = groundHeightAt(world, w.at, w.position.x - dx * h, w.position.z - dz * h);
+  const double grade = std::min(std::abs(ahead - behind) / kGradeWindow, kMaxGrade);
+  return 1 / std::sqrt(1 + grade * grade);
+}
+
 Vec3 standPosition(const World& world, const Cell& at) {
   return {at.x * kBlockMetres, surfaceHeight(world, at.x, at.y, at.z), at.z * kBlockMetres};
 }
@@ -37,7 +47,7 @@ bool followPath(World& world, Walker& w, std::deque<Cell>& path, double speed, d
   const Cell node = path.front();
   // Across the ground only: followGround sets the height.
   const Vec3 target{node.x * kBlockMetres, w.position.y, node.z * kBlockMetres};
-  const double step = speed * dt;
+  const double step = speed * dt * climbScale(world, w, target.x - w.position.x, target.z - w.position.z);
   if (w.position.distanceTo(target) <= step) {
     w.position = target;
     vacate(world, w);
@@ -71,8 +81,9 @@ void walk(World& world, Walker& w, const WalkKeys& keys, double heading, double 
   const double cosH = std::cos(heading), sinH = std::sin(heading);
   const double dx = rawDx * cosH + rawDz * sinH;
   const double dz = -rawDx * sinH + rawDz * cosH;
-  const double newX = w.position.x + dx * speed * dt;
-  const double newZ = w.position.z + dz * speed * dt;
+  const double along = speed * dt * climbScale(world, w, dx, dz);
+  const double newX = w.position.x + dx * along;
+  const double newZ = w.position.z + dz * along;
 
   const Cell p = w.at;
   auto levelAt = [&](int gx, int gz) -> std::optional<int> {

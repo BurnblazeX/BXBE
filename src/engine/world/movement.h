@@ -22,6 +22,14 @@ inline constexpr double kWalkSpeed = 4;    // m/s: the player, on foot and along
 inline constexpr double kRunSpeed = 8;     // m/s: the player sprinting, once up to speed (character.h)
 inline constexpr double kEnemySpeed = 5;   // m/s: an enemy wandering and in battle
 inline constexpr double kGroundJump = 0.4;  // metres: more than a slope moves in a frame
+// Speeds are along the ground, not across it: a step's horizontal part is cut
+// by the ground's grade along the way it goes (climbScale), so a climb or a
+// descent - a slope, stairs - is walked at the same speed as the flat (WebBXB
+// set it across, so a walker sped up on them). The grade is the mean over a
+// window round the walker, a BoxGrid cell: on steps of a cell it always spans
+// one riser, so stairs read their mean slope, not each step.
+inline constexpr double kGradeWindow = 0.5;  // metres
+inline constexpr double kMaxGrade = 3;       // past a wall's edge the ground jumps: no slower than this
 
 struct Walker {
   EntityId id = 0;
@@ -31,6 +39,7 @@ struct Walker {
   // followGround's easing over a jump in the ground (a tread, a slab's edge).
   bool grounded = false;
   double groundY = 0, groundLift = 0;
+  bool alongGround = true;  // speeds along the ground (climbScale); false: across it, as WebBXB (its golden replays)
 };
 
 struct WalkKeys {
@@ -43,6 +52,9 @@ Vec3 standPosition(const World& world, const Cell& at);
 // Onto the block its cell names, if there's one; off it, only if it's the occupant.
 void occupy(World& world, const Walker& w);
 void vacate(World& world, const Walker& w);
+
+// How much of a horizontal step along (dx, dz) to take: 1 / sqrt(1 + grade^2).
+double climbScale(const World& world, const Walker& w, double dx, double dz);
 
 // One frame along a path: `speed` m/s toward path.front(), turning to face
 // the way it walks as seen from the camera's heading. Reaching it, it snaps
