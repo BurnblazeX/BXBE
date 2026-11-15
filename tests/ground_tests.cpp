@@ -193,3 +193,44 @@ TEST_CASE("occupants: a tile is entered by one at a time") {
   CHECK(findPath(w, a, {12, 0, 8}, arena).empty());
   CHECK(pathDistance({0, 0, 0}, {2, -1, 3}) == 6);
 }
+
+TEST_CASE("a click lands on the first tile top its ray meets, past sides and covered blocks") {
+  World w;
+  Part stone;
+  stone.material = materialId("stone");
+  for (int x = -3; x <= 3; ++x) {
+    for (int z = -2; z <= 2; ++z) w.setBlock(x, 0, z, Block(stone));
+  }
+  w.setBlock(1, 1, 0, Block(stone));   // a block on the floor: stood on at y 1
+  w.setBlock(-2, 1, 0, Block(stone));  // covers (-2, 0, 0)
+  const Vec3 down{0, -1, 0};
+  CHECK(pickTile(w, {0.2, 10, 0.3}, down) == Cell{0, 0, 0});
+  CHECK(pickTile(w, {1.5, 10, 0}, down) == Cell{1, 1, 0});
+  CHECK(pickTile(w, {-3, 10, 0.1}, down) == Cell{-2, 1, 0});
+  CHECK(!pickTile(w, {9, 10, 0}, down));
+  // Slanted, from up and to one side, onto the middle of (-1, 0, 0).
+  const Vec3 back = Vec3{0.3, 0.9, 0.2}.normalized();
+  const Vec3 at{-1.4, 0.75, 0.1};
+  CHECK(pickTile(w, at + back * 20, back * -1) == Cell{-1, 0, 0});
+  // Into the block's side, low: through it, and over the floor's edge.
+  CHECK(!pickTile(w, {-3, 1.2, 0}, Vec3{1, -0.05, 0}.normalized()));
+  // Down at 45 degrees from the west: crossing the block's top height over
+  // its column, its top; crossing it short of the column, into its side and
+  // on under the floor's (covered) and its neighbour's tops - nothing.
+  CHECK(pickTile(w, {0.3, 3.0, 0}, Vec3{1, -1, 0}.normalized()) == Cell{1, 1, 0});
+  CHECK(!pickTile(w, {-0.3, 3.0, 0}, Vec3{1, -1, 0}.normalized()));
+}
+
+TEST_CASE("the hover border's outline lies on the tile's surface") {
+  World w;
+  Part stone;
+  stone.material = materialId("stone");
+  w.setBlock(0, 0, 0, Block(stone));
+  w.setBlock(2, 0, 0, Block(partFromRow(JsonValue::array({"stone", "slope", "E"}))));
+  for (double h : outlineHeights(w, {0, 0, 0}, 0.475)) CHECK(h == doctest::Approx(surfaceHeight(w, 0, 0, 0)));
+  // A slope: one side of the square higher than the other, its middle between.
+  const auto s = outlineHeights(w, {2, 0, 0}, 0.475);
+  CHECK(s[0] != doctest::Approx(s[2]));
+  CHECK(s[0] == doctest::Approx(s[6]));
+  CHECK(s[1] == doctest::Approx(surfaceHeight(w, 2, 0, 0)).epsilon(0.05));
+}

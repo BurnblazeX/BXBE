@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cmath>
 #include <numbers>
+#include <deque>
 #include <unordered_map>
 
 namespace bxbe {
@@ -65,6 +66,56 @@ bool isEnterable(const World& world, const Cell& c) {
   if (world.occupant(c.x, c.y, c.z)) return false;
   return bodyFits(world, c.x * kBlockMetres, surfaceHeight(world, c.x, c.y, c.z), c.z * kBlockMetres);
 }
+
+Reach Reach::flood(const World& world, const Cell& start, bool diagonals) {
+  Reach r;
+  r.world_ = &world;
+  r.loads_ = world.loads();
+  r.revision_ = world.blocks().revision();
+  r.diagonals_ = diagonals;
+  std::unordered_map<int64_t, bool> enterable;
+  auto canEnter = [&](const Cell& c) {
+    const int64_t k = pathKey(c.x, c.y, c.z);
+    auto it = enterable.find(k);
+    if (it == enterable.end()) it = enterable.emplace(k, isEnterable(world, c)).first;
+    return it->second;
+  };
+  auto canStepInto = [&](const Cell& from, int nx, int nz) {
+    const auto ny = stepLevel(world, from.x, from.y, from.z, nx, nz);
+    return ny && canEnter({nx, *ny, nz});
+  };
+  // findPath's steps, in its order of tests.
+  static constexpr int kDirs[8][2] = {{0, -1}, {0, 1}, {-1, 0}, {1, 0}, {-1, -1}, {1, -1}, {-1, 1}, {1, 1}};
+  std::deque<Cell> open{start};
+  r.tiles_.insert(pathKey(start.x, start.y, start.z));
+  while (!open.empty()) {
+    const Cell current = open.front();
+    open.pop_front();
+    for (int d = 0; d < (diagonals ? 8 : 4); ++d) {
+      const int dx = kDirs[d][0], dz = kDirs[d][1];
+      const auto ny = stepLevel(world, current.x, current.y, current.z, current.x + dx, current.z + dz);
+      if (!ny) continue;
+      const Cell next{current.x + dx, *ny, current.z + dz};
+      const int64_t key = pathKey(next.x, next.y, next.z);
+      if (r.tiles_.contains(key)) continue;
+      if (!canEnter(next)) continue;
+      if (!canCross(world, current, next)) continue;
+      if (d >= 4 && (!canStepInto(current, current.x + dx, current.z) || !canStepInto(current, current.x, current.z + dz))) {
+        continue;
+      }
+      r.tiles_.insert(key);
+      open.push_back(next);
+    }
+  }
+  return r;
+}
+
+bool Reach::covers(const World& world, const Cell& start, bool diagonals) const {
+  return world_ == &world && loads_ == world.loads() && revision_ == world.blocks().revision() &&
+         diagonals_ == diagonals && has(start);
+}
+
+bool Reach::has(const Cell& c) const { return tiles_.contains(pathKey(c.x, c.y, c.z)); }
 
 std::vector<Cell> findPath(const World& world, const Cell& start, const Cell& end, const PathOptions& options) {
   // A target nothing can stand on is never reached; without this the search

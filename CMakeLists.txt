@@ -54,6 +54,7 @@ add_library(bxbe_engine STATIC
   src/engine/console.cpp
   src/engine/module.cpp
   src/engine/devui.cpp
+  src/engine/perf.cpp
   src/engine/shaders.cpp
   src/engine/pipecache.cpp
   src/engine/framegraph.cpp
@@ -189,7 +190,8 @@ add_executable(bxbe_tests tests/main.cpp tests/tier_tests.cpp tests/store_tests.
                           tests/render_tests.cpp tests/control_tests.cpp tests/zone_tests.cpp tests/block_tests.cpp
                           tests/world_tests.cpp tests/ground_tests.cpp
                           tests/clock_tests.cpp tests/rng_tests.cpp tests/movement_tests.cpp
-                          tests/terrain_tests.cpp tests/boxlight_tests.cpp tests/art_tests.cpp)
+                          tests/terrain_tests.cpp tests/boxlight_tests.cpp tests/art_tests.cpp
+                          tests/perf_tests.cpp)
 target_link_libraries(bxbe_tests PRIVATE bxbe_engine doctest::doctest)
 target_compile_definitions(bxbe_tests PRIVATE BXBE_SOURCE_DIR="${CMAKE_SOURCE_DIR}")
 add_test(NAME bxbe_tests COMMAND bxbe_tests)

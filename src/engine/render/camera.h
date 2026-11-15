@@ -60,6 +60,9 @@ class CameraRig {
   Mat4 view() const { return lookAt(eye(), pivot); }
   Mat4 projection(double aspect) const;
   Mat4 viewProjection(double aspect) const { return projection(aspect) * view(); }
+  // The ray from the eye through a point of the picture (sx, sy from -1 to 1,
+  // left to right and bottom to top), unit length.
+  Vec3 rayThrough(double sx, double sy, double aspect) const;
 };
 
 }  // namespace bxbe

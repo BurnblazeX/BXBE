@@ -10,10 +10,11 @@
 // light's sky, the sun by N.L and the box light's shadow, both irradiance /
 // pi as three.js counts it.
 //
-// Three draws in one render pass: the solid and cut-out faces; the sprites
+// Four draws in one render pass: the solid and cut-out faces; the sprites
 // (camera-facing cards, render/sprites.h), cut out, lit by the box light at
-// their feet; then the translucent faces, blended, farthest first along the
-// camera's settled view (re-sorted when it turns).
+// their feet; the hover border (TileMarker), blended over the ground; then
+// the translucent faces, blended, farthest first along the camera's settled
+// view (re-sorted when it turns), so glass tints the border behind it.
 //
 // Sprites cast sun shadows through cards (WebBXB gpu/cards.js): each stands
 // upright at the sprite's feet turned to face the sun, showing the frame the
@@ -31,7 +32,9 @@
 #include <volk.h>
 #include <vma/vk_mem_alloc.h>
 
+#include <array>
 #include <cstdint>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -57,12 +60,23 @@ struct SpriteDraw {
 };
 inline constexpr int kMaxSpriteCards = 64;  // sprites casting shadows in a frame
 
+// The border round a tile (WebBXB render/markers.js): a square ribbon lying
+// on the tile's surface, unlit, blended, depth-tested; shaders/marker.slang.
+struct TileMarker {
+  Vec3 centre;                   // the tile's middle (y unused)
+  std::array<double, 8> heights{};  // the surface round it (ground.h outlineHeights)
+  double half = 0.7125;          // metres from the middle to the outer edge
+  Vec3 colour{0, 0.25, 1};       // linear
+  double alpha = 0.8;
+};
+
 // What a frame draws the terrain with.
 struct TerrainFrame {
   Mat4 viewProjection;
   Vec3 forward{0, -1, 0};  // the camera's settled view direction: the translucent faces' order
   double heading = 0;      // the camera's heading now: the sprites face it
   std::vector<SpriteDraw> sprites;
+  std::optional<TileMarker> marker;  // the hover border, when there is one
   Vec3 sunDir{0, 1, 0};  // toward the sun
   double sun = 1.2;       // the sun's light (WebBXB's DirectionalLight)
   double ambient = 0.6;   // the ambient's (its AmbientLight)
@@ -113,6 +127,7 @@ class TerrainPass {
   VkRenderPass renderPass_ = VK_NULL_HANDLE;
   VkPipelineLayout layout_ = VK_NULL_HANDLE;
   VkPipeline pipeline_ = VK_NULL_HANDLE, blendPipeline_ = VK_NULL_HANDLE, spritePipeline_ = VK_NULL_HANDLE;
+  VkPipeline markerPipeline_ = VK_NULL_HANDLE;
   // The art and the sprite sheets: what's drawn from, and what's uploaded.
   const TerrainArt* art_ = nullptr;
   const SpriteSet* sprites_ = nullptr;
@@ -130,6 +145,14 @@ class TerrainPass {
   VkImage light_ = VK_NULL_HANDLE;
   VmaAllocation lightMemory_ = VK_NULL_HANDLE;
   VkImageView lightView_ = VK_NULL_HANDLE;
+  // The sun's colour through glass, laid out as light_; a texel when the
+  // world has no glass.
+  VkImage tint_ = VK_NULL_HANDLE;
+  VmaAllocation tintMemory_ = VK_NULL_HANDLE;
+  VkImageView tintView_ = VK_NULL_HANDLE;
+  VkBuffer glassAtBuffer_ = VK_NULL_HANDLE, tintsBuffer_ = VK_NULL_HANDLE;
+  VmaAllocation glassAtMemory_ = VK_NULL_HANDLE, tintsMemory_ = VK_NULL_HANDLE;
+  bool glassy_ = false;
   VkBuffer blockBuffer_ = VK_NULL_HANDLE, cellBuffer_ = VK_NULL_HANDLE, skyBuffer_ = VK_NULL_HANDLE;
   VkBuffer brickBuffer_ = VK_NULL_HANDLE, gridBuffer_ = VK_NULL_HANDLE, solidBuffer_ = VK_NULL_HANDLE;
   VkBuffer cardBuffer_ = VK_NULL_HANDLE;  // the sprites' shadow cards, updated every frame

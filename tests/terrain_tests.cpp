@@ -223,3 +223,25 @@ TEST_CASE("the sun rises in the east and is gone at night") {
   CHECK(sunAboveHorizon(sunForHour(0)) == 0);
   CHECK(sunAboveHorizon(noon) == 1);
 }
+
+TEST_CASE("the camera's ray through the picture's middle meets the pivot") {
+  CameraRig rig;
+  rig.pivot = {3, 1, -2};
+  rig.turn(1);
+  rig.settle();
+  const Vec3 mid = rig.rayThrough(0, 0, 16.0 / 9);
+  const Vec3 to = (rig.pivot - rig.eye()).normalized();
+  CHECK(mid.x == doctest::Approx(to.x));
+  CHECK(mid.y == doctest::Approx(to.y));
+  CHECK(mid.z == doctest::Approx(to.z));
+  // The top of the picture looks further off (higher), its right to the camera's right.
+  const Vec3 top = rig.rayThrough(0, 1, 16.0 / 9);
+  CHECK(top.y > mid.y);
+  const Mat4 vp = rig.viewProjection(16.0 / 9);
+  const Vec3 p = rig.eye() + rig.rayThrough(0.5, -0.25, 16.0 / 9) * 10;
+  const double cx = vp.m[0][0] * p.x + vp.m[0][1] * p.y + vp.m[0][2] * p.z + vp.m[0][3];
+  const double cy = vp.m[1][0] * p.x + vp.m[1][1] * p.y + vp.m[1][2] * p.z + vp.m[1][3];
+  const double cw = vp.m[3][0] * p.x + vp.m[3][1] * p.y + vp.m[3][2] * p.z + vp.m[3][3];
+  CHECK(cx / cw == doctest::Approx(0.5).epsilon(1e-4));
+  CHECK(cy / cw == doctest::Approx(0.25).epsilon(1e-4));  // clip y points down
+}

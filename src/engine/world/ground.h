@@ -14,8 +14,10 @@
 // Slopes are stood on at their PLANE (what's drawn), not their baked steps:
 // a character climbs one smoothly. A step may rise or drop a Grid cell, a
 // third of a tile - a slab, a tread; more needs steps, a slope or a jump.
+#include <array>
 #include <optional>
 
+#include "engine/vec.h"
 #include "engine/world/world.h"
 
 namespace bxbe {
@@ -68,5 +70,16 @@ double groundHeightAt(const World& world, const Cell& at, double wx, double wz);
 std::optional<int> stepLevel(const World& world, int x, int y, int z, int nx, int nz);
 // The highest standable level in a column.
 std::optional<int> columnTop(const World& world, int x, int z);
+
+// The tile whose standing surface a ray (world metres, dir unit) meets
+// first: what a click lands on (WebBXB core/pickgrid.js pickTop). It goes on
+// past the sides of blocks, as WebBXB's does, and past blocks with no
+// headroom; nullopt when it meets none within maxMetres.
+std::optional<Cell> pickTile(const World& world, const Vec3& origin, const Vec3& dir, double maxMetres = 400);
+
+// The standing surface's height (world metres) round a square on the tile,
+// `half` of a block from its middle: the corners and the edges' middles,
+// from (-x, -z) toward +x and on round, so the hover border lies on slopes.
+std::array<double, 8> outlineHeights(const World& world, const Cell& tile, double half);
 
 }  // namespace bxbe

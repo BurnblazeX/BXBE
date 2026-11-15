@@ -9,5 +9,7 @@ terrain.frag terrain.slang      fsMain  fragment
 terrain.blend terrain.slang     fsBlend fragment
 sprite.vert  sprite.slang       vsMain  vertex
 sprite.frag  sprite.slang       fsMain  fragment
+marker.vert  marker.slang       vsMain  vertex
+marker.frag  marker.slang       fsMain  fragment
 boxlight.sky boxlight.slang  skyMain compute
 boxlight.sun boxlight.slang  sunMain compute

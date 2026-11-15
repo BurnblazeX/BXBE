@@ -4,6 +4,7 @@
 #include <cmath>
 #include <fstream>
 #include <numbers>
+#include <optional>
 
 #include "engine/render/sprites.h"
 #include "engine/render/textures.h"
@@ -64,6 +65,43 @@ TEST_CASE("terrain art: sides, tops and bottoms in one array, white first") {
   CHECK(art.problems.size() == 1);
   CHECK(art.layerFor(materialId("artTestUnknown"), 2) == 0);
   CHECK(loadTerrainArt(dir / "missing").layers == 1);
+  CHECK(!art.missingArt);
+}
+
+TEST_CASE("terrain art: the missing texture is layer 0, for no art and for files that can't be used") {
+  const auto dir = scratch("terrain_missing");
+  std::vector<uint8_t> checker(24 * 24 * 4, 0);
+  for (size_t i = 0; i < checker.size() / 4; ++i) {
+    checker[i * 4 + 0] = checker[i * 4 + 2] = (i % 2) ? 255 : 0;
+    checker[i * 4 + 3] = 255;
+  }
+  REQUIRE(writePng(dir / "missingTexture.png", checker.data(), 24, 24));
+  writeSolid(dir / "artTestGood.png", 24, 24, 255);
+  writeSolid(dir / "artTestGood_top.png", 48, 48, 255);  // bad: its top falls back
+  writeSolid(dir / "artTestWrong.png", 12, 12, 255);     // bad: the whole material falls back
+  {
+    std::ofstream junk(dir / "artTestJunk.png", std::ios::binary);
+    junk << "not a png";
+  }
+  const TerrainArt art = loadTerrainArt(dir);
+  CHECK(art.missingArt);
+  CHECK(art.layers == 2);  // the missing texture, artTestGood
+  CHECK(std::equal(checker.begin(), checker.end(), art.rgba.begin()));
+  const MaterialId good = materialId("artTestGood");
+  CHECK(art.layerFor(good, 0) == 1);
+  CHECK(art.layerFor(good, 2) == 0);
+  CHECK(art.layerFor(good, 3) == 1);
+  CHECK(art.layerFor(materialId("artTestWrong"), 0) == 0);
+  CHECK(art.layerFor(materialId("artTestJunk"), 1) == 0);
+  CHECK(art.layerFor(materialId("artTestNoArt"), 2) == 0);
+  CHECK(art.problems.size() == 3);
+  // Not a material of its own.
+  CHECK(art.of(materialId("missingTexture")).side == 0);
+  // A bad missing texture: layer 0 stays white.
+  writeSolid(dir / "missingTexture.png", 8, 8, 255);
+  const TerrainArt white = loadTerrainArt(dir);
+  CHECK(!white.missingArt);
+  CHECK(white.rgba[0] == 255);
 }
 
 TEST_CASE("see-through art hides nothing behind it") {
@@ -188,4 +226,88 @@ TEST_CASE("animation frames loop at their rate; LPC's walk skips its standing fr
   CHECK(facingToward(1, -1, kFaceS) == kFaceN);
   CHECK(facingToward(1, -1, kFaceE) == kFaceE);
   CHECK(facingToward(0.2, 1, kFaceE) == kFaceS);
+}
+
+TEST_CASE("a clicked tile is walked to, facing the way; a key drops the path") {
+  World w;
+  w.load(unpackZone(golden::bytes(golden::dir() / "test_area.raw")), "test_area");
+  const Spawn* start = w.spawn();
+  REQUIRE(start);
+  Character c;
+  spawnCharacter(w, c, {start->at[0], start->at[1], start->at[2]}, 7);
+  std::optional<Cell> target;
+  for (const auto& [dx, dz] : {std::pair{4, 0}, std::pair{-4, 0}, std::pair{0, 4}, std::pair{0, -4}, std::pair{3, 3}}) {
+    const auto y = columnTop(w, c.walker.at.x + dx, c.walker.at.z + dz);
+    if (y && walkTo(w, c, {c.walker.at.x + dx, *y, c.walker.at.z + dz})) {
+      target = Cell{c.walker.at.x + dx, *y, c.walker.at.z + dz};
+      break;
+    }
+  }
+  REQUIRE(target);
+  const int far = std::max(std::abs(target->x - c.walker.at.x), std::abs(target->z - c.walker.at.z));
+  int frames = 0;
+  while (!c.path.empty() && frames < 600) {
+    updateCharacter(w, c, {}, 0, 1.0 / 60);
+    ++frames;
+    if (frames == 2) CHECK(c.moving);
+  }
+  CHECK(c.walker.at == *target);
+  CHECK(frames < far * 30);  // 8 m/s: a tile in 11 frames, diagonals 16
+  updateCharacter(w, c, {}, 0, 1.0 / 60);
+  CHECK(!c.moving);
+  // Back again, and a key mid-way stops it.
+  REQUIRE(walkTo(w, c, {start->at[0], start->at[1], start->at[2]}));
+  updateCharacter(w, c, {}, 0, 1.0 / 60);
+  updateCharacter(w, c, {false, false, true, false}, 0, 1.0 / 60);
+  CHECK(c.path.empty());
+  CHECK(c.facing == kFaceS);
+  CHECK(!walkTo(w, c, c.walker.at));  // no path to where it stands
+}
+
+TEST_CASE("where clicks can reach agrees with the search, and a tile outside it isn't searched") {
+  World w;
+  w.load(unpackZone(golden::bytes(golden::dir() / "test_area.raw")), "test_area");
+  const Spawn* start = w.spawn();
+  REQUIRE(start);
+  const Cell from{start->at[0], start->at[1], start->at[2]};
+  Character c;
+  spawnCharacter(w, c, from, 7);
+  const Reach reach = Reach::flood(w, from, true);
+  CHECK(reach.has(from));
+  CHECK(reach.covers(w, from, true));
+  CHECK(!reach.covers(w, from, false));
+  int inside = 0, outside = 0;
+  for (int dx = -12; dx <= 12; ++dx) {
+    for (int dz = -12; dz <= 12; ++dz) {
+      for (int y = from.y - 3; y <= from.y + 3; ++y) {
+        const Cell t{from.x + dx, y, from.z + dz};
+        if (t == from || !isStandable(w, t.x, t.y, t.z)) continue;
+        const bool found = !findPath(w, from, t, {.diagonals = true}).empty();
+        CHECK_MESSAGE(found == reach.has(t), t.x, " ", t.y, " ", t.z);
+        (found ? inside : outside)++;
+      }
+    }
+  }
+  CHECK(inside > 0);
+  // A tile walled off from the rest: turned down, the old path kept.
+  World island;
+  Part stone;
+  stone.material = materialId("stone");
+  for (int x = 0; x < 6; ++x) {
+    for (int z = 0; z < 3; ++z) island.setBlock(x, 0, z, Block(stone));
+  }
+  for (int y = 1; y <= 2; ++y) {
+    for (int z = 0; z < 3; ++z) island.setBlock(3, y, z, Block(stone));  // a wall two blocks high
+  }
+  Character d;
+  spawnCharacter(island, d, {0, 0, 1}, 8);
+  CHECK(walkTo(island, d, {2, 0, 1}));
+  CHECK(!walkTo(island, d, {5, 0, 1}));
+  CHECK(d.path.back() == Cell{2, 0, 1});
+  CHECK(!d.reach.has({5, 0, 1}));
+  // The wall gone: the flood is made again.
+  for (int y = 1; y <= 2; ++y) {
+    for (int z = 0; z < 3; ++z) island.eraseBlock(3, y, z);
+  }
+  CHECK(walkTo(island, d, {5, 0, 1}));
 }

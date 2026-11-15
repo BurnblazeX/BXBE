@@ -75,6 +75,9 @@ class FrameGraph {
   };
   // Each pass that ran, then "gpu" for the frame, averaged over half a second.
   const std::vector<Timing>& timings() const { return timings_; }
+  // The GPU's time for the last frame read back, and how many have been (the perf graph's line).
+  double lastGpuMs() const { return lastGpuMs_; }
+  uint64_t gpuFramesRead() const { return gpuFramesRead_; }
   bool hasTimers() const { return !queries_.empty(); }
 
  private:
@@ -122,6 +125,8 @@ class FrameGraph {
   std::vector<std::string> order_;  // pass names as they last ran
   uint64_t sumsStartMs_ = 0;
   std::vector<Timing> timings_;
+  double lastGpuMs_ = 0;
+  uint64_t gpuFramesRead_ = 0;
   tracy::VkCtx* tracy_ = nullptr;
 };
 

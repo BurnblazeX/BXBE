@@ -6,6 +6,7 @@
 #include <limits>
 #include <numbers>
 
+#include "engine/render/textures.h"
 #include "engine/world/ground.h"
 #include "engine/world/world.h"
 
@@ -33,9 +34,56 @@ const Part* partAt(const World& world, double wx, double wy, double wz) {
 void setBit(uint32_t* words, int bit) { words[bit >> 5] |= 1u << (bit & 31); }
 bool getBit(const uint32_t* words, int bit) { return (words[bit >> 5] >> (bit & 31)) & 1; }
 
+double srgbToLinear(uint8_t c) {
+  const double v = c / 255.0;
+  return v <= 0.04045 ? v / 12.92 : std::pow((v + 0.055) / 1.055, 2.4);
+}
+
+uint32_t packTint(const Vec3& t) {
+  const auto q = [](double v) { return static_cast<uint32_t>(std::clamp(jsRound(v * 255), 0, 255)); };
+  return q(t.x) | (q(t.y) << 8) | (q(t.z) << 16) | kGlassFlag;
+}
+Vec3 unpackTint(uint32_t v) { return {(v & 255) / 255.0, ((v >> 8) & 255) / 255.0, ((v >> 16) & 255) / 255.0}; }
+
+Vec3 times(const Vec3& a, const Vec3& b) { return {a.x * b.x, a.y * b.y, a.z * b.z}; }
+
+// Whether a glass block's face is crossed along x (WebBXB crossedAlongX): a
+// pane facing east or west, or a whole block in a wall that runs along z.
+bool crossedAlongX(const World& world, const Block& block, int x, int y, int z) {
+  for (const Part& p : block.view()) {
+    if (p.shape == Shape::Pane) return p.facing == Facing::E || p.facing == Facing::W || p.facing == Facing::None;
+  }
+  const auto has = [&](int dx, int dz) { return world.block(x + dx, y, z + dz) != nullptr; };
+  return !(has(1, 0) || has(-1, 0)) && (has(0, 1) || has(0, -1));
+}
+
 }  // namespace
 
 double BoxRegion::cellMetres() const { return kBlockMetres / n; }
+
+Vec3 glassCellTint(const uint8_t* rgba, int n, int i, int j, int k, bool alongX) {
+  const int col = alongX ? k : i, row = n - 1 - j;
+  const int x0 = col * kTextureTexels / n, x1 = ((col + 1) * kTextureTexels + n - 1) / n;
+  const int y0 = row * kTextureTexels / n, y1 = ((row + 1) * kTextureTexels + n - 1) / n;
+  Vec3 sum{};
+  int count = 0;
+  for (int y = y0; y < y1; ++y) {
+    for (int x = x0; x < x1; ++x, ++count) {
+      const uint8_t* t = rgba + (static_cast<size_t>(y) * kTextureTexels + x) * 4;
+      const double a = t[3] / 255.0;
+      sum += Vec3{1 - a + a * srgbToLinear(t[0]), 1 - a + a * srgbToLinear(t[1]), 1 - a + a * srgbToLinear(t[2])};
+    }
+  }
+  return count ? sum * (1.0 / count) : Vec3{1, 1, 1};
+}
+
+Vec3 boxTint(const BoxRegion& region, const BoxMasks& masks, int x, int y, int z) {
+  const int n = region.n, bx = x / n, by = y / n, bz = z / n;
+  const uint32_t at = masks.glassAt.empty() ? 0 : masks.glassAt[region.block(bx, by, bz)];
+  if (!at) return {1, 1, 1};
+  const uint32_t v = masks.tints[at + cellBit(n, x - bx * n, y - by * n, z - bz * n)];
+  return v & kGlassFlag ? unpackTint(v) : Vec3{1, 1, 1};
+}
 
 Vec3 skyDir(int k) {
   if (k == 0) return {0, 1, 0};
@@ -76,11 +124,13 @@ BoxRegion boxLightRegion(const World& world, int n) {
   return r;
 }
 
-BoxMasks buildBoxMasks(const BoxRegion& region, const World& world) {
+BoxMasks buildBoxMasks(const BoxRegion& region, const World& world, const TerrainArt* art) {
   const int nx = region.size[0], ny = region.size[1], n = region.n, w = region.words();
   BoxMasks m;
   m.solid.assign(static_cast<size_t>(region.blocks()) * w, 0);
   m.glass.assign(m.solid.size(), 0);
+  m.glassAt.assign(region.blocks(), 0);
+  m.tints.assign(1, 0);
   // Cell centres sit at (2i + 1 - n) / 2n of a block from the block's.
   std::vector<double> at(n);
   for (int i = 0; i < n; ++i) at[i] = static_cast<double>(2 * i + 1 - n) / (2 * n);
@@ -101,6 +151,8 @@ BoxMasks buildBoxMasks(const BoxRegion& region, const World& world) {
         bool slope = false;
         for (const Part& p : block.view()) slope = slope || isSlope(p);
         const double lift = slope ? region.cellMetres() / 2 - 1e-4 : 0;
+        const int blockAt = region.block(l[0], l[1], l[2]);
+        bool alongX = false, alongKnown = false;
         for (int k = 0; k < n; ++k) {
           for (int j = 0; j < n; ++j) {
             for (int i = 0; i < n; ++i) {
@@ -112,6 +164,19 @@ BoxMasks buildBoxMasks(const BoxRegion& region, const World& world) {
               const MaterialId id = part ? part->material : block.first().material;
               const bool passes = isGlassMaterial(id) || isTranslucentMaterial(id);
               setBit(passes ? glass : solid, cellBit(n, i, j, k));
+              if (!passes) continue;
+              if (!m.glassAt[blockAt]) {
+                m.glassAt[blockAt] = static_cast<uint32_t>(m.tints.size());
+                m.tints.resize(m.tints.size() + n * n * n, 0);
+              }
+              if (!alongKnown) alongX = crossedAlongX(world, block, x, y, z), alongKnown = true;
+              // Glass with no art (layer 0, white or the missing texture) lets the sun through untinted.
+              const uint16_t layer = art ? art->layerFor(id, 0) : 0;
+              const Vec3 tint = layer ? glassCellTint(&art->rgba[static_cast<size_t>(layer) * kTextureTexels *
+                                                                 kTextureTexels * 4],
+                                                      n, i, j, k, alongX)
+                                      : Vec3{1, 1, 1};
+              m.tints[m.glassAt[blockAt] + cellBit(n, i, j, k)] = packTint(tint);
             }
           }
         }
@@ -197,8 +262,8 @@ BoxBricks buildBoxBricks(const BoxRegion& region, const BoxCells& cells) {
   return b;
 }
 
-double boxRay(const BoxRegion& region, const BoxMasks& masks, const std::array<int, 3>& c, const Vec3& dir,
-              double maxT, int top) {
+Vec3 boxRay(const BoxRegion& region, const BoxMasks& masks, const std::array<int, 3>& c, const Vec3& dir,
+            double maxT, int top) {
   int x = c[0], y = c[1], z = c[2];
   const double v[3] = {dir.x, dir.y, dir.z};
   int s[3];
@@ -210,6 +275,9 @@ double boxRay(const BoxRegion& region, const BoxMasks& masks, const std::array<i
   }
   const auto& d = region.dims;
   const int steps = d[0] + d[1] + d[2] + 3;
+  // Starting in glass (a cell behind a pane): through it already.
+  bool inGlass = boxKind(region, masks, x, y, z) == 2;
+  Vec3 light = inGlass ? boxTint(region, masks, x, y, z) : Vec3{1, 1, 1};
   for (int i = 0; i < steps; ++i) {
     double t;
     if (tm[0] <= tm[1] && tm[0] <= tm[2]) {
@@ -221,9 +289,12 @@ double boxRay(const BoxRegion& region, const BoxMasks& masks, const std::array<i
     }
     if (t >= maxT || y >= top) break;
     if (x < 0 || y < 0 || z < 0 || x >= d[0] || y >= d[1] || z >= d[2]) break;
-    if (boxKind(region, masks, x, y, z) == 1) return 0;
+    const int kind = boxKind(region, masks, x, y, z);
+    if (kind == 1) return {};
+    if (kind == 2 && !inGlass) light = times(light, boxTint(region, masks, x, y, z));
+    inGlass = kind == 2;
   }
-  return 1;
+  return light;
 }
 
 std::vector<uint32_t> blockSolidBits(const BoxRegion& region, const BoxMasks& masks) {
@@ -231,7 +302,7 @@ std::vector<uint32_t> blockSolidBits(const BoxRegion& region, const BoxMasks& ma
   std::vector<uint32_t> bits((region.blocks() + 31) / 32, 0);
   for (int b = 0; b < region.blocks(); ++b) {
     for (int i = 0; i < w; ++i) {
-      if (masks.solid[static_cast<size_t>(b) * w + i]) {
+      if (masks.solid[static_cast<size_t>(b) * w + i] | masks.glass[static_cast<size_t>(b) * w + i]) {
         bits[b >> 5] |= 1u << (b & 31);
         break;
       }
@@ -240,8 +311,8 @@ std::vector<uint32_t> blockSolidBits(const BoxRegion& region, const BoxMasks& ma
   return bits;
 }
 
-double boxRaySkipping(const BoxRegion& region, const BoxMasks& masks, const std::vector<uint32_t>& solidBlocks,
-                      const std::array<int, 3>& c, const Vec3& dir, double maxT, int top) {
+Vec3 boxRaySkipping(const BoxRegion& region, const BoxMasks& masks, const std::vector<uint32_t>& solidBlocks,
+                    const std::array<int, 3>& c, const Vec3& dir, double maxT, int top) {
   const int n = region.n;
   int p[3] = {c[0], c[1], c[2]};
   const double v[3] = {dir.x, dir.y, dir.z};
@@ -254,6 +325,8 @@ double boxRaySkipping(const BoxRegion& region, const BoxMasks& masks, const std:
   }
   const auto& d = region.dims;
   const int steps = d[0] + d[1] + d[2] + 3;
+  bool inGlass = boxKind(region, masks, p[0], p[1], p[2]) == 2;
+  Vec3 light = inGlass ? boxTint(region, masks, p[0], p[1], p[2]) : Vec3{1, 1, 1};
   for (int i = 0; i < steps; ++i) {
     double t;
     const int b[3] = {p[0] / n, p[1] / n, p[2] / n};
@@ -289,28 +362,34 @@ double boxRaySkipping(const BoxRegion& region, const BoxMasks& masks, const std:
     }
     if (t >= maxT || p[1] >= top) break;
     if (p[0] < 0 || p[1] < 0 || p[2] < 0 || p[0] >= d[0] || p[1] >= d[1] || p[2] >= d[2]) break;
-    if (boxKind(region, masks, p[0], p[1], p[2]) == 1) return 0;
+    const int kind = boxKind(region, masks, p[0], p[1], p[2]);
+    if (kind == 1) return {};
+    if (kind == 2 && !inGlass) light = times(light, boxTint(region, masks, p[0], p[1], p[2]));
+    inGlass = kind == 2;
   }
-  return 1;
+  return light;
 }
 
-double boxSun(const BoxRegion& region, const BoxMasks& masks, int top, const std::array<int, 3>& c, const Vec3& sunDir) {
-  if (sunDir.y <= 0) return 0;
+Vec3 boxSun(const BoxRegion& region, const BoxMasks& masks, int top, const std::array<int, 3>& c, const Vec3& sunDir) {
+  if (sunDir.y <= 0) return {};
   return boxRay(region, masks, c, sunDir, std::numeric_limits<double>::infinity(), top);
 }
 
 double boxSky(const BoxRegion& region, const BoxMasks& masks, int top, const std::array<int, 3>& c) {
   const double reach = kSkyReachMetres / region.cellMetres();
   double sum = 0;
-  for (int k = 0; k < kSkyRays; ++k) sum += boxRay(region, masks, c, skyDir(k), reach, top);
+  for (int k = 0; k < kSkyRays; ++k) {
+    const Vec3 t = boxRay(region, masks, c, skyDir(k), reach, top);
+    sum += (t.x + t.y + t.z) / 3;
+  }
   return sum / kSkyRays;
 }
 
-BoxLightBuild buildBoxLight(const World& world, int n) {
+BoxLightBuild buildBoxLight(const World& world, int n, const TerrainArt* art) {
   const auto t0 = std::chrono::steady_clock::now();
   BoxLightBuild b;
   b.region = boxLightRegion(world, n);
-  b.masks = buildBoxMasks(b.region, world);
+  b.masks = buildBoxMasks(b.region, world, art);
   b.cells = buildBoxCells(b.region, b.masks);
   b.bricks = buildBoxBricks(b.region, b.cells);
   b.ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();

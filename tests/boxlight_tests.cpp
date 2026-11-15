@@ -5,6 +5,7 @@
 #include <string>
 
 #include "engine/render/boxlight.h"
+#include "engine/render/textures.h"
 #include "engine/world/ground.h"
 #include "engine/world/world.h"
 #include "engine/world/zone.h"
@@ -83,7 +84,7 @@ TEST_CASE("the box light is as WebBXB lights it (3 cells a block)") {
         const char h = hex[i / 4];
         const int nibble = h <= '9' ? h - '0' : h - 'a' + 10;
         const bool want = (nibble >> (i % 4)) & 1;
-        wrongSun += (boxSun(b.region, b.masks, b.cells.top, unpackCell(b.cells.cells[i]), dir) > 0) != want;
+        wrongSun += (boxSun(b.region, b.masks, b.cells.top, unpackCell(b.cells.cells[i]), dir).x > 0) != want;
       }
       CAPTURE(s);
       CHECK(wrongSun == 0);
@@ -163,4 +164,58 @@ TEST_CASE("an empty world's region is a block of air round the origin") {
   CHECK(r.size == std::array<int, 3>{3, 3, 3});
   CHECK(r.dims == std::array<int, 3>{9, 9, 9});
   CHECK(buildBoxCells(r, buildBoxMasks(r, w)).cells.empty());
+}
+
+TEST_CASE("glass tints the light through it, a clear texel not at all") {
+  World w;
+  Part stone;
+  stone.material = materialId("stone");
+  Part glass;
+  glass.material = materialId("stainedGlass");
+  for (int x = -2; x <= 2; ++x) {
+    for (int z = -2; z <= 2; ++z) w.setBlock(x, 0, z, Block(stone));
+  }
+  w.setBlock(0, 2, 0, Block(glass));
+  // The glass's side: its left half opaque red, its right half clear.
+  TerrainArt art;
+  art.layers = 2;
+  art.rgba.assign(2u * kTextureTexels * kTextureTexels * 4, 255);
+  for (int y = 0; y < kTextureTexels; ++y) {
+    for (int x = 0; x < kTextureTexels; ++x) {
+      uint8_t* t = &art.rgba[(static_cast<size_t>(kTextureTexels + y) * kTextureTexels + x) * 4];
+      t[1] = t[2] = 0;
+      if (x >= kTextureTexels / 2) t[3] = 0;
+    }
+  }
+  art.materials.resize(glass.material + 1);
+  art.materials[glass.material] = {1, 1, 1, Look::Translucent};
+  const BoxLightBuild b = buildBoxLight(w, 6, &art);
+  REQUIRE(b.masks.hasGlass());
+  const int n = b.region.n;
+  // A cell on the floor's top (block y 1, its bottom cell) under the glass.
+  const auto under = [&](int i) {
+    return std::array<int, 3>{i - n / 2 - b.region.box0[0], n - n / 2 - b.region.box0[1], -b.region.box0[2]};
+  };
+  const Vec3 down{0, 1, 0};
+  const Vec3 red = boxSun(b.region, b.masks, b.cells.top, under(1), down);
+  CHECK(red.x == doctest::Approx(1));
+  CHECK(red.y == doctest::Approx(0));
+  CHECK(boxSun(b.region, b.masks, b.cells.top, under(4), down) == Vec3{1, 1, 1});
+  // Beside the glass: unlit by it, so white.
+  CHECK(boxSun(b.region, b.masks, b.cells.top, under(1 + n), down) == Vec3{1, 1, 1});
+  // Untextured glass is white, and the sky through red loses two thirds.
+  const BoxLightBuild white = buildBoxLight(w, 6);
+  CHECK(boxSun(white.region, white.masks, white.cells.top, under(1), down) == Vec3{1, 1, 1});
+  CHECK(boxSky(b.region, b.masks, b.cells.top, under(1)) < boxSky(white.region, white.masks, white.cells.top, under(1)));
+  // The skipping walk steps through glass, as the plain one does.
+  const auto bits = blockSolidBits(b.region, b.masks);
+  size_t differ = 0;
+  for (size_t i = 0; i < b.cells.cells.size(); ++i) {
+    for (const Vec3& d : {down, Vec3{0.3, 0.9, 0.316}, Vec3{-0.5, 0.6, 0.6245}}) {
+      const auto c = unpackCell(b.cells.cells[i]);
+      differ += boxRay(b.region, b.masks, c, d, 1e300, b.cells.top) !=
+                boxRaySkipping(b.region, b.masks, bits, c, d, 1e300, b.cells.top);
+    }
+  }
+  CHECK(differ == 0);
 }

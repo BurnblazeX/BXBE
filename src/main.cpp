@@ -28,6 +28,7 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <tuple>
 #include <vector>
 
 #include <tracy/Tracy.hpp>
@@ -41,6 +42,7 @@
 #include "engine/log.h"
 #include "engine/module.h"
 #include "engine/offscreen.h"
+#include "engine/perf.h"
 #include "engine/renderdoc.h"
 #include "engine/renderer.h"
 #include "engine/render/camera.h"
@@ -167,12 +169,13 @@ std::string joined(const std::vector<std::string>& words) {
   return out;
 }
 
-// The perf overlay, as a module: off means no overlay.
+// The version label, bottom right, as a module: off means none (perf_graph
+// has the rest: fps, the device and tier, the GPU's passes).
 class OverlayModule : public Module {
  public:
   std::string_view name() const override { return "overlay"; }
-  std::string_view help() const override { return "the perf overlay: fps, frame time, device and tier"; }
-  std::string_view fallback() const override { return "no overlay"; }
+  std::string_view help() const override { return "the version label, bottom right"; }
+  std::string_view fallback() const override { return "no label"; }
 #ifdef NDEBUG
   bool onByDefault() const override { return false; }
 #else
@@ -311,6 +314,21 @@ int run(const Args& args, const Store& store) {
                      });
   ModuleRegistry modules(cvars);
   modules.add(std::make_unique<OverlayModule>());
+  // The frame time graph (engine/perf.h, WebBXB tools/perf.js): sampled every
+  // frame, shown with perf_graph; `perf` prints the window's numbers (headless too).
+  PerfGraph perfGraph;
+  Cvar& perfGraphOn = cvars.addBool("perf_graph", kDevBuild,
+                                    "the perf panel, top right: the frame time graph, device, tier and GPU passes");
+  console.addCommand("perf", "perf [0|1|stats]",
+                     "toggles the perf panel (or sets it); stats prints the last 3 s: fps, the CPU's sections, the wait, the GPU",
+                     [&](const CommandArgs& a, CommandOutput& out) {
+                       if (a.size() == 2 && a[1] == "stats") return out.print(perfGraph.report());
+                       if (a.size() > 2 || (a.size() == 2 && a[1] != "0" && a[1] != "1")) {
+                         return out.fail("usage: perf [0|1|stats]");
+                       }
+                       perfGraphOn.set(a.size() == 2 ? a[1] : (perfGraphOn.getBool() ? "0" : "1"));
+                       out.print(perfGraphOn.getBool() ? "perf panel on" : "perf panel off");
+                     });
   DevUi devui;
   Renderer renderer(modules, [&devui](VkCommandBuffer cmd, const PassContext&) { devui.render(cmd); });
   Cvar& shaderWatch =
@@ -382,7 +400,8 @@ int run(const Args& args, const Store& store) {
                        } else if (a.size() != 1) {
                          return out.fail("usage: textures [reload]");
                        }
-                       out.print(std::format("{} layers from {}", art.layers - 1, terrainDir.string()));
+                       out.print(std::format("{} layers from {}; no art shows {}", art.layers - 1, terrainDir.string(),
+                                             art.missingArt ? std::string(kMissingTexture) + ".png" : "white"));
                        for (size_t id = 0; id < art.materials.size(); ++id) {
                          const MaterialArt& m = art.materials[id];
                          if (!m.side) continue;
@@ -531,6 +550,87 @@ int run(const Args& args, const Store& store) {
     return {static_cast<uint32_t>(w), static_cast<uint32_t>(h)};
   };
   if (auto [w, h] = targetSize(); !stack.build(choice.tier, w, h)) return 1;
+
+  // Click to move (WebBXB game/input.js clickToMove): the left button walks
+  // the player to the tile under the pointer; held, it paths again whenever
+  // the pointer is over another tile. A tile it found no way to from here
+  // isn't searched again until one of them changes. sx, sy: the point of the
+  // picture, 0..1 from its top left.
+  std::optional<Cell> clickedTile;
+  std::optional<std::pair<Cell, Cell>> failedClick;
+  bool mouseHeld = false;
+  // The hover border (WebBXB render/markers.js): blue on the tile under the
+  // pointer while clicks walk the player; yellow with a short pop (a quarter
+  // of a second) on a tile just clicked to walk to. `hover` points it for tests.
+  std::optional<std::pair<double, double>> hoverPoint;  // `hover`'s, until the mouse moves
+  double pop = 0;  // 1 on a click, down to 0
+  Cell popTile{};
+  auto pickAt = [&](double sx, double sy) -> std::optional<Cell> {
+    const auto [w, h] = targetSize();
+    const Vec3 dir = rig.rayThrough(sx * 2 - 1, 1 - sy * 2, h ? static_cast<double>(w) / h : 1.0);
+    return pickTile(world, rig.eye(), dir);
+  };
+  auto clickAt = [&](double sx, double sy) -> std::optional<Cell> {
+    const std::optional<Cell> tile = pickAt(sx, sy);
+    if (!tile || !hasPlayer || freeCam) return tile;
+    if (tile == clickedTile && !player.path.empty()) return tile;  // still walking there
+    const std::pair<Cell, Cell> attempt{player.walker.at, *tile};
+    if (failedClick == attempt) return tile;
+    if (walkTo(world, player, *tile)) {
+      if (tile != clickedTile || pop <= 0) {
+        pop = 1;
+        popTile = *tile;
+      }
+      clickedTile = tile;
+      failedClick.reset();
+    } else {
+      failedClick = attempt;
+    }
+    return tile;
+  };
+  console.addCommand("click", "click <x> <y>", "a left click at that pixel of the picture: walks the player to the tile there",
+                     [&](const CommandArgs& a, CommandOutput& out) {
+                       const auto [w, h] = targetSize();
+                       double px = 0, py = 0;
+                       const auto num = [](const std::string& t, double* r) {
+                         const auto res = std::from_chars(t.data(), t.data() + t.size(), *r);
+                         return res.ec == std::errc{} && res.ptr == t.data() + t.size();
+                       };
+                       if (a.size() != 3 || !num(a[1], &px) || !num(a[2], &py) || w == 0 || h == 0) {
+                         return out.fail("usage: click <x> <y> (pixels of the picture)");
+                       }
+                       const std::optional<Cell> tile = clickAt((px + 0.5) / w, (py + 0.5) / h);
+                       if (!tile) return out.fail("nothing to stand on there");
+                       if (!hasPlayer || freeCam) {
+                         return out.print(std::format("tile {} {} {} (no player to walk)", tile->x, tile->y, tile->z));
+                       }
+                       const std::string what = *tile == player.walker.at ? std::string("where it stands")
+                                                : player.path.empty() || player.path.back() != *tile
+                                                    ? std::string("no way there")
+                                                    : std::format("a path of {}", player.path.size());
+                       out.print(std::format("tile {} {} {}: {}", tile->x, tile->y, tile->z, what));
+                     });
+
+  console.addCommand("hover", "hover <x> <y> | hover off",
+                     "points the hover border at that pixel of the picture, as the mouse would (tests); moving the mouse ends it",
+                     [&](const CommandArgs& a, CommandOutput& out) {
+                       const auto [w, h] = targetSize();
+                       if (a.size() == 2 && a[1] == "off") {
+                         hoverPoint.reset();
+                         return;
+                       }
+                       double px = 0, py = 0;
+                       const auto num = [](const std::string& t, double* r) {
+                         const auto res = std::from_chars(t.data(), t.data() + t.size(), *r);
+                         return res.ec == std::errc{} && res.ptr == t.data() + t.size();
+                       };
+                       if (a.size() != 3 || !num(a[1], &px) || !num(a[2], &py) || w == 0 || h == 0) {
+                         return out.fail("usage: hover <x> <y> (pixels of the picture) | hover off");
+                       }
+                       hoverPoint = {(px + 0.5) / w, (py + 0.5) / h};
+                       const std::optional<Cell> tile = pickAt(hoverPoint->first, hoverPoint->second);
+                       out.print(tile ? std::format("tile {} {} {}", tile->x, tile->y, tile->z) : "nothing to stand on there");
+                     });
 
   bool running = true;
   console.addCommand("quit", "quit", "exits", [&](const CommandArgs&, CommandOutput&) { running = false; });
@@ -746,13 +846,22 @@ int run(const Args& args, const Store& store) {
   bool minimised = false, stale = false;
   int exitCode = 0;
   const double ticksPerSecond = static_cast<double>(SDL_GetPerformanceFrequency());
-  Uint64 statsStart = SDL_GetPerformanceCounter();
-  int statsFrames = 0;
-  OverlayInfo overlay{VERSION, caps.name, "", 0.0, 0.0, {}};
+  PerfGraphInfo perfInfo;
+  perfInfo.device = caps.name;
 
   Uint64 lastFrame = SDL_GetPerformanceCounter();
+  Uint64 lastFrameEnd = lastFrame;
+  uint64_t gpuFramesSeen = 0;
   while (running && (args.frames < 0 || drawn < args.frames)) {
     ZoneScopedN("frame");
+    // The perf graph's sections: each lap() adds the time since the last to one.
+    std::array<double, PerfGraph::kSections> sectionMs{};
+    Uint64 lapAt = SDL_GetPerformanceCounter();
+    auto lap = [&](PerfGraph::Section section) {
+      const Uint64 t = SDL_GetPerformanceCounter();
+      sectionMs[section] += 1000.0 * static_cast<double>(t - lapAt) / ticksPerSecond;
+      lapAt = t;
+    };
     control.poll(console);
     if (runningTrace) {
       int code = -1;
@@ -786,6 +895,18 @@ int run(const Args& args, const Store& store) {
       if (windowed && devui.processEvent(e)) continue;
       switch (e.type) {
         case SDL_EVENT_QUIT: running = false; break;
+        case SDL_EVENT_MOUSE_BUTTON_DOWN:
+          if (e.button.button == SDL_BUTTON_LEFT && !devui.wantsMouse()) {
+            mouseHeld = true;
+            int ww = 0, wh = 0;
+            SDL_GetWindowSize(window, &ww, &wh);
+            if (ww > 0 && wh > 0) clickAt(e.button.x / ww, e.button.y / wh);
+          }
+          break;
+        case SDL_EVENT_MOUSE_BUTTON_UP:
+          if (e.button.button == SDL_BUTTON_LEFT) mouseHeld = false;
+          break;
+        case SDL_EVENT_MOUSE_MOTION: hoverPoint.reset(); break;
         case SDL_EVENT_KEY_DOWN:
           // Q/E turn the camera a quarter (as WebBXB's do).
           if (!e.key.repeat && e.key.scancode == SDL_SCANCODE_Q) rig.turn(1);
@@ -836,24 +957,27 @@ int run(const Args& args, const Store& store) {
     const double frameSeconds = windowed ? static_cast<double>(now - lastFrame) / ticksPerSecond : kTickSeconds;
     ticks.advance(frameSeconds * timeScale.getFloat());
     lastFrame = now;
-    ++statsFrames;
-    if (now - statsStart >= static_cast<Uint64>(ticksPerSecond / 2)) {
-      const double seconds = static_cast<double>(now - statsStart) / ticksPerSecond;
-      overlay.fps = statsFrames / seconds;
-      overlay.frameMs = 1000.0 * seconds / statsFrames;
-      statsStart = now;
-      statsFrames = 0;
-    }
 
+    lap(PerfGraph::Logic);
     if (windowed) {
-      overlay.tier = tierName(*parseTier(tierCvar.getString()));
-      overlay.gpu.clear();
-      for (const auto& t : renderer.timings()) overlay.gpu.emplace_back(t.name, t.ms);
       devui.newFrame();
       if (!renderer.ready()) devui.drawProgress(renderer.pipelinesBuilt(), renderer.pipelineCount());
       devui.drawConsole(console);
-      if (modules.active("overlay")) devui.drawOverlay(overlay);
+      if (modules.active("overlay")) devui.drawVersion(VERSION);
+      if (perfGraphOn.getBool()) {
+        std::tie(perfInfo.width, perfInfo.height) = targetSize();
+        perfInfo.displayScale = SDL_GetWindowDisplayScale(window);
+        perfInfo.triangles = renderer.terrainTriangles();
+        perfInfo.tier = tierName(*parseTier(tierCvar.getString()));
+        perfInfo.passes.clear();
+        // The passes that ran (not fallbacks, "x (off)"), without the frame's total: the legend has it.
+        for (const auto& t : renderer.timings()) {
+          if (t.name != "gpu" && !t.name.ends_with(" (off)")) perfInfo.passes.emplace_back(t.name, t.ms);
+        }
+        devui.drawPerfGraph(perfGraph, perfInfo);
+      }
     }
+    lap(PerfGraph::Ui);
     if (!renderer.ready()) {
       if (!windowed) log::info("pipelines: {} / {}", renderer.pipelinesBuilt() + 1, renderer.pipelineCount());
       renderer.warmupStep();
@@ -881,6 +1005,7 @@ int run(const Args& args, const Store& store) {
       }
       rig.settle();
     }
+    lap(PerfGraph::Scene);
     WalkKeys keys = heldFrames > 0 ? heldKeys : WalkKeys{};
     if (heldFrames > 0) --heldFrames;
     if (windowed && !devui.wantsKeyboard()) {
@@ -890,6 +1015,14 @@ int run(const Args& args, const Store& store) {
       keys.s = keys.s || k[SDL_SCANCODE_S];
       keys.d = keys.d || k[SDL_SCANCODE_D];
     }
+    // Held, the button paths to the tile under the pointer as it moves.
+    if (windowed && mouseHeld && !devui.wantsMouse()) {
+      float mx = 0, my = 0;
+      int ww = 0, wh = 0;
+      SDL_GetMouseState(&mx, &my);
+      SDL_GetWindowSize(window, &ww, &wh);
+      if (ww > 0 && wh > 0) clickAt(mx / ww, my / wh);
+    }
     const double dt = std::min(frameSeconds, 0.1);
     const bool following = hasPlayer && !freeCam;
     if (following) {
@@ -897,6 +1030,7 @@ int run(const Args& args, const Store& store) {
       rig.pivot = player.walker.position;
     }
     rig.update(dt, following ? CameraKeys{} : CameraKeys{keys.w, keys.a, keys.s, keys.d});
+    lap(PerfGraph::Logic);
     {
       const auto [w, h] = targetSize();
       TerrainFrame view;
@@ -904,6 +1038,28 @@ int run(const Args& args, const Store& store) {
       const double settled = rig.settledHeading(), pitch = CameraRig::framing(rig.mode).pitch;
       view.forward = Vec3{-std::sin(settled) * std::cos(pitch), -std::sin(pitch), -std::cos(settled) * std::cos(pitch)};
       view.heading = rig.heading;
+      // The hover border: the click's pop, else the tile under the pointer.
+      pop = std::max(0.0, pop - dt * 4);
+      std::optional<std::pair<double, double>> pointer = hoverPoint;
+      if (!pointer && windowed && SDL_GetMouseFocus() == window && !devui.wantsMouse()) {
+        float mx = 0, my = 0;
+        int ww = 0, wh = 0;
+        SDL_GetMouseState(&mx, &my);
+        SDL_GetWindowSize(window, &ww, &wh);
+        if (ww > 0 && wh > 0) pointer = {mx / ww, my / wh};
+      }
+      const std::optional<Cell> hovered = pop > 0 ? std::optional<Cell>(popTile)
+                                          : pointer && following ? pickAt(pointer->first, pointer->second)
+                                                                 : std::nullopt;
+      if (hovered && world.block(hovered->x, hovered->y, hovered->z)) {
+        constexpr double kHalf = 0.475;  // of a block: WebBXB's 0.95 across
+        TileMarker m;
+        m.centre = {hovered->x * kBlockMetres, 0, hovered->z * kBlockMetres};
+        m.heights = outlineHeights(world, *hovered, kHalf);
+        m.half = kHalf * kBlockMetres * (1 + std::sin(pop * std::numbers::pi) * 0.15);
+        m.colour = pop > 0 ? Vec3{1, 1, 0} : Vec3{0, 0.246, 1};  // 0xffff00, 0x0088ff
+        view.marker = m;
+      }
       view.sunDir = sunForHour(worldClock.hour(ticks.alpha()));
       view.sun = 1.2 * sunAboveHorizon(view.sunDir);
       // The quarter the sun looks from, as a camera turn: its shadow cards show that row.
@@ -926,6 +1082,7 @@ int run(const Args& args, const Store& store) {
       renderer.setScene(&world, view);
     }
     renderer.update(shaderWatch.getBool());
+    lap(PerfGraph::Scene);
     const auto before = [&](VkCommandBuffer cmd, uint32_t f) { renderer.recordOffscreen(cmd, f); };
     const auto inPass = [&](VkCommandBuffer cmd, uint32_t f) { renderer.recordInPass(cmd, f); };
     const bool capturing = pendingCapture && renderdoc.available() && renderer.ready();
@@ -946,6 +1103,21 @@ int run(const Args& args, const Store& store) {
       }
       pendingCapture->deferred->finish(ok, message);
       pendingCapture.reset();
+    }
+    lap(PerfGraph::Record);
+    if (result == RenderTarget::Frame::Drawn) {
+      // The frame: from the last one's end to this one's, its sections, and
+      // what draw() spent waiting (taken out of its recording).
+      const Uint64 end = SDL_GetPerformanceCounter();
+      const double wait = std::min(stack.target().lastWaitMs(), sectionMs[PerfGraph::Record]);
+      sectionMs[PerfGraph::Record] -= wait;
+      const double nowMs = 1000.0 * static_cast<double>(end) / ticksPerSecond;
+      perfGraph.push(1000.0 * static_cast<double>(end - lastFrameEnd) / ticksPerSecond, sectionMs, wait, nowMs);
+      lastFrameEnd = end;
+      if (renderer.gpuFramesRead() != gpuFramesSeen) {
+        gpuFramesSeen = renderer.gpuFramesRead();
+        perfGraph.pushGpu(renderer.lastGpuMs(), nowMs);
+      }
     }
     switch (result) {
       case RenderTarget::Frame::Drawn: ++drawn; break;

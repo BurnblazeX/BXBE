@@ -39,6 +39,15 @@ Vec3 CameraRig::eye() const {
   return {pivot.x + xz * std::sin(heading), pivot.y + distance * std::sin(pitch), pivot.z + xz * std::cos(heading)};
 }
 
+Vec3 CameraRig::rayThrough(double sx, double sy, double aspect) const {
+  // lookAt's basis: forward, right (s) and up (u).
+  const Vec3 f = (pivot - eye()).normalized();
+  const Vec3 s = Vec3{-f.z, 0, f.x}.normalized();
+  const Vec3 u{s.y * f.z - s.z * f.y, s.z * f.x - s.x * f.z, s.x * f.y - s.y * f.x};
+  const double t = std::tan(fov * std::numbers::pi / 360);
+  return (f + s * (sx * t * aspect) + u * (sy * t)).normalized();
+}
+
 Mat4 CameraRig::projection(double aspect) const {
   return perspectiveReversedZ(fov * std::numbers::pi / 180, aspect, 0.1);
 }

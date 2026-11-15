@@ -10,7 +10,9 @@
 // crossing, not the tile. The ground - steps, headroom - is tile by tile
 // (ground.h), and so are characters among themselves (occupants): battle is
 // fought on tiles.
+#include <cstdint>
 #include <functional>
+#include <unordered_set>
 #include <vector>
 
 #include "engine/world/ground.h"
@@ -41,5 +43,26 @@ struct PathOptions {
 // or none when end can't be reached (or is start). Ties break as WebBXB's
 // did - the first opened of the lowest f - so the paths are the same.
 std::vector<Cell> findPath(const World& world, const Cell& start, const Cell& end, const PathOptions& options = {});
+
+// Every tile findPath can walk to from a start, by its steps: flooded once,
+// so a click on a tile outside it needs no search - a search for a tile it
+// can't reach opens every tile it can before it gives up (the whole level).
+// Kept until the world changes or the start isn't inside it: anything
+// reachable from a tile inside is inside too. Characters standing in the way
+// count as at the flood (only the player walks yet).
+class Reach {
+ public:
+  static Reach flood(const World& world, const Cell& start, bool diagonals);
+  // Still right for a search from `start`.
+  bool covers(const World& world, const Cell& start, bool diagonals) const;
+  bool has(const Cell& c) const;
+  size_t size() const { return tiles_.size(); }
+
+ private:
+  const World* world_ = nullptr;
+  uint64_t loads_ = 0, revision_ = 0;
+  bool diagonals_ = false;
+  std::unordered_set<int64_t> tiles_;
+};
 
 }  // namespace bxbe

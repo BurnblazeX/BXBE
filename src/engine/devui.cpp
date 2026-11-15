@@ -11,6 +11,7 @@
 #include <cstdio>
 
 #include "engine/gpu.h"
+#include "engine/perf.h"
 #include "engine/rendertarget.h"
 
 namespace bxbe {
@@ -283,7 +284,7 @@ void DevUi::drawConsole(Console& console) {
   ImGui::End();
 }
 
-void DevUi::drawOverlay(const OverlayInfo& info) {
+void DevUi::drawVersion(const std::string& version) {
   const ImGuiViewport* vp = ImGui::GetMainViewport();
   const float pad = 10.0f * ImGui::GetStyle().FontScaleDpi;
   ImGui::SetNextWindowPos(ImVec2(vp->WorkPos.x + vp->WorkSize.x - pad, vp->WorkPos.y + vp->WorkSize.y - pad),
@@ -292,12 +293,225 @@ void DevUi::drawOverlay(const OverlayInfo& info) {
   const ImGuiWindowFlags flags = ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_AlwaysAutoResize |
                                  ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoFocusOnAppearing |
                                  ImGuiWindowFlags_NoNav | ImGuiWindowFlags_NoInputs | ImGuiWindowFlags_NoDocking;
-  if (ImGui::Begin("##overlay", nullptr, flags)) {
-    ImGui::Text("BXBE %s", info.version.c_str());
-    ImGui::Text("%.0f fps  %.2f ms", info.fps, info.frameMs);
-    ImGui::Text("%s, %s", info.device.c_str(), info.tier.c_str());
-    if (!info.gpu.empty()) ImGui::Separator();
-    for (const auto& [name, ms] : info.gpu) ImGui::Text("%-12s %6.3f ms", name.c_str(), ms);
+  if (ImGui::Begin("##version", nullptr, flags)) ImGui::Text("BXBE %s", version.c_str());
+  ImGui::End();
+}
+
+unsigned DevUi::plain(uint32_t rgb, float alpha) const {
+  ImVec4 c{((rgb >> 16) & 255) / 255.0f, ((rgb >> 8) & 255) / 255.0f, (rgb & 255) / 255.0f, alpha};
+  if (linear_) c = {srgbToLinear(c.x), srgbToLinear(c.y), srgbToLinear(c.z), c.w};
+  return ImGui::ColorConvertFloat4ToU32(c);
+}
+
+namespace {
+
+constexpr double kBudget60 = 1000.0 / 60, kBudget30 = 1000.0 / 30;
+constexpr double kRepaintHz = 60;
+constexpr uint32_t kSectionColours[PerfGraph::kSections] = {0x60a5fa, 0xa78bfa, 0xf472b6, 0xfbbf24};
+constexpr uint32_t kGpuColour = 0xf8fafc, kText = 0xe5e7eb, kDim = 0x9ca3af;
+
+uint32_t barColour(double ms) { return ms <= kBudget60 ? 0x4ade80 : ms <= kBudget30 ? 0xfacc15 : 0xf87171; }
+
+}  // namespace
+
+void DevUi::buildPerfPicture(const PerfGraph& g, float width, float graphH) {
+  PerfPicture& p = perf_;
+  p.width = width;
+  p.frames = g.frames.stats();
+  p.averages = g.averages();
+  p.bars.clear();
+  p.stack.clear();
+  p.gpuLine.clear();
+  const int columns = static_cast<int>(width);
+  std::vector<double> v, t;
+  g.frames.series(v, t);
+  const double end = g.frames.newest().value_or(0), start = end - PerfGraph::kWindowMs;
+  const std::vector<int> cols = worstPerColumn(v, t, end, PerfGraph::kWindowMs, columns);
+  auto add = [](std::vector<PerfRect>& out, size_t* last, float x, float y0, float y1, uint32_t rgb) {
+    if (y1 - y0 < 0.5f) return;
+    if (*last < out.size()) {
+      PerfRect& r = out[*last];
+      if (r.x1 == x && r.y0 == y0 && r.y1 == y1 && r.rgb == rgb) {
+        r.x1 = x + 1;
+        return;
+      }
+    }
+    *last = out.size();
+    out.push_back({x, y0, x + 1, y1, rgb});
+  };
+
+  // The frame times, scaled to the 95th percentile (a single long hitch would
+  // flatten the rest), never tighter than the 30 fps budget.
+  p.barScale = std::max(kBudget30, p.frames.p95);
+  size_t lastBar = SIZE_MAX;
+  for (int c = 0; c < columns; ++c) {
+    const int i = cols[static_cast<size_t>(c)];
+    if (i < 0) continue;
+    const double ms = v[static_cast<size_t>(i)];
+    const float h = std::round(std::min(graphH, static_cast<float>(ms / p.barScale) * graphH));
+    add(p.bars, &lastBar, static_cast<float>(c), graphH - h, graphH, barColour(ms));
+  }
+
+  // The CPU's sections for the frame each column shows, scaled to the frame's
+  // own time so the stages aren't slivers at high rates; the GPU's time a
+  // line over them, the worst that landed in each column.
+  std::vector<double> gv, gt;
+  g.gpu.series(gv, gt);
+  std::vector<double> gpuAt(static_cast<size_t>(columns), -1);
+  double gpuMax = 0;
+  for (size_t i = 0; i < gv.size(); ++i) {
+    if (gt[i] < start) continue;
+    gpuMax = std::max(gpuMax, gv[i]);
+    const int c = std::clamp(static_cast<int>((gt[i] - start) / PerfGraph::kWindowMs * columns), 0, columns - 1);
+    gpuAt[static_cast<size_t>(c)] = std::max(gpuAt[static_cast<size_t>(c)], gv[i]);
+  }
+  p.breakScale = std::max({1.0, p.frames.p95, gpuMax}) * 1.1;
+  std::array<std::vector<double>, PerfGraph::kSections> sec;
+  for (size_t k = 0; k < PerfGraph::kSections; ++k) sec[k] = g.sections[k].values();
+  std::array<size_t, PerfGraph::kSections> lastStack;
+  lastStack.fill(SIZE_MAX);
+  for (int c = 0; c < columns; ++c) {
+    const int i = cols[static_cast<size_t>(c)];
+    if (i < 0) continue;
+    double acc = 0;
+    float below = graphH;
+    for (size_t k = 0; k < PerfGraph::kSections; ++k) {
+      acc += static_cast<size_t>(i) < sec[k].size() ? sec[k][static_cast<size_t>(i)] : 0.0;
+      const float top = graphH - std::round(std::min(graphH, static_cast<float>(acc / p.breakScale) * graphH));
+      add(p.stack, &lastStack[k], static_cast<float>(c), top, below, kSectionColours[k]);
+      below = top;
+    }
+  }
+  for (int c = 0; c < columns; ++c) {
+    const double ms = gpuAt[static_cast<size_t>(c)];
+    if (ms < 0) continue;
+    p.gpuLine.push_back({c + 0.5f, graphH - std::min(graphH, static_cast<float>(ms / p.breakScale) * graphH)});
+  }
+}
+
+void DevUi::drawPerfGraph(const PerfGraph& g, const PerfGraphInfo& info) {
+  // WebBXB's layout: the frame times as bars (green within 60 fps, yellow
+  // within 30, red past it) against the 60 and 30 fps lines; under them the
+  // CPU's sections stacked for the same frames, the GPU's time a line over
+  // them; the window's averages; then the device, tier and GPU time a pass.
+  const float scale = ImGui::GetStyle().FontScaleDpi;
+  const float width = std::floor(300.0f * scale), graphH = std::floor(64.0f * scale);
+  const double now = ImGui::GetTime();
+  if (width != perf_.width || now - perf_.builtAt >= 1.0 / kRepaintHz - 0.001) {
+    buildPerfPicture(g, width, graphH);
+    perf_.builtAt = now;
+  }
+  const PerfPicture& p = perf_;
+
+  const ImGuiViewport* vp = ImGui::GetMainViewport();
+  const float pad = 8.0f * scale;
+  const float top = vp->WorkPos.y + pad + (consoleOpen_ ? vp->WorkSize.y * 0.45f : 0.0f);
+  ImGui::SetNextWindowPos(ImVec2(vp->WorkPos.x + vp->WorkSize.x - pad, top), ImGuiCond_Always, ImVec2(1.0f, 0.0f));
+  const ImGuiWindowFlags flags = ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_AlwaysAutoResize |
+                                 ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoFocusOnAppearing |
+                                 ImGuiWindowFlags_NoNav | ImGuiWindowFlags_NoInputs | ImGuiWindowFlags_NoDocking;
+  // Black at 0.65 as WebBXB's, not the theme's grey: its text stays legible
+  // over the sky. A browser blends in sRGB; an sRGB target blends in linear,
+  // where 0.9 looks as dark.
+  ImGui::PushStyleColor(ImGuiCol_WindowBg, plain(0x000000, linear_ ? 0.9f : 0.65f));
+  ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(4.0f * scale, 2.0f * scale));
+  const bool open = ImGui::Begin("##perfgraph", nullptr, flags);
+  ImGui::PopStyleVar();
+  ImGui::PopStyleColor();
+  if (!open) {
+    ImGui::End();
+    return;
+  }
+  ImDrawList* dl = ImGui::GetWindowDrawList();
+  const FrameSummary& s = p.frames;
+  const PerfGraph::Averages& a = p.averages;
+  const float left = ImGui::GetCursorPosX();  // in the window
+  const float x0 = ImGui::GetCursorScreenPos().x;
+
+  auto put = [&](uint32_t rgb, const char* str) {
+    ImGui::PushStyleColor(ImGuiCol_Text, plain(rgb));
+    ImGui::TextUnformatted(str);
+    ImGui::PopStyleColor();
+  };
+  auto at = [&](float x, uint32_t rgb, const char* str) {  // on the line before, x from the left
+    ImGui::SameLine(left + x);
+    put(rgb, str);
+  };
+  auto right = [&](float end, uint32_t rgb, const char* str) { at(end - ImGui::CalcTextSize(str).x, rgb, str); };
+  auto rects = [&](const std::vector<PerfRect>& rs, ImVec2 o) {
+    for (const PerfRect& r : rs) dl->AddRectFilled(ImVec2(o.x + r.x0, o.y + r.y0), ImVec2(o.x + r.x1, o.y + r.y1), plain(r.rgb));
+  };
+  char buf[128];
+
+  std::snprintf(buf, sizeof(buf), "%.0f fps   %.2f ms", s.fps, s.avg);
+  put(kText, buf);
+  std::snprintf(buf, sizeof(buf), "%ux%u", info.width, info.height);
+  right(width, kDim, buf);
+  std::snprintf(buf, sizeof(buf), "1%% low %.0f   max %.1f ms", s.low1, s.max);
+  put(kText, buf);
+  std::snprintf(buf, sizeof(buf), "scale %.2g", info.displayScale);
+  right(width, kDim, buf);
+
+  {
+    const ImVec2 o = ImGui::GetCursorScreenPos();
+    ImGui::Dummy(ImVec2(width, graphH));
+    for (double budget : {kBudget60, kBudget30}) {
+      const float y = o.y + graphH - static_cast<float>(budget / p.barScale) * graphH;
+      dl->AddLine(ImVec2(x0, y), ImVec2(x0 + width, y), plain(0xffffff, 0.22f));
+    }
+    rects(p.bars, o);
+  }
+  ImGui::Dummy(ImVec2(width, 2.0f * scale));
+  std::snprintf(buf, sizeof(buf), "scale %.1f ms", p.breakScale);
+  ImGui::SetCursorPosX(left + width - ImGui::CalcTextSize(buf).x);
+  put(kDim, buf);
+  {
+    const ImVec2 o = ImGui::GetCursorScreenPos();
+    ImGui::Dummy(ImVec2(width, graphH));
+    rects(p.stack, o);
+    if (p.gpuLine.size() > 1) {
+      std::vector<ImVec2> line;
+      line.reserve(p.gpuLine.size());
+      for (const auto& q : p.gpuLine) line.emplace_back(o.x + q[0], o.y + q[1]);
+      dl->AddPolyline(line.data(), static_cast<int>(line.size()), plain(kGpuColour), 0, 1.0f);
+    }
+  }
+
+  // The window's averages: the CPU's sections, then the GPU, the wait and the CPU's sum.
+  const float col = std::floor(width / 3);
+  for (size_t k = 0; k < PerfGraph::kSections; ++k) {
+    std::snprintf(buf, sizeof(buf), "%s %.2f", PerfGraph::kNames[k], a.sections[k]);
+    if (k % 3) {
+      at(col * static_cast<float>(k % 3), kSectionColours[k], buf);
+    } else {
+      put(kSectionColours[k], buf);
+    }
+  }
+  if (a.hasGpu) {
+    std::snprintf(buf, sizeof(buf), "gpu %.2f", a.gpu);
+  } else {
+    std::snprintf(buf, sizeof(buf), "gpu n/a");
+  }
+  put(kGpuColour, buf);
+  std::snprintf(buf, sizeof(buf), "wait %.2f", a.wait);
+  at(col, kDim, buf);
+  std::snprintf(buf, sizeof(buf), "cpu %.2f", a.cpu);
+  at(2 * col, kText, buf);
+  std::snprintf(buf, sizeof(buf), "tris %zu", info.triangles);
+  put(kDim, buf);
+  if (a.hasGpu) right(width, kText, frameBound(a.cpu, a.gpu, a.cpu + a.gpu, s.avg));
+
+  // The device and tier, and the GPU's time a pass (half-second averages), three to a row.
+  ImGui::Separator();
+  std::snprintf(buf, sizeof(buf), "%s, %s", info.device.c_str(), info.tier.c_str());
+  put(kText, buf);
+  for (size_t i = 0; i < info.passes.size(); ++i) {
+    std::snprintf(buf, sizeof(buf), "%s %.3f", info.passes[i].first.c_str(), info.passes[i].second);
+    if (i % 3) {
+      at(col * static_cast<float>(i % 3), kDim, buf);
+    } else {
+      put(kDim, buf);
+    }
   }
   ImGui::End();
 }
@@ -335,5 +549,6 @@ void DevUi::render(VkCommandBuffer cmd) {
 }
 
 bool DevUi::wantsKeyboard() const { return context_ && (consoleOpen_ || ImGui::GetIO().WantCaptureKeyboard); }
+bool DevUi::wantsMouse() const { return context_ && ImGui::GetIO().WantCaptureMouse; }
 
 }  // namespace bxbe

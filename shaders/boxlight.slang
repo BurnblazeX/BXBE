@@ -5,18 +5,20 @@
 // cells:
 //   sky   the 13 sky walks: the cell's openness into a buffer. When the world changes.
 //   sun   the walk to the sun, and the cell's texel: r the sun, g the sky,
-//         b 1 - "a surface cell", so a filtered read can drop the rest.
+//         b 1 - "a surface cell", so a filtered read can drop the rest -
+//         and, in a world with glass, the sun's colour in the tint texture.
 //         When the sun moves (or the world changes).
 // The texel goes in its block's brick, and in the border of each neighbour's
 // brick it lies against, so a filtered read stays in one brick. A walk
 // crosses a block with no solid cell in one step (boxRaySkipping).
-// Glass lets light through untinted until its textures are in.
+// Each pane of glass entered multiplies in its cell's tint (boxRay).
 
 struct Params {
   int4 dims;   // the region in cells; w the top (local y over the highest solid cell)
   int4 size;   // the region in blocks; w how many surface cells
   float4 sun;  // xyz toward the sun, w the sky's reach in cells
   int4 grid;   // cells a block, bricks along the texture's x and y, u32s of a block's mask
+  int4 glass;  // x 1 when the world has glass: walks take tints, and the sun's colour is stored
 };
 [[vk::push_constant]] ConstantBuffer<Params> params;
 
@@ -25,7 +27,10 @@ struct Params {
 [[vk::binding(2, 0)]] RWStructuredBuffer<float> sky;
 [[vk::binding(3, 0)]] [[vk::image_format("rgba8")]] RWTexture3D<float4> lit;
 [[vk::binding(4, 0)]] StructuredBuffer<uint> bricks;  // per block: its brick, or none
-[[vk::binding(5, 0)]] StructuredBuffer<uint> solidBlocks;  // a bit a block: any solid cell
+[[vk::binding(5, 0)]] StructuredBuffer<uint> solidBlocks;  // a bit a block: any solid or glass cell
+[[vk::binding(6, 0)]] [[vk::image_format("rgba8")]] RWTexture3D<float4> tint;  // the sun's colour, laid out as lit
+[[vk::binding(7, 0)]] StructuredBuffer<uint> glassAt;  // per block: where its cells' tints start, 0 none
+[[vk::binding(8, 0)]] StructuredBuffer<uint> tints;    // rgb a byte each, bit 24 a glass cell
 
 static const int kSkyRays = 13;
 static const uint kNoBrick = 0xFFFFFFFFu;
@@ -52,10 +57,23 @@ bool solidAt(int3 c) {
   return ((blocks[at] >> (bit & 31u)) & 1u) != 0u;
 }
 
+// Cell c's glass tint, packed (bit 24 set), or 0 where it isn't glass.
+uint glassOf(int3 c) {
+  const int n = params.grid.x;
+  const int3 b = c / n;
+  const uint at = glassAt[blockIndex(b)];
+  if (at == 0u) return 0u;
+  const int3 l = c - b * n;
+  const uint v = tints[at + uint(l.x + n * (l.y + n * l.z))];
+  return (v & 0x1000000u) != 0u ? v : 0u;
+}
+
+float3 unpackTint(uint v) { return float3(float(v & 255u), float((v >> 8) & 255u), float((v >> 16) & 255u)) / 255.0; }
+
 // Cell c's texel, into every brick that holds it: its block's, and the
 // neighbours' whose border it is (at the block's first cell along an axis,
 // the brick before's last border texel; at its last, the next one's first).
-void store(int3 c, float4 v) {
+void store(int3 c, float4 v, float3 sun) {
   const int n = params.grid.x;
   const int3 b = c / n;
   const int3 l = c - b * n;
@@ -70,19 +88,26 @@ void store(int3 c, float4 v) {
     if (brick == kNoBrick) continue;
     const uint X = uint(params.grid.y), Y = uint(params.grid.z);
     const int3 origin = int3(uint3(brick % X, (brick / X) % Y, brick / (X * Y))) * (n + 2);
-    lit[uint3(origin + l + 1 - pick * other * n)] = v;
+    const uint3 at = uint3(origin + l + 1 - pick * other * n);
+    lit[at] = v;
+    if (params.glass.x != 0) tint[at] = float4(sun, 1.0);
   }
 }
 
 int stepOf(float v) { return v > 0.0 ? 1 : (v < 0.0 ? -1 : 0); }
 float deltaOf(float v) { return abs(v) > 1e-6 ? 1.0 / abs(v) : 1e30; }
 
-// The walk from cell c's centre along dir: 1 if it gets out, 0 at anything
-// solid. In a block with no solid cell it jumps to where the ray leaves it:
+// The walk from cell c's centre along dir: the light that gets out, rgb - 0
+// at anything solid, each pane of glass entered multiplying in its tint. In a block with no solid cell it jumps to where the ray leaves it:
 // the first cell past the face it leaves by, the other axes' cells where the
 // ray is then (cell boundaries along an axis are crossed at td/2 + k td).
-float walk(int3 c, float3 dir, float maxT) {
+float3 walk(int3 c, float3 dir, float maxT) {
   int3 p = c;
+  const bool glassy = params.glass.x != 0;
+  // Starting in glass (a cell behind a pane): through it already.
+  uint g = glassy ? glassOf(c) : 0u;
+  bool inGlass = g != 0u;
+  float3 light = inGlass ? unpackTint(g) : float3(1.0, 1.0, 1.0);
   const int3 s = int3(stepOf(dir.x), stepOf(dir.y), stepOf(dir.z));
   const float3 td = float3(deltaOf(dir.x), deltaOf(dir.y), deltaOf(dir.z));
   float3 tm = td * 0.5;
@@ -119,9 +144,14 @@ float walk(int3 c, float3 dir, float maxT) {
     }
     if (t >= maxT || p.y >= params.dims.w) break;
     if (p.x < 0 || p.y < 0 || p.z < 0 || p.x >= d.x || p.y >= d.y || p.z >= d.z) break;
-    if (solidAt(p)) return 0.0;
+    if (solidAt(p)) return float3(0.0, 0.0, 0.0);
+    if (glassy) {
+      g = glassOf(p);
+      if (g != 0u && !inGlass) light *= unpackTint(g);
+      inGlass = g != 0u;
+    }
   }
-  return 1.0;
+  return light;
 }
 
 [shader("compute")]
@@ -130,7 +160,7 @@ void skyMain(uint3 id: SV_DispatchThreadID) {
   if (int(id.x) >= params.size.w) return;
   const int3 c = cellAt(cells[id.x]);
   float sum = 0.0;
-  for (int k = 0; k < kSkyRays; ++k) sum += walk(c, kSkyDirs[k], params.sun.w);
+  for (int k = 0; k < kSkyRays; ++k) sum += dot(walk(c, kSkyDirs[k], params.sun.w), float3(1.0, 1.0, 1.0)) / 3.0;
   sky[id.x] = sum / float(kSkyRays);
 }
 
@@ -139,6 +169,6 @@ void skyMain(uint3 id: SV_DispatchThreadID) {
 void sunMain(uint3 id: SV_DispatchThreadID) {
   if (int(id.x) >= params.size.w) return;
   const int3 c = cellAt(cells[id.x]);
-  const float sun = params.sun.y > 0.0 ? walk(c, params.sun.xyz, 1e30) : 0.0;
-  store(c, float4(sun, sky[id.x], 1.0, 0.0));
+  const float3 sun = params.sun.y > 0.0 ? walk(c, params.sun.xyz, 1e30) : float3(0.0, 0.0, 0.0);
+  store(c, float4(dot(sun, float3(1.0, 1.0, 1.0)) / 3.0, sky[id.x], 1.0, 0.0), sun);
 }

@@ -15,6 +15,7 @@
 
 #include "engine/console.h"
 #include "engine/log.h"
+#include "engine/perf.h"
 
 struct SDL_Window;
 union SDL_Event;
@@ -24,15 +25,16 @@ struct ImVec4;
 namespace bxbe {
 
 class Gpu;
+class PerfGraph;
 class RenderTarget;
 
-struct OverlayInfo {
-  std::string version;
-  std::string device;
-  std::string tier;
-  double frameMs = 0;
-  double fps = 0;
-  std::vector<std::pair<std::string, double>> gpu;  // pass, ms; "gpu" is the frame
+// What the perf panel shows beside the graph's series.
+struct PerfGraphInfo {
+  uint32_t width = 0, height = 0;  // the picture, in pixels
+  float displayScale = 1;
+  size_t triangles = 0;  // the terrain's
+  std::string device, tier;
+  std::vector<std::pair<std::string, double>> passes;  // GPU ms a pass, averaged over half a second
 };
 
 class DevUi {
@@ -48,7 +50,10 @@ class DevUi {
 
   void newFrame();
   void drawConsole(Console& console);
-  void drawOverlay(const OverlayInfo& info);
+  void drawVersion(const std::string& version);  // bottom right
+  // The perf panel, top right: the frame time graph (WebBXB tools/perf.js),
+  // the device and tier, and the GPU's time a pass.
+  void drawPerfGraph(const PerfGraph& graph, const PerfGraphInfo& info);
   // The warm-up screen: pipelines being built for this GPU (plan 2.0).
   void drawProgress(size_t done, size_t total);
   void render(VkCommandBuffer cmd);  // inside the frame's render pass
@@ -56,6 +61,7 @@ class DevUi {
   bool consoleOpen() const { return consoleOpen_; }
   // ImGui has the keyboard (a text field, the console): the game leaves the keys alone.
   bool wantsKeyboard() const;
+  bool wantsMouse() const;  // over a window of its own
   // Faded (the default): grey-blue and soft. Dark: ImGui's own dark theme.
   void setTheme(bool faded);
   void setConsoleOpen(bool open);
@@ -63,6 +69,7 @@ class DevUi {
  private:
   static int inputCallback(ImGuiInputTextCallbackData* data);
   ImVec4 colour(const ImVec4& theme) const;  // the theme's colour, as the target wants it
+  unsigned plain(uint32_t rgb, float alpha = 1) const;  // an sRGB colour, as the target wants it (no theme)
   void applyTheme();
 
   SDL_Window* window_ = nullptr;
@@ -84,6 +91,26 @@ class DevUi {
   std::vector<std::string> history_;
   int historyPos_ = -1;  // -1: editing a new line
   Console* console_ = nullptr;  // for the input callback
+
+  // The perf graph's picture, rebuilt at most kRepaintHz a second (every
+  // frame is still sampled) and drawn from here in between: working it out
+  // every frame was most of the dev UI's CPU time. Rects are in pixels from
+  // their graph's top left; runs of equal columns are merged.
+  struct PerfRect {
+    float x0, y0, x1, y1;
+    uint32_t rgb;
+  };
+  struct PerfPicture {
+    double builtAt = -1e9;  // ImGui's clock, seconds
+    float width = 0;
+    FrameSummary frames;
+    PerfGraph::Averages averages;
+    double barScale = 0, breakScale = 0;
+    std::vector<PerfRect> bars, stack;
+    std::vector<std::array<float, 2>> gpuLine;
+  };
+  void buildPerfPicture(const PerfGraph& graph, float width, float graphH);
+  PerfPicture perf_;
 };
 
 }  // namespace bxbe

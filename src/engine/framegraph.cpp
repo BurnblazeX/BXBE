@@ -197,7 +197,9 @@ void FrameGraph::readTimers(FrameQueries& q) {
     ++count;
   }
   auto& [sum, count] = sums_["gpu"];
-  sum += ms(0, q.written - 1);
+  lastGpuMs_ = ms(0, q.written - 1);
+  ++gpuFramesRead_;
+  sum += lastGpuMs_;
   ++count;
   order_ = q.names;
 

@@ -63,6 +63,9 @@ class Renderer {
   void setWarmupDelay(int ms) { warmupDelayMs_ = ms; }  // to see the screen on a fast GPU
 
   const std::vector<FrameGraph::Timing>& timings() const { return graph_.timings(); }
+  double lastGpuMs() const { return graph_.lastGpuMs(); }
+  uint64_t gpuFramesRead() const { return graph_.gpuFramesRead(); }
+  size_t terrainTriangles() const { return terrain_.triangles(); }
   bool canReloadShaders() const { return shaders_.canRecompile(); }
 
  private:

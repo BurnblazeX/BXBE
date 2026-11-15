@@ -18,8 +18,14 @@
 // which blocks hold any (each gets a brick of the light texture), which the
 // GPU's walks (shaders/boxlight.slang) read, and the walks themselves as
 // their reference. At 3 cells a block every one of them matches WebBXB's
-// (the golden data). Glass passes light untinted until its textures are in;
-// lamps and placed models come with their systems.
+// (the golden data, white glass).
+//
+// Glass tints what crosses it: each pane entered (a glass cell walked into
+// from outside glass) multiplies in its cell's tint, the mean of its share of
+// the glass's side texture, each texel letting through mix(white, its linear
+// colour, its alpha) - so stained glass throws its panes' colours and a clear
+// texel passes light untouched (WebBXB took the colour whole). Without art,
+// glass is white. Lamps and placed models come with their systems.
 #include <array>
 #include <cstdint>
 #include <vector>
@@ -29,6 +35,7 @@
 namespace bxbe {
 
 class World;
+struct TerrainArt;
 
 // Light cells along a block.
 inline constexpr int kLightCells = 6;
@@ -66,12 +73,24 @@ inline int cellBit(int n, int i, int j, int k) { return i + n * (j + n * k); }
 
 // Every block's solid and glass cells (words() u32 each, blocks x fastest,
 // then y, then z), and the open cells that are surface cells whatever is
-// beside them: a slope's (packed local cells).
+// beside them: a slope's (packed local cells). A block with glass has n^3
+// entries in tints from glassAt[block] (0: none): a glass cell's tint, linear
+// rgb a byte each, with kGlassFlag set; 0 for any other cell. tints[0] is
+// unused.
+inline constexpr uint32_t kGlassFlag = 1u << 24;
 struct BoxMasks {
   std::vector<uint32_t> solid, glass;
   std::vector<uint32_t> touch;
+  std::vector<uint32_t> glassAt, tints;
+  bool hasGlass() const { return tints.size() > 1; }
 };
-BoxMasks buildBoxMasks(const BoxRegion& region, const World& world);
+// art: the glass's colours; without it, glass is white.
+BoxMasks buildBoxMasks(const BoxRegion& region, const World& world, const TerrainArt* art = nullptr);
+// One glass cell's tint from its material's side texture (24 x 24 sRGB,
+// rows top-down): column i (k for glass crossed along x), row j from the bottom.
+Vec3 glassCellTint(const uint8_t* rgba, int n, int i, int j, int k, bool alongX);
+// Local glass cell (x, y, z)'s tint.
+Vec3 boxTint(const BoxRegion& region, const BoxMasks& masks, int x, int y, int z);
 
 // Local cell (x, y, z): 0 air, 1 solid, 2 glass. Off the region is air.
 int boxKind(const BoxRegion& region, const BoxMasks& masks, int x, int y, int z);
@@ -100,26 +119,30 @@ struct BoxBricks {
 };
 BoxBricks buildBoxBricks(const BoxRegion& region, const BoxCells& cells);
 
-// The walk from local cell c's centre along dir (unit): 1 if it gets
-// through, 0 at anything solid. It ends maxT cells along, at y = top, or at
-// the region's edge. WebBXB's walk, and the reference for the one below.
-double boxRay(const BoxRegion& region, const BoxMasks& masks, const std::array<int, 3>& c, const Vec3& dir,
+// The walk from local cell c's centre along dir (unit): the light that gets
+// through, rgb - 0 at anything solid, each pane of glass entered multiplying
+// in its tint (starting in glass, its own). It ends maxT cells along, at
+// y = top, or at the region's edge. WebBXB's walk, and the reference for the
+// one below.
+Vec3 boxRay(const BoxRegion& region, const BoxMasks& masks, const std::array<int, 3>& c, const Vec3& dir,
               double maxT, int top);
 
 // One bit a block (blocks in order, 32 to a u32): set where it has a solid
-// cell. A walk crosses a block without one in a single step.
+// or glass cell. A walk crosses a block without one in a single step.
 std::vector<uint32_t> blockSolidBits(const BoxRegion& region, const BoxMasks& masks);
-// boxRay, skipping blocks with no solid cell: in one, it jumps to where the
+// boxRay, skipping blocks with neither solid nor glass cells: in one, it jumps to where the
 // ray leaves it (the first cell past it, the other axes' cells where the ray
 // is then); elsewhere it steps cell by cell as boxRay does. It meets the same
 // cells in every block that has a solid one, so it gives the same answer (up
 // to rounding on a ray through an exact corner). The GPU's walk is this,
 // line for line.
-double boxRaySkipping(const BoxRegion& region, const BoxMasks& masks, const std::vector<uint32_t>& solidBlocks,
+Vec3 boxRaySkipping(const BoxRegion& region, const BoxMasks& masks, const std::vector<uint32_t>& solidBlocks,
                       const std::array<int, 3>& c, const Vec3& dir, double maxT, int top);
-// The sun on cell c: 0 in shadow (or the sun under the horizon), 1 lit.
-double boxSun(const BoxRegion& region, const BoxMasks& masks, int top, const std::array<int, 3>& c, const Vec3& sunDir);
-// The sky over cell c, 0..1: the share of the sky's walks that get out.
+// The sun on cell c, rgb: 0 in shadow (or the sun under the horizon), the
+// glass's colour through glass, 1 lit.
+Vec3 boxSun(const BoxRegion& region, const BoxMasks& masks, int top, const std::array<int, 3>& c, const Vec3& sunDir);
+// The sky over cell c, 0..1: the share of the sky's walks that get out
+// (through glass, its tint's mean).
 double boxSky(const BoxRegion& region, const BoxMasks& masks, int top, const std::array<int, 3>& c);
 
 // One world's box light, as the GPU is handed it.
@@ -130,6 +153,6 @@ struct BoxLightBuild {
   BoxBricks bricks;
   double ms = 0;  // how long it took
 };
-BoxLightBuild buildBoxLight(const World& world, int n = kLightCells);
+BoxLightBuild buildBoxLight(const World& world, int n = kLightCells, const TerrainArt* art = nullptr);
 
 }  // namespace bxbe

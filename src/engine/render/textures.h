@@ -5,8 +5,10 @@
 // Read from assets/textures/terrain: every <id>.png is material <id>'s art,
 // 24 x 24 (a block face at 24 texels a block), and <id>_top.png and
 // <id>_bottom.png, where they exist, take its top and bottom faces. They're
-// stacked into one array, rows top-down as the PNG has them, with layer 0
-// plain white: a material with no art keeps the whiteworld.
+// stacked into one array, rows top-down as the PNG has them. Layer 0 is
+// missingTexture.png (not a material): what a material with no art shows,
+// and any face whose file can't be read or isn't 24 x 24. Without that file
+// (or with a bad one) layer 0 is plain white, the whiteworld.
 //
 // Alpha sorts a material into a LOOK, from all its art:
 //   opaque       every texel solid.
@@ -29,6 +31,7 @@
 namespace bxbe {
 
 inline constexpr int kTextureTexels = 24;
+inline constexpr const char* kMissingTexture = "missingTexture";  // its file's stem
 
 enum class Look : uint8_t { Opaque, Cutout, Translucent };
 
@@ -42,6 +45,7 @@ struct TerrainArt {
   std::vector<uint8_t> rgba;           // layers x 24 x 24 x 4, sRGB, rows top-down
   std::vector<MaterialArt> materials;  // by MaterialId; past the end, white and opaque
   std::vector<std::string> problems;   // files left out, and why
+  bool missingArt = false;             // layer 0 is missingTexture.png, not white
   const MaterialArt& of(MaterialId id) const;
   // The layer a face shows: d as faces.h numbers faces (2 the top, 3 the bottom).
   uint16_t layerFor(MaterialId id, int d) const;

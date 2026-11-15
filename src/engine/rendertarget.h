@@ -38,6 +38,8 @@ class RenderTarget {
   // frame-in-flight slot, whose fence has passed when they run.
   using PassFn = std::function<void(VkCommandBuffer cmd, uint32_t frame)>;
   Frame draw(const std::array<float, 4>& clear, const PassFn& before = {}, const PassFn& inPass = {});
+  // How long the last draw() waited: on its frame's fence, to acquire and to present (ms).
+  double lastWaitMs() const { return waitMs_; }
 
   VkExtent2D extent() const { return extent_; }
   VkFormat format() const { return format_; }
@@ -81,6 +83,7 @@ class RenderTarget {
   bool canCapture_ = false;  // the images can be copied from
 
  private:
+  double waitMs_ = 0;
   struct Capture {
     std::filesystem::path file;
     CaptureDone done;

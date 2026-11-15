@@ -91,38 +91,50 @@ TerrainArt loadTerrainArt(const std::filesystem::path& dir) {
     if (stem.find('_') != std::string::npos) continue;
     found[stem][face] = e.path();
   }
-  auto layerOf = [&](const std::filesystem::path& file, Look* look) -> int {
+  // A file's texels, or empty (with the problem noted) when it can't be used.
+  auto texels = [&](const std::filesystem::path& file) -> std::vector<uint8_t> {
     std::vector<uint8_t> px;
     int w = 0, h = 0;
     if (!readPng(file, &px, &w, &h)) {
       art.problems.push_back(std::format("{}: not a PNG it can read", utf8(file.filename())));
-      return -1;
+      return {};
     }
     if (w != kTextureTexels || h != kTextureTexels) {
       art.problems.push_back(std::format("{}: {} x {}, not {} x {}", utf8(file.filename()), w, h, kTextureTexels,
                                          kTextureTexels));
-      return -1;
+      return {};
     }
-    const Look l = classifyAlpha(px.data(), px.size() / 4);
-    *look = std::max(*look, l);
+    return px;
+  };
+  // Layer 0: the missing texture, kept opaque (its look isn't any material's).
+  if (const auto missing = found.find(kMissingTexture); missing != found.end()) {
+    if (const auto face = missing->second.find(""); face != missing->second.end()) {
+      std::vector<uint8_t> px = texels(face->second);
+      if (!px.empty()) {
+        for (size_t i = 3; i < px.size(); i += 4) px[i] = 255;
+        std::copy(px.begin(), px.end(), art.rgba.begin());
+        art.missingArt = true;
+      }
+    }
+    found.erase(missing);
+  }
+  // A face's layer, or 0 (the missing texture) when its file can't be used.
+  auto layerOf = [&](const std::filesystem::path& file, Look* look) -> uint16_t {
+    const std::vector<uint8_t> px = texels(file);
+    if (px.empty()) return 0;
+    *look = std::max(*look, classifyAlpha(px.data(), px.size() / 4));
     art.rgba.insert(art.rgba.end(), px.begin(), px.end());
-    return art.layers++;
+    return static_cast<uint16_t>(art.layers++);
   };
   for (const auto& [name, faces] : found) {
     MaterialArt m;
     Look look = Look::Opaque;
     const auto side = faces.find("");
-    const int sideLayer = side != faces.end() ? layerOf(side->second, &look) : -1;
-    if (sideLayer < 0) {
-      if (side == faces.end()) art.problems.push_back(std::format("{}_top/_bottom without {}.png", name, name));
-      continue;
-    }
-    m.side = m.top = m.bottom = static_cast<uint16_t>(sideLayer);
+    if (side == faces.end()) art.problems.push_back(std::format("{}_top/_bottom without {}.png", name, name));
+    m.side = m.top = m.bottom = side != faces.end() ? layerOf(side->second, &look) : 0;
     for (const auto& [face, file] : faces) {
       if (face.empty()) continue;
-      const int l = layerOf(file, &look);
-      if (l < 0) continue;
-      (face == "_top" ? m.top : m.bottom) = static_cast<uint16_t>(l);
+      (face == "_top" ? m.top : m.bottom) = layerOf(file, &look);
     }
     m.look = look;
     const MaterialId id = materialId(name);

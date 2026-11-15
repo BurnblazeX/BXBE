@@ -167,10 +167,10 @@ float4 shade(VertexOut in) {
   const float open = lerp(lerp(c00, c10, t.x), lerp(c01, c11, t.x), t.y);
   const float ao = kAOMin + (1.0 - kAOMin) * open;
 
-  const float2 lit = params.light.z > 0.5 ? boxLightAt(texelCentre(in.world, n), n) : float2(1.0, 1.0);
-  const float ambient = params.light.x * ao * kAmbientDiffuse * lerp(params.light.y, 1.0, lit.y);
-  float sun = params.sun.w * lit.x * max(dot(n, params.sun.xyz), 0.0);
-  if (sun > 0.0) sun *= spriteSunCells(texelCentre(in.world, n), n);
+  const float4 lit = params.light.z > 0.5 ? boxLightAt(texelCentre(in.world, n), n) : float4(1.0, 1.0, 1.0, 1.0);
+  const float ambient = params.light.x * ao * kAmbientDiffuse * lerp(params.light.y, 1.0, lit.a);
+  float3 sun = params.sun.w * lit.rgb * max(dot(n, params.sun.xyz), 0.0);
+  if (any(sun > 0.0)) sun *= spriteSunCells(texelCentre(in.world, n), n);
   return float4(albedo.rgb * (ambient + sun) / kPi, albedo.a);
 }
 

@@ -150,4 +150,56 @@ std::optional<int> columnTop(const World& world, int x, int z) {
   return std::nullopt;
 }
 
+std::optional<Cell> pickTile(const World& world, const Vec3& origin, const Vec3& dir, double maxMetres) {
+  // Amanatides & Woo over block cells: cell c spans (c - 0.5 .. c + 0.5) x kBlockMetres.
+  const double o[3] = {origin.x / kBlockMetres + 0.5, origin.y / kBlockMetres + 0.5, origin.z / kBlockMetres + 0.5};
+  const double d[3] = {dir.x, dir.y, dir.z};
+  int c[3], step[3];
+  double next[3], delta[3];
+  for (int a = 0; a < 3; ++a) {
+    c[a] = static_cast<int>(std::floor(o[a]));
+    step[a] = d[a] > 0 ? 1 : d[a] < 0 ? -1 : 0;
+    delta[a] = step[a] ? kBlockMetres / std::abs(d[a]) : 1e300;
+    next[a] = step[a] > 0 ? (c[a] + 1 - o[a]) * delta[a] : step[a] < 0 ? (o[a] - c[a]) * delta[a] : 1e300;
+  }
+  constexpr double kEps = 1e-6;
+  double tEnter = 0;
+  while (tEnter <= maxMetres) {
+    const double tExit = std::min({next[0], next[1], next[2]});
+    if (c[1] < kYMin && d[1] <= 0) break;
+    if (c[1] <= kYMax + 1 && world.block(c[0], c[1], c[2]) && isStandable(world, c[0], c[1], c[2])) {
+      // Where the ray crosses the surface: at its level in the middle, then
+      // at its level where that lands (a slope's plane).
+      double level = surfaceLevel(world, c[0], c[1], c[2]);
+      double t = 0;
+      bool hit = false;
+      for (int i = 0; i < 2 && d[1] < 0; ++i) {
+        t = (origin.y - (level - 0.5) * kBlockMetres) / -d[1];
+        const double fx = (origin.x + d[0] * t) / kBlockMetres - c[0] + 0.5;
+        const double fz = (origin.z + d[2] * t) / kBlockMetres - c[2] + 0.5;
+        hit = fx >= -kEps && fx <= 1 + kEps && fz >= -kEps && fz <= 1 + kEps;
+        if (!hit) break;
+        level = surfaceLevelAt(world, c[0], c[1], c[2], std::clamp(fx, 0.0, 1.0), std::clamp(fz, 0.0, 1.0)).value_or(level);
+      }
+      if (hit && t >= tEnter - kEps && t <= tExit + kEps) return Cell{c[0], c[1], c[2]};
+    }
+    const int a = next[0] == tExit ? 0 : next[1] == tExit ? 1 : 2;
+    c[a] += step[a];
+    next[a] += delta[a];
+    tEnter = tExit;
+  }
+  return std::nullopt;
+}
+
+std::array<double, 8> outlineHeights(const World& world, const Cell& tile, double half) {
+  static constexpr int kRound[8][2] = {{-1, -1}, {0, -1}, {1, -1}, {1, 0}, {1, 1}, {0, 1}, {-1, 1}, {-1, 0}};
+  const double middle = surfaceHeight(world, tile.x, tile.y, tile.z);
+  std::array<double, 8> h{};
+  for (int i = 0; i < 8; ++i) {
+    const auto level = surfaceLevelAt(world, tile.x, tile.y, tile.z, 0.5 + kRound[i][0] * half, 0.5 + kRound[i][1] * half);
+    h[i] = level ? (*level - 0.5) * kBlockMetres : middle;
+  }
+  return h;
+}
+
 }  // namespace bxbe

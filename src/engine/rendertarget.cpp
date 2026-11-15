@@ -3,6 +3,7 @@
 #include <stb_image_write.h>
 
 #include <algorithm>
+#include <chrono>
 #include <format>
 #include <fstream>
 
@@ -134,10 +135,18 @@ RenderTarget::Frame RenderTarget::draw(const std::array<float, 4>& clear, const 
   if (images_.empty()) return Frame::Stale;  // minimised
   VkDevice dev = gpu_->device;
   const uint32_t f = frame_;
+  using Clock = std::chrono::steady_clock;
+  const auto msSince = [](Clock::time_point t) {
+    return std::chrono::duration<double, std::milli>(Clock::now() - t).count();
+  };
 
+  auto waited = Clock::now();
   vkWaitForFences(dev, 1, &done_[f], VK_TRUE, UINT64_MAX);
+  waitMs_ = msSince(waited);
   if (!captures_.empty() && captures_.front().recorded && captures_.front().frame == f) finishCapture();
+  waited = Clock::now();
   const Acquired a = acquire(f);
+  waitMs_ += msSince(waited);
   if (a.result != Frame::Drawn) return a.result;
   vkResetFences(dev, 1, &done_[f]);
 
@@ -175,7 +184,9 @@ RenderTarget::Frame RenderTarget::draw(const std::array<float, 4>& clear, const 
     return Frame::Failed;
   }
   frame_ = (frame_ + 1) % kFramesInFlight;
+  waited = Clock::now();
   const Frame p = present(a.image);
+  waitMs_ += msSince(waited);
   return p == Frame::Drawn && a.suboptimal ? Frame::Stale : p;
 }
 
