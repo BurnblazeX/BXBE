@@ -69,6 +69,8 @@ struct WalkPush {
   int32_t grid[4];  // cells a block, bricks along x and y, u32s of a block's mask
   int32_t glass[4];  // x 1 when the world has glass, y the smoke cubes listed
   float world[4];    // xyz the light cell coordinate of world 0 (minus), w metres a cell
+  float room0[4];    // the room meter: the mask's origin, the floor (or the frame's seconds, to ease)
+  float room1[4];    // the roof, the ambient's light, the sun's, the sky floor
 };
 static_assert(sizeof(WalkPush) <= 128);
 
@@ -77,7 +79,7 @@ constexpr VkFormat kLightFormat = VK_FORMAT_R8G8B8A8_UNORM;
 // moves a shadow's edge a box only 50 boxes from its caster (WebBXB SUN_STEP).
 const double kSunStep = std::cos(0.01);
 constexpr uint32_t kWalkGroup = 64;  // the kernels' numthreads
-constexpr uint32_t kWalkBindings = 10;  // shaders/boxlight.slang's
+constexpr uint32_t kWalkBindings = 12;  // shaders/boxlight.slang's
 
 // A 3D light texture and its view: sampled by the fragments, written by the walks.
 bool makeLightImage(Gpu* gpu, VkExtent3D extent, VkImage* image, VmaAllocation* memory, VkImageView* view) {
@@ -207,16 +209,18 @@ bool TerrainPass::create(Gpu& gpu) {
   // The box light: the fragment's texture, its bricks and their layout, and
   // what the walks read and write (masks, cells, sky, texture, bricks, the
   // tint texture and the glass's tints).
-  const VkDescriptorSetLayoutBinding drawBindings[7] = {
+  const VkDescriptorSetLayoutBinding drawBindings[9] = {
       {0, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},
       {1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},
       {2, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},
       {3, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},   // the terrain art
       {4, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},   // the sprite sheets
       {5, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},   // the shadow cards
-      {6, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr}};  // the sun's tint
+      {6, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},   // the sun's tint
+      {7, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},  // the lift
+      {8, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr}};  // the room meter
   VkDescriptorSetLayoutCreateInfo dsl{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
-  dsl.bindingCount = 7;
+  dsl.bindingCount = 9;
   dsl.pBindings = drawBindings;
   if (vkCreateDescriptorSetLayout(dev, &dsl, nullptr, &drawSetLayout_) != VK_SUCCESS) return false;
   VkDescriptorSetLayoutBinding walkBindings[kWalkBindings] = {};
@@ -237,7 +241,7 @@ bool TerrainPass::create(Gpu& gpu) {
   dsl.pBindings = smokeBindings;
   if (vkCreateDescriptorSetLayout(dev, &dsl, nullptr, &smokeSetLayout_) != VK_SUCCESS) return false;
   const VkDescriptorPoolSize sizes[] = {{VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 2},
-                                        {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 13},
+                                        {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 17},
                                         {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 2},
                                         {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 2},
                                         {VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 2}};
@@ -276,7 +280,7 @@ bool TerrainPass::create(Gpu& gpu) {
   pl.pSetLayouts = walkLayouts;
   pl.pPushConstantRanges = &walkPush;
   if (vkCreatePipelineLayout(dev, &pl, nullptr, &walkLayout_) != VK_SUCCESS) return false;
-  if (!createSmoke()) return false;
+  if (!createSmoke() || !createLift()) return false;
   meshedWorld_ = nullptr;
   meshedRevision_ = UINT64_MAX;
   uploadedArt_ = uploadedSprites_ = UINT64_MAX;
@@ -467,7 +471,8 @@ bool TerrainPass::buildPipeline(const ShaderLibrary& shaders, const PipelineCach
   // The box light's walks, and the smoke cubes' light.
   for (auto [name, slot] : {std::pair{"boxlight.sky", &skyPipeline_}, std::pair{"boxlight.sun", &sunPipeline_},
                             std::pair{"boxlight.compose", &composePipeline_},
-                            std::pair{"boxlight.smoke", &smokeLightPipeline_}}) {
+                            std::pair{"boxlight.smoke", &smokeLightPipeline_},
+                            std::pair{"boxlight.room", &roomPipeline_}, std::pair{"boxlight.roomease", &roomEasePipeline_}}) {
     VkComputePipelineCreateInfo cp{VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO};
     cp.stage = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO};
     cp.stage.stage = VK_SHADER_STAGE_COMPUTE_BIT;
@@ -568,6 +573,7 @@ void TerrainPass::update() {
     }
     if (!buildLight()) freeMesh();  // no light to read: nothing drawn
   }
+  if (interior_.liftableRevision != revealedFor_) buildRevealed();
   // The translucent faces again, farthest first, once the camera has turned.
   const Vec3& f = frame_.forward;
   if (!blendIndices_.empty() && f.x * sortedFor_.x + f.y * sortedFor_.y + f.z * sortedFor_.z < 0.9999) {
@@ -693,7 +699,9 @@ bool TerrainPass::buildLight() {
                                                              {},
                                                              {glassAtBuffer_, 0, VK_WHOLE_SIZE},
                                                              {tintsBuffer_, 0, VK_WHOLE_SIZE},
-                                                             {sunWalkedBuffer_, 0, VK_WHOLE_SIZE}};
+                                                             {sunWalkedBuffer_, 0, VK_WHOLE_SIZE},
+                                                             {liftBuffer_, 0, VK_WHOLE_SIZE},
+                                                             {roomBuffer_, 0, VK_WHOLE_SIZE}};
   constexpr uint32_t kWrites = 4 + kWalkBindings;
   VkWriteDescriptorSet writes[kWrites] = {};
   for (auto& w : writes) {
@@ -848,6 +856,55 @@ void TerrainPass::recordSmokeLight(VkCommandBuffer cmd, bool full) {
                        0, nullptr);
 }
 
+// The room meter (shaders/boxlight.slang roomMain, roomEase): the mean light
+// on the room's surface cells, eased, for the faces lifted blocks hid.
+void TerrainPass::recordRoom(VkCommandBuffer cmd) {
+  if (!roomBuffer_) return;
+  // Out of a room: cleared, so the next room's mean is taken at once.
+  if (!interior_.active || !light_ || !roomPipeline_ || !roomEasePipeline_ || !cellCount_) {
+    if (roomPrimed_) {
+      vkCmdFillBuffer(cmd, roomBuffer_, 0, VK_WHOLE_SIZE, 0);
+      VkMemoryBarrier mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+      mb.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+      mb.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
+      vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                           VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, 0, 1, &mb, 0,
+                           nullptr, 0, nullptr);
+      roomPrimed_ = false;
+    }
+    return;
+  }
+  WalkPush push = walkPushFor(region_, top_, cellCount_, frame_.sunDir, atlasBricks_, glassy_, smokeCount_);
+  for (int a = 0; a < 3; ++a) push.room0[a] = static_cast<float>(interior_.origin[a]);
+  push.room0[3] = static_cast<float>(interior_.floorY);
+  push.room1[0] = static_cast<float>(interior_.roofY);
+  push.room1[1] = static_cast<float>(frame_.ambient);
+  push.room1[2] = static_cast<float>(frame_.sun);
+  push.room1[3] = static_cast<float>(frame_.skyFloor);
+  const VkDescriptorSet walkSets[2] = {walkSet_, smokeSet_};
+  VkMemoryBarrier mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+  mb.srcAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
+  mb.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
+  // Last frame's reads (the fragments) are done, and this frame's walks are in.
+  vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                       VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &mb, 0, nullptr, 0, nullptr);
+  vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, walkLayout_, 0, 2, walkSets, 0, nullptr);
+  vkCmdPushConstants(cmd, walkLayout_, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(push), &push);
+  vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, roomPipeline_);
+  const uint32_t samples = (cellCount_ + 6) / 7;
+  vkCmdDispatch(cmd, (samples + kWalkGroup - 1) / kWalkGroup, 1, 1);
+  vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &mb, 0,
+                       nullptr, 0, nullptr);
+  push.room0[0] = static_cast<float>(interior_.dt);
+  vkCmdPushConstants(cmd, walkLayout_, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(push), &push);
+  vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, roomEasePipeline_);
+  vkCmdDispatch(cmd, 1, 1, 1);
+  mb.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+  vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, 0, 1, &mb, 0,
+                       nullptr, 0, nullptr);
+  roomPrimed_ = true;
+}
+
 std::string TerrainPass::boxLightStats() const {
   if (!light_) return "box light: not built (no world)";
   const auto& d = region_.dims;
@@ -873,6 +930,7 @@ void TerrainPass::record(VkCommandBuffer cmd, VkExtent2D extent) {
   slicedAt_ = smokeNow_;
   const uint64_t listed = smokeListRevision_;
   recordSmokeUploads(cmd);  // the walks march the smoke
+  recordLiftUpload(cmd);
   const bool newList = listed != smokeListRevision_;
   bool relight = newList || (smoke_ && smoke_->growing(smokeNow_)), fullLight = newList;
   if (light_ && skyPipeline_ && sunPipeline_ && composePipeline_ && (walkSky_ || walkSun_ || composeSun_ || !lightReady_)) {
@@ -882,6 +940,7 @@ void TerrainPass::record(VkCommandBuffer cmd, VkExtent2D extent) {
   }
   // The cubes' light changes only with the walks, the list, or a cloud rolling out.
   if (relight) recordSmokeLight(cmd, fullLight);
+  recordRoom(cmd);
   // This frame's shadow cards, after the last frames' reads of them.
   {
     const size_t count = std::min<size_t>(frame_.sprites.size(), kMaxSpriteCards);
@@ -939,7 +998,9 @@ void TerrainPass::record(VkCommandBuffer cmd, VkExtent2D extent) {
     push.light[0] = static_cast<float>(frame_.ambient);
     push.light[1] = static_cast<float>(frame_.skyFloor);
     push.light[2] = frame_.boxLight ? 1.0f : 0.0f;
+    push.light[3] = static_cast<float>(interior_.dark);
     push.debug[0] = static_cast<float>(skip_);
+    for (int a = 0; a < 3; ++a) push.debug[1 + a] = static_cast<float>(interior_.origin[a]);
     constexpr VkShaderStageFlags kStages = VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT;
     const VkDescriptorSet drawSets[2] = {drawSet_, smokeSet_};
     vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, layout_, 0, 2, drawSets, 0, nullptr);
@@ -951,6 +1012,13 @@ void TerrainPass::record(VkCommandBuffer cmd, VkExtent2D extent) {
       vkCmdPushConstants(cmd, layout_, kStages, 0, sizeof(push), &push);
       vkCmdBindIndexBuffer(cmd, indices_, 0, VK_INDEX_TYPE_UINT32);
       vkCmdDrawIndexed(cmd, indexCount_, 1, 0, 0, 0);
+    }
+    // ... and the faces lifted blocks hid.
+    if (revealedCount_) {
+      vkCmdBindVertexBuffers(cmd, 0, 1, &revealedVertices_, &offset);
+      vkCmdBindIndexBuffer(cmd, revealedIndices_, 0, VK_INDEX_TYPE_UINT32);
+      vkCmdDrawIndexed(cmd, revealedCount_, 1, 0, 0, 0);
+      vkCmdBindVertexBuffers(cmd, 0, 1, &vertices_, &offset);
     }
     // 2. The sprites, each its own card.
     if (spritePipeline_ && !frame_.sprites.empty()) {
@@ -1066,8 +1134,9 @@ void TerrainPass::destroy() {
   cardBuffer_ = VK_NULL_HANDLE;
   cardMemory_ = VK_NULL_HANDLE;
   destroySmoke();
+  destroyLift();
   for (VkPipeline* p : {&pipeline_, &blendPipeline_, &spritePipeline_, &markerPipeline_, &smokePipeline_, &skyPipeline_,
-                        &sunPipeline_, &composePipeline_, &smokeLightPipeline_}) {
+                        &sunPipeline_, &composePipeline_, &smokeLightPipeline_, &roomPipeline_, &roomEasePipeline_}) {
     if (*p) vkDestroyPipeline(dev, *p, nullptr);
     *p = VK_NULL_HANDLE;
   }

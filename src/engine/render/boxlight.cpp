@@ -54,8 +54,9 @@ Vec3 glassCellTint(const uint8_t* rgba, int n, int i, int j, int k, bool alongX)
   for (int y = y0; y < y1; ++y) {
     for (int x = x0; x < x1; ++x, ++count) {
       const uint8_t* t = rgba + (static_cast<size_t>(y) * kTextureTexels + x) * 4;
-      const double a = t[3] / 255.0;
-      sum += Vec3{1 - a + a * srgbToLinear(t[0]), 1 - a + a * srgbToLinear(t[1]), 1 - a + a * srgbToLinear(t[2])};
+      // Stained glass colours all the light through it, however see-through
+      // it's painted: any alpha is glass (its colour), only none is a hole (white).
+      sum += t[3] == 0 ? Vec3{1, 1, 1} : Vec3{srgbToLinear(t[0]), srgbToLinear(t[1]), srgbToLinear(t[2])};
     }
   }
   return count ? sum * (1.0 / count) : Vec3{1, 1, 1};

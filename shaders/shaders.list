@@ -15,5 +15,7 @@ boxlight.sky boxlight.slang  skyMain compute
 boxlight.sun boxlight.slang  sunMain compute
 boxlight.compose boxlight.slang composeMain compute
 boxlight.smoke boxlight.slang smokeMain compute
+boxlight.room boxlight.slang roomMain compute
+boxlight.roomease boxlight.slang roomEase compute
 smoke.vert   smoke.slang     vsMain  vertex
 smoke.frag   smoke.slang     fsMain  fragment

@@ -28,6 +28,8 @@
 //                     the test area, frame by frame (game/movement.js)
 //   smoke.json        cloud spells cast on dev_level and the test area, no
 //                     models: every cube and its travel (core/smoke.js)
+//   interior.json     the roof, walls and inside found from cells under a
+//                     roof in dev_level and test_b (core/interior.js)
 import { readFileSync, writeFileSync, mkdirSync, copyFileSync, readdirSync } from 'node:fs';
 import { pathToFileURL, fileURLToPath } from 'node:url';
 import { dirname, join } from 'node:path';
@@ -486,6 +488,35 @@ world.clearWorldModels();
     });
   }
   json('smoke.json', out);
+}
+world.World.clear();
+world.clearWorldModels();
+
+// --- Interiors (core/interior.js): from every cell over a block that's under a roof, a spread of them ---
+{
+  const interior = await load('js/core/interior.js');
+  const out = {};
+  for (const name of ['dev_level', 'test_b']) {
+    world.World.clear();
+    world.clearWorldModels();
+    world.loadLevel(zone.unpackZone(readFileSync(join(golden, name + '.raw'))), new Map(), name);
+    const found = [];
+    for (const [key] of world.World) {
+      const [x, y, z] = key.split(",").map(Number);
+      if (world.getBlock(x, y + 1, z)) continue;
+      const cell = { x, y: y + 1, z };
+      const r = interior.buildInterior(cell);
+      if (r) found.push([cell, r]);
+    }
+    found.sort((a, b) => a[0].x - b[0].x || a[0].z - b[0].z || a[0].y - b[0].y);
+    const step = Math.max(1, Math.floor(found.length / 10));
+    out[name] = { under: found.length, cases: found.filter((_, i) => i % step === 0).slice(0, 10).map(([cell, r]) => ({
+      cell: [cell.x, cell.y, cell.z], roofY: r.roofY,
+      roof: [...r.roof].sort((a, b) => a - b),
+      walls: r.walls.map(w => [w.i, w.sides]).sort((a, b) => a[0] - b[0]),
+      inside: r.inside.map(c => [c.x, c.z]).sort((a, b) => a[0] - b[0] || a[1] - b[1]) })) };
+  }
+  json('interior.json', out);
 }
 world.World.clear();
 world.clearWorldModels();

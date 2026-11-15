@@ -165,7 +165,8 @@ std::optional<int> columnTop(const World& world, int x, int z) {
   return std::nullopt;
 }
 
-std::optional<Cell> pickTile(const World& world, const Vec3& origin, const Vec3& dir, double maxMetres) {
+std::optional<Cell> pickTile(const World& world, const Vec3& origin, const Vec3& dir, double maxMetres,
+                             const std::function<bool(int, int, int)>& passes) {
   // Amanatides & Woo over block cells: cell c spans (c - 0.5 .. c + 0.5) x kBlockMetres.
   const double o[3] = {origin.x / kBlockMetres + 0.5, origin.y / kBlockMetres + 0.5, origin.z / kBlockMetres + 0.5};
   const double d[3] = {dir.x, dir.y, dir.z};
@@ -182,7 +183,8 @@ std::optional<Cell> pickTile(const World& world, const Vec3& origin, const Vec3&
   while (tEnter <= maxMetres) {
     const double tExit = std::min({next[0], next[1], next[2]});
     if (c[1] < kYMin && d[1] <= 0) break;
-    if (c[1] <= kYMax + 1 && world.block(c[0], c[1], c[2]) && isStandable(world, c[0], c[1], c[2])) {
+    if (c[1] <= kYMax + 1 && world.block(c[0], c[1], c[2]) && !(passes && passes(c[0], c[1], c[2])) &&
+        isStandable(world, c[0], c[1], c[2])) {
       // Where the ray crosses the surface: at its level in the middle, then
       // at its level where that lands (a slope's plane).
       double level = surfaceLevel(world, c[0], c[1], c[2]);

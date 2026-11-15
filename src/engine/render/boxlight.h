@@ -22,10 +22,11 @@
 //
 // Glass tints what crosses it: each pane entered (a glass cell walked into
 // from outside glass) multiplies in its cell's tint, the mean of its share of
-// the glass's side texture, each texel letting through mix(white, its linear
-// colour, its alpha) - so stained glass throws its panes' colours and a clear
-// texel passes light untouched (WebBXB took the colour whole). Without art,
-// glass is white. Lamps and placed models come with their systems.
+// the glass's side texture, each texel letting through its linear colour
+// wherever it has any alpha (stained glass colours all the light through it,
+// however see-through it's painted) and white where it has none (a hole), so
+// stained glass throws its panes' colours (WebBXB took the colour whole, alpha
+// ignored). Without art, glass is white. Lamps and placed models come with their systems.
 #include <array>
 #include <cstdint>
 #include <vector>

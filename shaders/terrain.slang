@@ -23,14 +23,23 @@
 // where the box light's do, at the centres of the light cells in front of the
 // face, and blend as its read does (the four nearest across the face), so a
 // sprite's shadow steps and softens like the blocks'.
+//
+// Interiors (interiorcommon.slang): a lifted block shrinks into its cell's
+// centre, then collapses; only the clip position moves, so it's lit as it
+// was. Faces a lifted block hid (revealed, look bit 15) take the room's
+// ambient. Outside the building darkens.
 
 #include "lightread.slang"
+#include "interiorcommon.slang"
+// The room meter (boxlight.slang roomEase): words 4-6 the room's mean light.
+[[vk::binding(8, 0)]] StructuredBuffer<uint> roomMeter;
 
 struct Params {
   float4 row0, row1, row2, row3;  // the view-projection, by row
   float4 sun;                     // xyz toward the sun, w its light
-  float4 light;                   // x the ambient's light, y the sky floor, z 1 with the box light on
-  float4 debug;                   // x the parts of the shading left out (kSkip*)
+  float4 light;                   // x the ambient's light, y the sky floor, z 1 with the box light on,
+                                  // w how dark outside the building goes (interiors)
+  float4 debug;                   // x the parts of the shading left out (kSkip*), yzw the lift mask's origin
 };
 [[vk::push_constant]] ConstantBuffer<Params> params;
 
@@ -66,7 +75,21 @@ struct VertexOut {
 
 [shader("vertex")]
 VertexOut vsMain(VertexIn in) {
-  const float4 p = float4(in.pos, 1.0);
+  // The block this vertex is on: a step in from the face, toward its middle.
+  const uint d = (in.look >> 12) & 7u;
+  const float s = (d & 1u) != 0u ? -1.0 : 1.0;
+  const float3 n = d < 2u ? float3(s, 0, 0) : (d < 4u ? float3(0, s, 0) : float3(0, 0, s));
+  const float3 t1 = d < 2u ? float3(0, 1, 0) : float3(1, 0, 0);
+  const float3 t2 = d < 4u ? float3(0, 0, 1) : float3(0, 1, 0);
+  const float3 inward = in.pos - n * 0.02 + (t1 * (0.5 - in.ab.x) + t2 * (0.5 - in.ab.y)) * 0.02;
+  const int3 cell = int3(floor(inward / 1.5 + 0.5));
+  // Lifted, it shrinks into the cell's centre, and at the end collapses.
+  const float lifted = liftAt(cell, params.debug.yzw);
+  const float3 centre = float3(cell) * 1.5;
+  // A face a lifted block hid shows only while the block across it is lifted
+  // (WebBXB occlusionRevealTSL); otherwise it collapses, drawing nothing.
+  const bool hidden = (in.look & 0x8000u) != 0u && liftAt(cell + int3(n), params.debug.yzw) <= 0.0;
+  const float4 p = float4(lifted >= 0.999 || hidden ? centre : centre + (in.pos - centre) * (1.0 - lifted), 1.0);
   VertexOut out;
   out.position = float4(dot(params.row0, p), dot(params.row1, p), dot(params.row2, p), dot(params.row3, p));
   out.ab = in.ab;
@@ -194,6 +217,15 @@ static const uint kSkipArt = 8;           // the texture read
 
 float4 shade(VertexOut in) {
   const uint skip = uint(params.debug.x);
+  // A face a lifted block hid (the cut): its texture in the room's mean light, by form (top 1, side 0.8, bottom 0.6).
+  if ((in.look & 0x8000u) != 0u) {
+    const int2 tx = int2(floor(clamp(in.ab, 0.0, 0.99999) * kTexels));
+    const uint dd = (in.look >> 12) & 7u;
+    const float4 a = art.Load(int4(artPixel(tx, dd), int(in.look & 0xFFFu), 0));
+    const float form = dd == 2u ? 1.0 : (dd == 3u ? 0.6 : 0.8);
+    const float3 roomLight = float3(asfloat(roomMeter[4]), asfloat(roomMeter[5]), asfloat(roomMeter[6]));
+    return float4(a.rgb * roomLight * form / kPi, a.a);
+  }
   const float3 n = normalize(float3(snorm8(in.packed), snorm8(in.packed >> 8), snorm8(in.packed >> 16)));
   const int2 texel = int2(floor(clamp(in.ab, 0.0, 0.99999) * kTexels));
   const float4 albedo = (skip & kSkipArt) != 0 ? float4(0.8, 0.8, 0.8, 1.0)
@@ -218,10 +250,11 @@ float4 shade(VertexOut in) {
 float4 fsMain(VertexOut in) : SV_Target {
   const float4 c = shade(in);
   if (c.a < 0.5) discard;
-  return float4(c.rgb, 1.0);
+  return float4(c.rgb * outsideShade(in.world, params.debug.yzw, params.light.w), 1.0);
 }
 
 [shader("fragment")]
 float4 fsBlend(VertexOut in) : SV_Target {
-  return shade(in);
+  const float4 c = shade(in);
+  return float4(c.rgb * outsideShade(in.world, params.debug.yzw, params.light.w), c.a);
 }

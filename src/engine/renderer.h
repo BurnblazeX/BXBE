@@ -55,6 +55,7 @@ class Renderer {
   void setArt(const TerrainArt* art, uint64_t generation) { terrain_.setArt(art, generation); }
   void setSprites(const SpriteSet* set, uint64_t generation) { terrain_.setSprites(set, generation); }
   void setSmoke(const SmokeClouds* smoke, double now) { terrain_.setSmoke(smoke, now); }
+  void setInterior(const InteriorFrame& interior) { terrain_.setInterior(interior); }
   uint32_t smokeCubes() const { return terrain_.smokeCubes(); }
   std::string boxLightStats() const { return terrain_.boxLightStats(); }
   void boxLightWalkEveryFrame(int which) { terrain_.setWalkEveryFrame(which); }

@@ -16,6 +16,7 @@
 // of depth bias of its own, so faces of two cubes crossing flush don't flicker.
 
 #include "smokecommon.slang"
+#include "interiorcommon.slang"
 [[vk::binding(3, 1)]] StructuredBuffer<float4> smokeLight;
 
 struct Params {
@@ -118,5 +119,5 @@ float4 fsMain(VertexOut in) : SV_Target {
   const float3 c = in.direct * sunL * (0.45 + 0.55 * max(dot(in.normal, params.sun.xyz), 0.0)) +
                    in.scattered * sunL * (1.0 + thin) +
                    in.iso * skyL * (0.8 + 0.2 * in.normal.y) * (1.0 + thin * 0.25);
-  return float4(c * in.colour, 1.0);
+  return float4(c * in.colour * outsideShade(in.world, params.debug.yzw, params.light.w), 1.0);
 }

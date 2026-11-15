@@ -15,6 +15,7 @@
 // a character climbs one smoothly. A step may rise or drop a Grid cell, a
 // third of a tile - a slab, a tread; more needs steps, a slope or a jump.
 #include <array>
+#include <functional>
 #include <optional>
 
 #include "engine/vec.h"
@@ -77,7 +78,9 @@ std::optional<int> columnTop(const World& world, int x, int z);
 // first: what a click lands on (WebBXB core/pickgrid.js pickTop). It goes on
 // past the sides of blocks, as WebBXB's does, and past blocks with no
 // headroom; nullopt when it meets none within maxMetres.
-std::optional<Cell> pickTile(const World& world, const Vec3& origin, const Vec3& dir, double maxMetres = 400);
+// passes: cells the ray goes through as if empty (an interior's lifted roof).
+std::optional<Cell> pickTile(const World& world, const Vec3& origin, const Vec3& dir, double maxMetres = 400,
+                             const std::function<bool(int, int, int)>& passes = {});
 
 // The standing surface's height (world metres) round a square on the tile,
 // `half` of a block from its middle: the corners and the edges' middles,

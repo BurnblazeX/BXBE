@@ -61,6 +61,7 @@
 #include "engine/world/world.h"
 #include "engine/world/character.h"
 #include "engine/world/ground.h"
+#include "engine/world/interior.h"
 #include "engine/world/movement.h"
 #include "engine/world/smoke.h"
 #include "engine/world/world_commands.h"
@@ -326,25 +327,48 @@ int run(const Args& args, const Store& store) {
   Character player;
   bool hasPlayer = false;
   bool freeCam = false;
-  auto standRig = [&](int x, int z) {
-    const auto y = columnTop(world, x, z);
+  // Interiors (world/interior.h): under a roof, the roof and the walls facing
+  // the camera lift away and outside the building darkens. Clicks pass
+  // through what's lifted.
+  std::optional<Interior> interior;
+  std::optional<Cell> interiorAt;
+  uint64_t interiorWorld = UINT64_MAX;
+  double underRoof = 0, outside = 0;  // seconds under it; how dark outside has eased in
+  Cell maskAt = maskOrigin({0, 0, 0});
+  std::unordered_map<int, double> lifting;
+  std::vector<uint8_t> liftMask(static_cast<size_t>(kInteriorDims[0]) * kInteriorDims[1] * kInteriorDims[2] +
+                                static_cast<size_t>(kInteriorDims[0]) * kInteriorDims[2]);
+  std::vector<std::array<int, 2>> insideCols;  // kept while the dark eases out
+  std::vector<std::array<int, 3>> interiorCells;  // world cells this room's roof and walls take
+  std::vector<std::array<int, 3>> liftable;       // and the last room's, until they've grown back
+  uint64_t liftRevision = 1, liftableRevision = 1;
+  std::unordered_map<int, double> liftTargets;  // this frame's, kept while nothing they depend on changes
+  int targetsFacing = -1;
+  bool targetsLifted = false, liftSettled = false, liftingWasEmpty = true;
+  auto liftedAt = [&](int x, int y, int z) {
+    const int i = maskIndex(maskAt, x, y, z);
+    const auto it = i >= 0 ? lifting.find(i) : lifting.end();
+    return it != lifting.end() && it->second > 0.5;
+  };
+  auto standRig = [&](int x, int z, std::optional<int> level = std::nullopt) {
+    const auto y = level && world.block(x, *level, z) ? level : columnTop(world, x, z);
     rig.pivot = y ? standPosition(world, {x, *y, z}) : Vec3{x * kBlockMetres, 0, z * kBlockMetres};
     if (y && hasPlayer) spawnCharacter(world, player, {x, *y, z}, kPlayerId);
   };
-  console.addCommand("cam", "cam [turn <quarters> | at <x> <z>]",
+  console.addCommand("cam", "cam [turn <quarters> | at <x> <z> [y]]",
                      "the camera: where it looks, or turn it (Q/E) or stand its pivot (and the player) on a column, settled at once",
                      [&](const CommandArgs& a, CommandOutput& out) {
-                       int v[2] = {};
+                       int v[3] = {};
                        auto num = [](const std::string& s, int* r) {
                          const auto res = std::from_chars(s.data(), s.data() + s.size(), *r);
                          return res.ec == std::errc{} && res.ptr == s.data() + s.size();
                        };
                        if (a.size() == 3 && a[1] == "turn" && num(a[2], &v[0])) {
                          rig.rotationStep = v[0];
-                       } else if (a.size() == 4 && a[1] == "at" && num(a[2], &v[0]) && num(a[3], &v[1])) {
-                         standRig(v[0], v[1]);
+                       } else if ((a.size() == 4 || a.size() == 5) && a[1] == "at" && num(a[2], &v[0]) && num(a[3], &v[1])) {
+                         standRig(v[0], v[1], a.size() == 5 && num(a[4], &v[2]) ? std::optional<int>(v[2]) : std::nullopt);
                        } else if (a.size() != 1) {
-                         return out.fail("usage: cam [turn <quarters> | at <x> <z>]");
+                         return out.fail("usage: cam [turn <quarters> | at <x> <z> [y]]");
                        }
                        if (a.size() > 1) rig.settle();
                        out.print(std::format("pivot {:.2f} {:.2f} {:.2f}, turn {} (heading {:.1f} deg), {:.1f} m at {:.1f} deg",
@@ -545,6 +569,8 @@ int run(const Args& args, const Store& store) {
 #else
   constexpr bool kTouch = false;
 #endif
+  Cvar& interiorsOn = cvars.addBool("interiors", true, "under a roof, the roof and the walls facing the camera lift away");
+  Cvar& interiorDark = cvars.addFloat("interior_dark", kOutsideDark, 0, 1, "how far outside the building darkens under a lifted roof");
   Cvar& touchButtons = cvars.addBool("touch_buttons", kTouch, "Q, E, Cast and the console key as buttons, bottom left (phones)");
   // The scene's resolution, a fraction of the picture's a side: phones start at half.
   Cvar& renderScale = cvars.addFloat("render_scale", kTouch ? 0.5 : 1.0, 0.25, 1.0,
@@ -690,7 +716,7 @@ int run(const Args& args, const Store& store) {
   auto pickAt = [&](double sx, double sy) -> std::optional<Cell> {
     const auto [w, h] = targetSize();
     const Vec3 dir = rig.rayThrough(sx * 2 - 1, 1 - sy * 2, h ? static_cast<double>(w) / h : 1.0);
-    return pickTile(world, rig.eye(), dir);
+    return pickTile(world, rig.eye(), dir, 400, liftedAt);
   };
   // run: a double click's, sprinting there.
   auto clickAt = [&](double sx, double sy, bool run) -> std::optional<Cell> {
@@ -1275,6 +1301,7 @@ int run(const Args& args, const Store& store) {
       rig.settle();
     }
     lap(PerfGraph::Scene);
+
     WalkKeys keys = heldFrames > 0 ? heldKeys : WalkKeys{};
     if (heldFrames > 0) --heldFrames;
     if (windowed && !devui.wantsKeyboard()) {
@@ -1347,6 +1374,100 @@ int run(const Args& args, const Store& store) {
           s.shadowRow = anim->rows >= 4 ? lpcRow(player.facing, sunTurn) : 0;
           view.sprites.push_back(s);
         }
+      }
+      // The interior round the player: found again when it moves a cell or the world
+      // changes, lifted after kRoofDelay under the roof, each cell eased.
+      {
+        const double realDt = std::min(frameSeconds, 0.1);
+        const bool on = interiorsOn.getBool() && hasPlayer && !freeCam;
+        const std::optional<Cell> cell = on ? std::optional<Cell>(interiorCell(player.walker.position)) : std::nullopt;
+        // The mask's bytes are relative to its origin: written again whenever it or the room moves.
+        bool rewrite = false;
+        if (cell != interiorAt || world.blocks().revision() != interiorWorld) {
+          rewrite = true;
+          interiorAt = cell;
+          interiorWorld = world.blocks().revision();
+          interior = cell ? buildInterior(world, *cell) : std::nullopt;
+          if (cell && maskOrigin(*cell) != maskAt) {
+            const Cell next = maskOrigin(*cell);
+            lifting = rekeyCells(lifting, maskAt, next);
+            maskAt = next;
+            ++liftRevision;
+          }
+          std::vector<std::array<int, 3>> cells;
+          if (interior) {
+            const auto [W, H, D] = kInteriorDims;
+            const auto add = [&](int i) { cells.push_back({maskAt.x + i % W, maskAt.y + (i / W) % H, maskAt.z + i / (W * H)}); };
+            for (int i : interior->roof) add(i);
+            for (const auto& wall : interior->walls) add(wall.i);
+            std::sort(cells.begin(), cells.end());
+            insideCols = interior->inside;
+          }
+          interiorCells = std::move(cells);
+        }
+        underRoof = interior ? underRoof + realDt : 0;
+        const bool lifted = interior && underRoof >= kRoofDelay;
+        // The targets again only when the room, the side the camera faces or the lift changes;
+        // the cells eased only until they've settled.
+        const double aheadX = -std::sin(rig.heading), aheadZ = -std::cos(rig.heading);
+        int facing = 0;
+        for (int bit = 0; bit < 4; ++bit) {
+          if (-(kSideDirs[bit][0] * aheadX + kSideDirs[bit][1] * aheadZ) > kFacingCos) facing |= 1 << bit;
+        }
+        if (rewrite || facing != targetsFacing || lifted != targetsLifted) {
+          liftTargets = lifted ? interiorTargets(&*interior, aheadX, aheadZ) : std::unordered_map<int, double>{};
+          targetsFacing = facing;
+          targetsLifted = lifted;
+          liftSettled = false;
+        }
+        bool changed = rewrite;
+        if (!liftSettled) {
+          if (easeCells(lifting, liftTargets, realDt)) {
+            changed = true;
+          } else {
+            liftSettled = true;
+          }
+        }
+        // The faces lifted blocks hide: this room's cells, and the last room's
+        // too until every cell has grown back (else they'd go before the blocks
+        // are whole, and the room shows through). Again when the room changes
+        // or the last cell has grown back.
+        if (rewrite || lifting.empty() != liftingWasEmpty) {
+          liftingWasEmpty = lifting.empty();
+          std::vector<std::array<int, 3>> want = interiorCells;
+          if (!lifting.empty()) {
+            want.insert(want.end(), liftable.begin(), liftable.end());
+            std::sort(want.begin(), want.end());
+            want.erase(std::unique(want.begin(), want.end()), want.end());
+          }
+          if (want != liftable) liftable = std::move(want), ++liftableRevision;
+        }
+        const double wantDark = lifted ? 1.0 : 0.0;
+        if (outside != wantDark) {
+          outside = wantDark > outside ? std::min(1.0, outside + realDt / kCellEase) : std::max(0.0, outside - realDt / kCellEase);
+          changed = true;
+        }
+        if (changed) {
+          std::fill(liftMask.begin(), liftMask.end(), 0);
+          for (const auto& [i, v] : lifting) liftMask[i] = static_cast<uint8_t>(std::lround(std::clamp(v, 0.0, 1.0) * 255));
+          const size_t cols = static_cast<size_t>(kInteriorDims[0]) * kInteriorDims[1] * kInteriorDims[2];
+          for (const auto& [x, z] : insideCols) {
+            const int i = x - maskAt.x, k = z - maskAt.z;
+            if (i >= 0 && k >= 0 && i < kInteriorDims[0] && k < kInteriorDims[2]) liftMask[cols + i + kInteriorDims[0] * k] = 255;
+          }
+          ++liftRevision;
+        }
+        InteriorFrame f;
+        f.origin = {maskAt.x, maskAt.y, maskAt.z};
+        f.dark = interiorDark.getFloat() * outside;
+        f.mask = &liftMask;
+        f.maskRevision = liftRevision;
+        f.liftable = &liftable;
+        f.liftableRevision = liftableRevision;
+        f.active = interior.has_value() || outside > 0;
+        if (interior) f.floorY = interiorAt->y, f.roofY = interior->roofY;
+        f.dt = realDt;
+        renderer.setInterior(f);
       }
       // The smoke round the bodies in it (the player's turned silhouette), on its clock.
       {

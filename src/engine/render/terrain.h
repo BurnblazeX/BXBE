@@ -29,6 +29,12 @@
 // every frame from the box light's walks; the cubes are drawn after the
 // sprites (shaders/smoke.slang, smokecommon.slang).
 //
+// Interiors (world/interior.h; terrain_interior.cpp): a mask round the player
+// says how far each cell is lifted (the terrain's vertices shrink lifted
+// blocks into their centres) and which columns are inside the building
+// (outside darkens). The faces a lifted block hid are a small mesh of their
+// own, rebuilt when the cells that can lift change.
+//
 // The box light (render/boxlight.h): rebuilt with the mesh, its masks and
 // surface cells go up to the GPU, where two kernels walk them - the sky's
 // when the world changes, the sun's when it has turned a hundredth of a
@@ -78,6 +84,21 @@ struct TileMarker {
   double alpha = 0.8;
 };
 
+// The interiors this frame: the lift mask (world/interior.h's layout: a byte
+// a cell, 0..255, then a byte a column, 255 inside), its origin, how dark
+// outside goes, and the cells that can lift (for the faces they hide).
+struct InteriorFrame {
+  std::array<int, 3> origin{};
+  double dark = 0;
+  const std::vector<uint8_t>* mask = nullptr;
+  uint64_t maskRevision = 0;
+  bool active = false;        // under a roof (or easing out of one): the room meter runs
+  int floorY = 0, roofY = 0;  // the room's block levels, floor in, roof out
+  double dt = 0;              // the frame's seconds, for the room meter's ease
+  const std::vector<std::array<int, 3>>* liftable = nullptr;
+  uint64_t liftableRevision = 0;
+};
+
 // What a frame draws the terrain with.
 struct TerrainFrame {
   Mat4 viewProjection;
@@ -109,6 +130,7 @@ class TerrainPass {
   void setSprites(const SpriteSet* set, uint64_t generation) { sprites_ = set, spriteGeneration_ = generation; }
   // The clouds, and the smoke's clock now (seconds); null for none.
   void setSmoke(const SmokeClouds* smoke, double now) { smoke_ = smoke, smokeNow_ = now; }
+  void setInterior(const InteriorFrame& interior) { interior_ = interior; }
   // For measuring: walks again every frame, 1 the sun's, 2 the sky's too (gpuprofile's terrain then includes them).
   void setWalkEveryFrame(int which) { walkEveryFrame_ = which; }
   // For profiling: parts of the shading left out (shaders/terrain.slang kSkip*).
@@ -139,6 +161,12 @@ class TerrainPass {
   bool growSmoke(uint32_t cubes);
   void recordSmokeUploads(VkCommandBuffer cmd);
   void recordSmokeLight(VkCommandBuffer cmd, bool full);
+  // terrain_interior.cpp
+  bool createLift();
+  void destroyLift();
+  void buildRevealed();
+  void recordLiftUpload(VkCommandBuffer cmd);
+  void recordRoom(VkCommandBuffer cmd);
   uint32_t slice(uint32_t total) const;
 
   Gpu* gpu_ = nullptr;
@@ -180,6 +208,27 @@ class TerrainPass {
   std::array<uint64_t, 8> smokeSlotRevision_{};
   std::array<std::array<float, 6>, 8> smokeBounds_{};  // each slot's tight bounds, min then max
   uint64_t smokeListRevision_ = 0, smokeWalkedRevision_ = 0;
+  // Interiors: the lift mask (set 0, binding 7) and the faces lifted blocks hide.
+  InteriorFrame interior_;
+  VkBuffer liftBuffer_ = VK_NULL_HANDLE;
+  VmaAllocation liftMemory_ = VK_NULL_HANDLE;
+  uint64_t liftUploaded_ = UINT64_MAX, revealedFor_ = 0;
+  VkBuffer revealedVertices_ = VK_NULL_HANDLE, revealedIndices_ = VK_NULL_HANDLE;
+  VmaAllocation revealedVertexMemory_ = VK_NULL_HANDLE, revealedIndexMemory_ = VK_NULL_HANDLE;
+  uint32_t revealedCount_ = 0;
+  // Buffers replaced while a frame in flight may read them, freed kRetireFrames on.
+  struct Retired {
+    VkBuffer buffer;
+    VmaAllocation memory;
+    uint64_t at;
+  };
+  static constexpr uint64_t kRetireFrames = 4;
+  std::vector<Retired> retired_;
+  uint64_t retireFrame_ = 0;
+  VkPipeline roomPipeline_ = VK_NULL_HANDLE, roomEasePipeline_ = VK_NULL_HANDLE;
+  VkBuffer roomBuffer_ = VK_NULL_HANDLE;  // the room meter: sums, a count, the eased mean
+  VmaAllocation roomMemory_ = VK_NULL_HANDLE;
+  bool roomPrimed_ = true;  // so the first frame clears it
   VkImage light_ = VK_NULL_HANDLE;
   VmaAllocation lightMemory_ = VK_NULL_HANDLE;
   VkImageView lightView_ = VK_NULL_HANDLE;

@@ -26,6 +26,9 @@ struct Params {
                // y the smoke cubes drawn; z, w the slice compose and smoke take this
                // frame (from z, w of them, wrapping round)
   float4 world;  // xyz the light cell coordinate of world 0 (minus), w metres a cell
+  float4 room0;  // the interior: xyz the lift mask's origin, w the room's floor (block y)
+  float4 room1;  // x the roof (block y), y the ambient's light, z the sun's, w the sky floor
+  // (the room meter's ease also takes room0.x as the frame's seconds: see roomEase)
 };
 [[vk::push_constant]] ConstantBuffer<Params> params;
 
@@ -39,6 +42,9 @@ struct Params {
 [[vk::binding(7, 0)]] StructuredBuffer<uint> glassAt;  // per block: where its cells' tints start, 0 none
 [[vk::binding(8, 0)]] StructuredBuffer<uint> tints;    // rgb a byte each, bit 24 a glass cell
 [[vk::binding(9, 0)]] RWStructuredBuffer<uint> sunWalked;  // per cell: the sun's walk, rgb a byte each
+[[vk::binding(10, 0)]] StructuredBuffer<uint> liftMask;     // the interiors' (interiorcommon.slang's layout)
+// The room meter: rgb sums and a count (fixed point, 1/256), then the eased mean light (floats), primed.
+[[vk::binding(11, 0)]] RWStructuredBuffer<uint> room;
 
 #include "smokecommon.slang"
 // Per smoke cube, three float4: the sun direct, the sun scattered in the smoke, the sky (smoke.slang).
@@ -242,4 +248,58 @@ void smokeMain(uint3 id: SV_DispatchThreadID) {
   smokeLight[3 * i] = float4(direct, 0.0);
   smokeLight[3 * i + 1] = float4(scattered, 0.0);
   smokeLight[3 * i + 2] = float4(iso, 0.0);
+}
+
+// --- The room meter (WebBXB gpu/roommeter.js) ---
+// A face a lifted block hid is buried in what the box light sees, so it takes
+// the room's light: the mean over every 7th surface cell inside the building
+// (its column inside, between the floor and the roof) of what a face there
+// gets - the ambient by the sky it sees, the sun (through glass, coloured) at
+// a mean slant. One value for every cut face, eased.
+static const uint kRoomStride = 7u;
+static const float kRoomFixed = 256.0;
+
+uint maskByteAt(uint i) { return (liftMask[i >> 2] >> ((i & 3u) * 8u)) & 255u; }
+
+[shader("compute")]
+[numthreads(64, 1, 1)]
+void roomMain(uint3 id: SV_DispatchThreadID) {
+  const uint at = id.x * kRoomStride;
+  if (int(at) >= params.size.w) return;
+  const int3 c = cellAt(cells[at]);
+  const int3 b = int3(floor(cellWorld(c) / 1.5 + 0.5));
+  const int3 l = b - int3(params.room0.xyz);
+  if (any(l.xz < 0) || any(l.xz >= int2(64, 64)) || b.y < int(params.room0.w) || b.y >= int(params.room1.x)) return;
+  if (maskByteAt(64u * 32u * 64u + uint(l.x + 64 * l.z)) == 0u) return;
+  const uint w = sunWalked[at];
+  const float3 sun = float3(float(w & 255u), float((w >> 8) & 255u), float((w >> 16) & 255u)) / 255.0 *
+                     smokeSun(cellWorld(c), params.sun.xyz);
+  const float open = sky[at] * smokeSky(cellWorld(c));
+  const float3 light = params.room1.y * 0.95 * lerp(params.room1.w, 1.0, open) + params.room1.z * sun * 0.5;
+  const uint3 q = uint3(round(saturate(light / 4.0) * 4.0 * kRoomFixed));
+  InterlockedAdd(room[0], q.x);
+  InterlockedAdd(room[1], q.y);
+  InterlockedAdd(room[2], q.z);
+  InterlockedAdd(room[3], 1u);
+}
+
+// One thread: the mean toward this frame's (over half a second; at once on
+// entering a room), and the sums cleared. room0.x: the frame's seconds.
+[shader("compute")]
+[numthreads(1, 1, 1)]
+void roomEase(uint3 id: SV_DispatchThreadID) {
+  const uint n = room[3];
+  if (n > 0u) {
+    const float3 mean = float3(float(room[0]), float(room[1]), float(room[2])) / (float(n) * kRoomFixed);
+    const float3 was = float3(asfloat(room[4]), asfloat(room[5]), asfloat(room[6]));
+    const float3 eased = room[7] != 0u ? lerp(was, mean, saturate(params.room0.x / 0.5)) : mean;
+    room[4] = asuint(eased.x);
+    room[5] = asuint(eased.y);
+    room[6] = asuint(eased.z);
+    room[7] = 1u;
+  }
+  room[0] = 0u;
+  room[1] = 0u;
+  room[2] = 0u;
+  room[3] = 0u;
 }
