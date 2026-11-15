@@ -12,13 +12,20 @@
 // brick it lies against, so a filtered read stays in one brick. A walk
 // crosses a block with no solid cell in one step (boxRaySkipping).
 // Each pane of glass entered multiplies in its cell's tint (boxRay).
+// The cloud spells' smoke (smokecommon.slang) shades the sun past it, a
+// quarter cube at a time, and the sky over it.
+//   smoke the light on each smoke cube drawn, every frame: the sun walked to
+//         from its centre, through the smoke, and the sky straight up.
 
 struct Params {
   int4 dims;   // the region in cells; w the top (local y over the highest solid cell)
   int4 size;   // the region in blocks; w how many surface cells
   float4 sun;  // xyz toward the sun, w the sky's reach in cells
   int4 grid;   // cells a block, bricks along the texture's x and y, u32s of a block's mask
-  int4 glass;  // x 1 when the world has glass: walks take tints, and the sun's colour is stored
+  int4 glass;  // x 1 when the world has glass: walks take tints, and the sun's colour is stored;
+               // y the smoke cubes drawn; z, w the slice compose and smoke take this
+               // frame (from z, w of them, wrapping round)
+  float4 world;  // xyz the light cell coordinate of world 0 (minus), w metres a cell
 };
 [[vk::push_constant]] ConstantBuffer<Params> params;
 
@@ -31,6 +38,14 @@ struct Params {
 [[vk::binding(6, 0)]] [[vk::image_format("rgba8")]] RWTexture3D<float4> tint;  // the sun's colour, laid out as lit
 [[vk::binding(7, 0)]] StructuredBuffer<uint> glassAt;  // per block: where its cells' tints start, 0 none
 [[vk::binding(8, 0)]] StructuredBuffer<uint> tints;    // rgb a byte each, bit 24 a glass cell
+[[vk::binding(9, 0)]] RWStructuredBuffer<uint> sunWalked;  // per cell: the sun's walk, rgb a byte each
+
+#include "smokecommon.slang"
+// Per smoke cube, three float4: the sun direct, the sun scattered in the smoke, the sky (smoke.slang).
+[[vk::binding(3, 1)]] RWStructuredBuffer<float4> smokeLight;
+
+// A light cell's centre in world metres.
+float3 cellWorld(int3 c) { return (float3(c) + params.world.xyz) * params.world.w; }
 
 static const int kSkyRays = 13;
 static const uint kNoBrick = 0xFFFFFFFFu;
@@ -169,10 +184,62 @@ void skyMain(uint3 id: SV_DispatchThreadID) {
 void sunMain(uint3 id: SV_DispatchThreadID) {
   if (int(id.x) >= params.size.w) return;
   const int3 c = cellAt(cells[id.x]);
-  const float3 sun = params.sun.y > 0.0 ? walk(c, params.sun.xyz, 1e30) : float3(0.0, 0.0, 0.0);
+  const float3 s = params.sun.y > 0.0 ? walk(c, params.sun.xyz, 1e30) : float3(0.0, 0.0, 0.0);
+  const uint3 q = uint3(round(saturate(s) * 255.0));
+  sunWalked[id.x] = q.x | (q.y << 8) | (q.z << 16);
+}
+
+// The sun's walk kept (sunMain), through the smoke as it is now, into the
+// cell's texel: every frame while a cloud rolls out, with no walking.
+[shader("compute")]
+[numthreads(64, 1, 1)]
+void composeMain(uint3 id: SV_DispatchThreadID) {
+  if (int(id.x) >= params.glass.w) return;
+  const uint at = (uint(params.glass.z) + id.x) % uint(params.size.w);
+  const int3 c = cellAt(cells[at]);
+  const uint w = sunWalked[at];
+  float3 sun = float3(float(w & 255u), float((w >> 8) & 255u), float((w >> 16) & 255u)) / 255.0;
+  const float3 p = cellWorld(c);
+  if (any(sun > 0.0)) sun *= smokeSun(p, params.sun.xyz);
   // a: the sun here is coloured by glass, so a read near it needs the tint
   // texture; elsewhere r is the whole answer (the tint holds the same grey).
   const float grey = dot(sun, float3(1.0, 1.0, 1.0)) / 3.0;
   const float tinted = any(abs(sun - grey) > 0.5 / 255.0) ? 1.0 : 0.0;
-  store(c, float4(grey, sky[id.x], 1.0, tinted), sun);
+  store(c, float4(grey, sky[at] * smokeSky(p), 1.0, tinted), sun);
+}
+
+// Whether smoke cube i is seen now (smoke.slang has the same test).
+bool cubeShown(int i) {
+  const float4 a = smokeCubes[3 * i], e = smokeCubes[3 * i + 1], s = smokeCubes[3 * i + 2];
+  const int k = int(a.w);
+  const float since = clouds.head.x - clouds.slot[k].lo.w;
+  return since < e.y * clouds.slot[k].hi.w + kGrowIn + kEnclosedDelay || clouds.head.x < s.x;
+}
+
+[shader("compute")]
+[numthreads(64, 1, 1)]
+void smokeMain(uint3 id: SV_DispatchThreadID) {
+  if (int(id.x) >= params.glass.w) return;
+  const int i = int((uint(params.glass.z) + id.x) % uint(params.glass.y));
+  float3 direct = float3(0.0, 0.0, 0.0), scattered = direct, iso = direct;
+  if (cubeShown(i)) {
+    const float3 p = smokeCubes[3 * i].xyz;
+    // The light cell at the cube's centre (a corner of eight: the one up and
+    // along +x, +z), and the world's sun and sky from there.
+    const int3 c = int3(floor(p / params.world.w - params.world.xyz + 0.5 + 1e-3));
+    const int3 d = params.dims.xyz;
+    const bool inside = all(c >= 0) && all(c < d);
+    float3 sunIn = params.sun.y > 0.0 ? (inside ? walk(c, params.sun.xyz, 1e30) : float3(1.0, 1.0, 1.0)) : float3(0.0, 0.0, 0.0);
+    const float open = inside ? dot(walk(c, float3(0.0, 1.0, 0.0), params.sun.w), float3(1.0, 1.0, 1.0)) / 3.0 : 1.0;
+    // Through the smoke: the sun falls off to nothing at eight cubes, and
+    // the glow spreads what gets through (WebBXB gpu/smoke.js).
+    const float transmission = smokeSun(p, params.sun.xyz);
+    const float glow = transmission * (1.0 - transmission) * 0.8;
+    direct = sunIn * (transmission - glow);
+    scattered = sunIn * glow;
+    iso = float3(open, open, open) * smokeSky(p);
+  }
+  smokeLight[3 * i] = float4(direct, 0.0);
+  smokeLight[3 * i + 1] = float4(scattered, 0.0);
+  smokeLight[3 * i + 2] = float4(iso, 0.0);
 }

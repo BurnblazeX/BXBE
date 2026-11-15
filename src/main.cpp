@@ -62,6 +62,7 @@
 #include "engine/world/character.h"
 #include "engine/world/ground.h"
 #include "engine/world/movement.h"
+#include "engine/world/smoke.h"
 #include "engine/world/world_commands.h"
 #include "version.h"
 
@@ -435,14 +436,29 @@ int run(const Args& args, const Store& store) {
     log::info("textures: {} layers from {}", art.layers - 1, terrainDir.string());
     renderer.setArt(&art, ++artGeneration);
   };
+  // The player as a body in smoke (world/smoke.h): its idle frame facing the
+  // camera, turned about its upright axis.
+  SpriteProfile playerProfile;
   auto loadSprites = [&] {
     const auto dir = playerDir();
     playerSprites = dir.empty() ? SpriteSet{} : loadSpriteSet(dir);
     spriteStamp = dir.empty() ? std::string{} : bxbe::spriteStamp(dir);
     for (const std::string& p : playerSprites.problems) log::warn("sprites: {}", p);
+    playerProfile = {};
     if (!playerSprites.empty()) {
       log::info("sprites: {}, {} animations, feet at row {}", playerSprites.name, playerSprites.anims.size(),
                 playerSprites.feetRow);
+      const SpriteAnim* idle = playerSprites.anim("idle");
+      if (!idle) idle = &playerSprites.anims.front();
+      const int row = idle->rows >= 4 ? lpcRow(kFaceS, 0) : 0;
+      const size_t stride = static_cast<size_t>(playerSprites.width) * 4;
+      const uint8_t* frame = playerSprites.rgba.data() +
+                             static_cast<size_t>(idle->layer) * playerSprites.height * stride +
+                             static_cast<size_t>(row) * kSpriteFrame * stride;
+      const int rows = std::clamp(playerSprites.feetRow + 1, 1, kSpriteFrame);
+      constexpr double kPixelMetres = 1.0 / 16;  // shaders/sprite.slang: 16 a metre
+      playerProfile = silhouetteRadii(frame, kSpriteFrame, rows, static_cast<int>(stride), kSpriteFrame * kPixelMetres,
+                                      rows * kPixelMetres);
     }
     renderer.setSprites(&playerSprites, ++spriteGeneration);
   };
@@ -529,7 +545,7 @@ int run(const Args& args, const Store& store) {
 #else
   constexpr bool kTouch = false;
 #endif
-  Cvar& touchButtons = cvars.addBool("touch_buttons", kTouch, "Q, E and the console key as buttons, bottom left (phones)");
+  Cvar& touchButtons = cvars.addBool("touch_buttons", kTouch, "Q, E, Cast and the console key as buttons, bottom left (phones)");
   // The scene's resolution, a fraction of the picture's a side: phones start at half.
   Cvar& renderScale = cvars.addFloat("render_scale", kTouch ? 0.5 : 1.0, 0.25, 1.0,
                                      "the scene's resolution, a fraction of the screen's a side (0.5: a texel 2 x 2 pixels)");
@@ -745,6 +761,86 @@ int run(const Args& args, const Store& store) {
                        const std::optional<Cell> tile = pickAt(hoverPoint->first, hoverPoint->second);
                        out.print(tile ? std::format("tile {} {} {}", tile->x, tile->y, tile->z) : "nothing to stand on there");
                      });
+
+  // The cloud spells (world/smoke.h, WebBXB render/features/smoke.js): F
+  // casts the chosen spell on the tile under the pointer, Shift+F clears.
+  // The smoke's clock is game time (headless, a frame is a tick).
+  SmokeClouds smoke;
+  const CloudSpell* smokeSpell = &kCloudSpells[0];
+  int smokeLevel = 1;
+  auto smokeNow = [&] { return (static_cast<double>(ticks.tick()) + ticks.alpha()) * kTickSeconds; };
+  // The phones' Cast button: readied for the next tap on the world; two quick taps clear.
+  bool castArmed = false;
+  double castTappedAt = -1;
+  constexpr double kDoubleTap = 0.35;  // seconds
+  auto castSmoke = [&](const Cell& tile, const CloudSpell& spell, int level) {
+    return smoke.cast(world, tile, spell, level, smokeNow());
+  };
+  console.addCommand(
+      "smoke", "smoke [cast <x> <z> | at <px> <py> | clear | <spell> | level <n> | block <x> <y> <z>]",
+      "cloud spells: cast the chosen one on a column's ground or the tile at a pixel of the picture (F in the window, "
+      "Shift+F clears), choose the spell or the level it's cast at, or how much of a block is smoke; alone, the clouds",
+      [&](const CommandArgs& a, CommandOutput& out) {
+        const auto integer = [](const std::string& t, int* r) {
+          const auto res = std::from_chars(t.data(), t.data() + t.size(), *r);
+          return res.ec == std::errc{} && res.ptr == t.data() + t.size();
+        };
+        if (a.size() == 1) {
+          out.print(std::format("F casts {} at level {}", smokeSpell->name, std::max(smokeLevel, smokeSpell->level)));
+          for (const auto& s : smoke.slots()) {
+            if (!s.cloud) continue;
+            const SmokeCloud& c = *s.cloud;
+            out.print(std::format("  {} (level {}) on block {} {} {}: {} cubes, cast at {:.2f} s", c.spell->name, c.level,
+                                  c.tile.x, c.tile.y, c.tile.z, c.cubes.size(), s.castAt));
+          }
+          out.print(std::format("  {} cubes drawn", renderer.smokeCubes()));
+          return;
+        }
+        if (a[1] == "clear") {
+          smoke.clear();
+          return out.print("smoke cleared");
+        }
+        if (a[1] == "level") {
+          int n = 0;
+          if (a.size() != 3 || !integer(a[2], &n)) return out.fail("usage: smoke level <1-9>");
+          smokeLevel = std::clamp(n, 1, kMaxCastLevel);
+          return out.print(std::format("F casts {} at level {}: radius {} cubes", smokeSpell->name,
+                                       std::max(smokeLevel, smokeSpell->level), smokeRadius(*smokeSpell, smokeLevel)));
+        }
+        if (a[1] == "block") {
+          int x = 0, y = 0, z = 0;
+          if (a.size() != 5 || !integer(a[2], &x) || !integer(a[3], &y) || !integer(a[4], &z)) {
+            return out.fail("usage: smoke block <x> <y> <z>");
+          }
+          return out.print(std::format("block {} {} {}: {:.0f}% smoke", x, y, z, smoke.at(x, y, z) * 100));
+        }
+        if (a[1] == "cast" || a[1] == "at") {
+          int u = 0, v = 0;
+          if (a.size() < 4 || a.size() > 6 || !integer(a[2], &u) || !integer(a[3], &v)) {
+            return out.fail("usage: smoke cast <x> <z> [spell] [level] | smoke at <px> <py> [spell] [level]");
+          }
+          const CloudSpell* spell = a.size() >= 5 ? cloudSpell(a[4]) : smokeSpell;
+          int level = smokeLevel;
+          if (!spell || (a.size() == 6 && !integer(a[5], &level))) return out.fail("no such spell or level");
+          std::optional<Cell> tile;
+          if (a[1] == "cast") {
+            if (const auto y = columnTop(world, u, v)) tile = Cell{u, *y, v};
+          } else {
+            const auto [w, h] = targetSize();
+            if (w && h) tile = pickAt((u + 0.5) / w, (v + 0.5) / h);
+          }
+          if (!tile) return out.fail("nothing to cast on there");
+          return out.print(castSmoke(*tile, *spell, level));
+        }
+        const CloudSpell* spell = cloudSpell(a[1]);
+        if (!spell || a.size() != 2) {
+          std::string names;
+          for (const CloudSpell& s : kCloudSpells) names += std::string(names.empty() ? "" : ", ") + std::string(s.key);
+          return out.fail("cloud spells: " + names);
+        }
+        smokeSpell = spell;
+        out.print(std::format("F casts {}", spell->name));
+      });
 
   bool running = true;
   console.addCommand("quit", "quit", "exits", [&](const CommandArgs&, CommandOutput&) { running = false; });
@@ -1011,8 +1107,22 @@ int run(const Args& args, const Store& store) {
       switch (e.type) {
         case SDL_EVENT_QUIT: running = false; break;
         case SDL_EVENT_MOUSE_BUTTON_DOWN:
-          if (e.button.button == SDL_BUTTON_LEFT && !devui.wantsMouse() &&
+          // A finger leaves no hover, so ImGui's "wants the mouse" is still last tap's
+          // (on a button): a touch is the UI's only on the buttons, or with the console open.
+          if (e.button.button == SDL_BUTTON_LEFT &&
+              (e.button.which == SDL_TOUCH_MOUSEID && !devui.consoleOpen() ? true : !devui.wantsMouse()) &&
               !(touchButtons.getBool() && devui.overTouchButtons(e.button.x, e.button.y))) {
+            if (castArmed) {  // a readied cast goes where it's tapped, instead of a walk
+              castArmed = false;
+              int ww = 0, wh = 0;
+              SDL_GetWindowSize(window, &ww, &wh);
+              if (ww > 0 && wh > 0) {
+                if (const std::optional<Cell> tile = pickAt(e.button.x / ww, e.button.y / wh)) {
+                  log::info("smoke: {}", castSmoke(*tile, *smokeSpell, smokeLevel));
+                }
+              }
+              break;
+            }
             mouseHeld = true;
             clickRun = e.button.clicks >= 2;
             int ww = 0, wh = 0;
@@ -1028,6 +1138,22 @@ int run(const Args& args, const Store& store) {
           // Q/E turn the camera a quarter (as WebBXB's do).
           if (!e.key.repeat && e.key.scancode == SDL_SCANCODE_Q) rig.turn(1);
           if (!e.key.repeat && e.key.scancode == SDL_SCANCODE_E) rig.turn(-1);
+          // F casts the chosen cloud spell on the tile under the pointer; Shift+F clears.
+          if (!e.key.repeat && e.key.scancode == SDL_SCANCODE_F) {
+            if (e.key.mod & SDL_KMOD_SHIFT) {
+              smoke.clear();
+            } else {
+              float mx = 0, my = 0;
+              int ww = 0, wh = 0;
+              SDL_GetMouseState(&mx, &my);
+              SDL_GetWindowSize(window, &ww, &wh);
+              if (ww > 0 && wh > 0) {
+                if (const std::optional<Cell> tile = pickAt(mx / ww, my / wh)) {
+                  log::info("smoke: {}", castSmoke(*tile, *smokeSpell, smokeLevel));
+                }
+              }
+            }
+          }
           break;
         case SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED:
           // SDL also sends this as the window first appears; rebuild only
@@ -1086,10 +1212,23 @@ int run(const Args& args, const Store& store) {
       devui.drawConsole(console);
       if (modules.active("overlay")) devui.drawVersion(VERSION);
       if (touchButtons.getBool()) {
-        const char tapped = devui.drawTouchButtons();
+        const char tapped = devui.drawTouchButtons(castArmed);
         if (tapped == 'q') rig.turn(1);
         if (tapped == 'e') rig.turn(-1);
         if (tapped == '`') devui.setConsoleOpen(!devui.consoleOpen());
+        // Cast readies the chosen spell for the next tap on the world (or puts it away);
+        // tapped twice quickly, it clears the smoke.
+        if (tapped == 'c') {
+          const double at = SDL_GetTicks() / 1000.0;
+          if (at - castTappedAt < kDoubleTap) {
+            smoke.clear();
+            castArmed = false;
+            castTappedAt = -1;
+          } else {
+            castArmed = !castArmed;
+            castTappedAt = at;
+          }
+        }
       }
       if (perfGraphOn.getBool()) {
         perfInfo.width = renderer.sceneExtent().width;
@@ -1121,6 +1260,7 @@ int run(const Args& args, const Store& store) {
     }
     if (world.loads() != rigLoads) {
       rigLoads = world.loads();
+      smoke.clear();  // its cells were the last zone's
       hasPlayer = false;
       if (const Spawn* start = world.spawn()) {
         const Cell at{start->at[0], start->at[1], start->at[2]};
@@ -1207,6 +1347,13 @@ int run(const Args& args, const Store& store) {
           s.shadowRow = anim->rows >= 4 ? lpcRow(player.facing, sunTurn) : 0;
           view.sprites.push_back(s);
         }
+      }
+      // The smoke round the bodies in it (the player's turned silhouette), on its clock.
+      {
+        SmokeCells bodies;
+        if (hasPlayer && !playerProfile.radii.empty()) profileCells(playerProfile, player.walker.position, bodies);
+        smoke.update(bodies, smokeNow());
+        renderer.setSmoke(&smoke, smokeNow());
       }
       renderer.setScene(&world, view);
     }

@@ -26,6 +26,7 @@ namespace bxbe {
 class Gpu;
 class ModuleRegistry;
 class RenderTarget;
+class SmokeClouds;
 
 class Renderer {
  public:
@@ -53,6 +54,8 @@ class Renderer {
   // The terrain art and the sprite sheets, with a count that changes on a reload.
   void setArt(const TerrainArt* art, uint64_t generation) { terrain_.setArt(art, generation); }
   void setSprites(const SpriteSet* set, uint64_t generation) { terrain_.setSprites(set, generation); }
+  void setSmoke(const SmokeClouds* smoke, double now) { terrain_.setSmoke(smoke, now); }
+  uint32_t smokeCubes() const { return terrain_.smokeCubes(); }
   std::string boxLightStats() const { return terrain_.boxLightStats(); }
   void boxLightWalkEveryFrame(int which) { terrain_.setWalkEveryFrame(which); }
 

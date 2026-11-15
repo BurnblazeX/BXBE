@@ -43,6 +43,8 @@ double surfaceOr(const Block* block, double fx, double fz);
 // a point on a top face (a sprite's feet) is outside. A slope is solid under
 // its plane less slopeClearance (a fraction of a block).
 bool isSolidAt(const World& world, double wx, double wy, double wz, double slopeClearance = 0);
+// The part whose ray box holds a world point (WebBXB world.js partAt), else nullptr.
+const Part* partAt(const World& world, double wx, double wy, double wz);
 
 // A block with headroom: the cell above empty, or solid only from this one's top up.
 bool isStandable(const World& world, int x, int y, int z);

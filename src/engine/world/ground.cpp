@@ -60,6 +60,21 @@ double surfaceOr(const Block* block, double fx, double fz) {
   return frac(blockSpan(*block)[1]);
 }
 
+const Part* partAt(const World& world, double wx, double wy, double wz) {
+  const int c[3] = {jsRound(wx / kBlockMetres), jsRound(wy / kBlockMetres), jsRound(wz / kBlockMetres)};
+  const Block* block = world.block(c[0], c[1], c[2]);
+  if (!block) return nullptr;
+  const double f[3] = {wx / kBlockMetres - c[0] + 0.5, wy / kBlockMetres - c[1] + 0.5, wz / kBlockMetres - c[2] + 0.5};
+  for (const Part& part : block->view()) {
+    const auto b = codeBox(shapeCode(part));
+    if (f[0] >= b[0] / 3.0 && f[0] < b[1] / 3.0 && f[1] >= b[2] / 3.0 && f[1] < b[3] / 3.0 && f[2] >= b[4] / 3.0 &&
+        f[2] < b[5] / 3.0) {
+      return &part;
+    }
+  }
+  return nullptr;
+}
+
 bool isSolidAt(const World& world, double wx, double wy, double wz, double slopeClearance) {
   const int bx = jsRound(wx / kBlockMetres), by = jsRound(wy / kBlockMetres), bz = jsRound(wz / kBlockMetres);
   const Block* block = world.block(bx, by, bz);

@@ -15,22 +15,6 @@ namespace {
 
 int jsRound(double v) { return static_cast<int>(std::floor(v + 0.5)); }
 
-// The part whose ray box holds a world point (WebBXB world.js partAt).
-const Part* partAt(const World& world, double wx, double wy, double wz) {
-  const int c[3] = {jsRound(wx / kBlockMetres), jsRound(wy / kBlockMetres), jsRound(wz / kBlockMetres)};
-  const Block* block = world.block(c[0], c[1], c[2]);
-  if (!block) return nullptr;
-  const double f[3] = {wx / kBlockMetres - c[0] + 0.5, wy / kBlockMetres - c[1] + 0.5, wz / kBlockMetres - c[2] + 0.5};
-  for (const Part& part : block->view()) {
-    const auto b = codeBox(shapeCode(part));
-    if (f[0] >= b[0] / 3.0 && f[0] < b[1] / 3.0 && f[1] >= b[2] / 3.0 && f[1] < b[3] / 3.0 && f[2] >= b[4] / 3.0 &&
-        f[2] < b[5] / 3.0) {
-      return &part;
-    }
-  }
-  return nullptr;
-}
-
 void setBit(uint32_t* words, int bit) { words[bit >> 5] |= 1u << (bit & 31); }
 bool getBit(const uint32_t* words, int bit) { return (words[bit >> 5] >> (bit & 31)) & 1; }
 

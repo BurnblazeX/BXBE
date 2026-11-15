@@ -22,6 +22,13 @@
 // texel. A hard silhouette in whole texels, moving with the sprite every
 // frame; the cards go up with an inline buffer update before the pass.
 //
+// The cloud spells' smoke (world/smoke.h; terrain_smoke.cpp): each cloud's
+// cells go up to an atlas slot when they change, the cubes that can be seen to
+// a list. The sun's walks march the smoke (rerun while a cloud rolls out), so
+// the ground and sprites under it are in its shadow; a kernel lights each cube
+// every frame from the box light's walks; the cubes are drawn after the
+// sprites (shaders/smoke.slang, smokecommon.slang).
+//
 // The box light (render/boxlight.h): rebuilt with the mesh, its masks and
 // surface cells go up to the GPU, where two kernels walk them - the sky's
 // when the world changes, the sun's when it has turned a hundredth of a
@@ -49,6 +56,7 @@ class Gpu;
 class PipelineCache;
 class ShaderLibrary;
 class World;
+class SmokeClouds;
 struct TerrainArt;
 struct SpriteSet;
 
@@ -99,6 +107,8 @@ class TerrainPass {
   // The art, and a count that changes when it does (a reload); null for none.
   void setArt(const TerrainArt* art, uint64_t generation) { art_ = art, artGeneration_ = generation; }
   void setSprites(const SpriteSet* set, uint64_t generation) { sprites_ = set, spriteGeneration_ = generation; }
+  // The clouds, and the smoke's clock now (seconds); null for none.
+  void setSmoke(const SmokeClouds* smoke, double now) { smoke_ = smoke, smokeNow_ = now; }
   // For measuring: walks again every frame, 1 the sun's, 2 the sky's too (gpuprofile's terrain then includes them).
   void setWalkEveryFrame(int which) { walkEveryFrame_ = which; }
   // For profiling: parts of the shading left out (shaders/terrain.slang kSkip*).
@@ -108,6 +118,8 @@ class TerrainPass {
   void record(VkCommandBuffer cmd, VkExtent2D extent);
 
   size_t triangles() const { return indexCount_ / 3; }
+  // Smoke cubes listed to draw.
+  uint32_t smokeCubes() const { return smokeCount_; }
   // "box light: 285 x 120 x 177 boxes (23.9 MB), 75601 surface cells, ..."
   std::string boxLightStats() const;
 
@@ -121,6 +133,13 @@ class TerrainPass {
   void uploadSprites();
   void sortBlend();
   void writeImages();
+  // terrain_smoke.cpp
+  bool createSmoke();
+  void destroySmoke();
+  bool growSmoke(uint32_t cubes);
+  void recordSmokeUploads(VkCommandBuffer cmd);
+  void recordSmokeLight(VkCommandBuffer cmd, bool full);
+  uint32_t slice(uint32_t total) const;
 
   Gpu* gpu_ = nullptr;
   const World* world_ = nullptr;
@@ -129,7 +148,7 @@ class TerrainPass {
   VkRenderPass renderPass_ = VK_NULL_HANDLE;
   VkPipelineLayout layout_ = VK_NULL_HANDLE;
   VkPipeline pipeline_ = VK_NULL_HANDLE, blendPipeline_ = VK_NULL_HANDLE, spritePipeline_ = VK_NULL_HANDLE;
-  VkPipeline markerPipeline_ = VK_NULL_HANDLE;
+  VkPipeline markerPipeline_ = VK_NULL_HANDLE, smokePipeline_ = VK_NULL_HANDLE;
   // The art and the sprite sheets: what's drawn from, and what's uploaded.
   const TerrainArt* art_ = nullptr;
   const SpriteSet* sprites_ = nullptr;
@@ -143,7 +162,24 @@ class TerrainPass {
   VkDescriptorSet drawSet_ = VK_NULL_HANDLE, walkSet_ = VK_NULL_HANDLE;
   VkSampler linear_ = VK_NULL_HANDLE;
   VkPipelineLayout walkLayout_ = VK_NULL_HANDLE;
-  VkPipeline skyPipeline_ = VK_NULL_HANDLE, sunPipeline_ = VK_NULL_HANDLE;
+  VkPipeline skyPipeline_ = VK_NULL_HANDLE, sunPipeline_ = VK_NULL_HANDLE, composePipeline_ = VK_NULL_HANDLE;
+  VkPipeline smokeLightPipeline_ = VK_NULL_HANDLE;
+  VkBuffer sunWalkedBuffer_ = VK_NULL_HANDLE;  // per surface cell: the sun walk, kept for the smoke
+  VmaAllocation sunWalkedMemory_ = VK_NULL_HANDLE;
+  // The smoke (set 1 of the draws and the walks): the atlas, the clouds'
+  // uniforms, the cubes listed and their light.
+  const SmokeClouds* smoke_ = nullptr;
+  double smokeNow_ = 0;
+  VkDescriptorSetLayout smokeSetLayout_ = VK_NULL_HANDLE;
+  VkDescriptorSet smokeSet_ = VK_NULL_HANDLE;
+  VkBuffer smokeAtlas_ = VK_NULL_HANDLE, smokeClouds_ = VK_NULL_HANDLE;
+  VkBuffer smokeCubes_ = VK_NULL_HANDLE, smokeLight_ = VK_NULL_HANDLE;
+  VmaAllocation smokeAtlasMemory_ = VK_NULL_HANDLE, smokeCloudsMemory_ = VK_NULL_HANDLE;
+  VmaAllocation smokeCubesMemory_ = VK_NULL_HANDLE, smokeLightMemory_ = VK_NULL_HANDLE;
+  uint32_t smokeCapacity_ = 0, smokeCount_ = 0;
+  std::array<uint64_t, 8> smokeSlotRevision_{};
+  std::array<std::array<float, 6>, 8> smokeBounds_{};  // each slot's tight bounds, min then max
+  uint64_t smokeListRevision_ = 0, smokeWalkedRevision_ = 0;
   VkImage light_ = VK_NULL_HANDLE;
   VmaAllocation lightMemory_ = VK_NULL_HANDLE;
   VkImageView lightView_ = VK_NULL_HANDLE;
@@ -167,7 +203,10 @@ class TerrainPass {
   int top_ = 0;
   double buildMs_ = 0;
   bool lightReady_ = false;  // the texture has been walked at least once
-  bool walkSky_ = false, walkSun_ = false;
+  bool walkSky_ = false, walkSun_ = false, composeSun_ = false, composeFull_ = false;
+  // Work spread over frames: where compose and the smoke light go on from, and this frame's share of a tick.
+  uint32_t composeCursor_ = 0, smokeCursor_ = 0;
+  double sliceShare_ = 1, slicedAt_ = 0;
   uint64_t sunWalks_ = 0;  // since the world was built
   int walkEveryFrame_ = 0;
   uint32_t skip_ = 0;

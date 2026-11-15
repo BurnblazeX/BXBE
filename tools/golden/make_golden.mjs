@@ -26,6 +26,8 @@
 //   rng.json          hashes, seeds, streams and noise (core/rng.js)
 //   movement.json     a character walking on the keys and along paths over
 //                     the test area, frame by frame (game/movement.js)
+//   smoke.json        cloud spells cast on dev_level and the test area, no
+//                     models: every cube and its travel (core/smoke.js)
 import { readFileSync, writeFileSync, mkdirSync, copyFileSync, readdirSync } from 'node:fs';
 import { pathToFileURL, fileURLToPath } from 'node:url';
 import { dirname, join } from 'node:path';
@@ -444,6 +446,46 @@ const move = await load('js/game/movement.js');
       record(f);
     }) }));
   json('movement.json', { speed: move.WALK_SPEED, walks: walkRuns, paths: pathRuns });
+}
+world.World.clear();
+world.clearWorldModels();
+
+// --- Cloud spells (core/smoke.js), no models ---
+{
+  const smoke = await load('js/core/smoke.js');
+  // The ground at a column: its highest block with air over it.
+  const groundAt = (x, z) => {
+    for (let y = world.Y_MAX - 1; y >= world.Y_MIN; y--) if (world.getBlock(x, y, z) && !world.getBlock(x, y + 1, z)) return y;
+    return null;
+  };
+  const out = {};
+  const zones = [['dev_level', zone.unpackZone(readFileSync(join(golden, 'dev_level.raw'))),
+                  // tile column, spell, level, a body's box (metres, or null), cast round case n's cloud (or null)
+                  [[8, 8, 'fogCloud', 1, null, null], [14, 8, 'stinkingCloud', 3, [20.4, 0.75, 11.6, 21.1, 2.25, 12.4], null],
+                   [16, 8, 'darkness', 2, null, 0], [20, 20, 'fogCloud', 3, null, null], [30, 14, 'cloudkill', 5, null, null]]],
+                 ['test_area', testArea, [[10, 10, 'fogCloud', 1, null, null], [18, 26, 'incendiaryCloud', 8, null, null],
+                                          [5, 3, 'fogCloud', 2, [7.1, 0.75, 4.1, 7.9, 2.25, 4.9], null]]]];
+  for (const [name, level, casts] of zones) {
+    world.World.clear();
+    world.clearWorldModels();
+    world.loadLevel(level, new Map(), name);
+    const made = [];
+    out[name] = casts.map(([x, z, spell, lvl, body, round]) => {
+      const tile = { gx: x, gy: groundAt(x, z), gz: z };
+      const blocked = body ? smoke.bodyCells(body) : null;
+      const taken = round === null ? null : smoke.smokeCells(made[round]);
+      const cloud = smoke.createSmokeCloud(tile, undefined, smoke.CLOUD_SPELLS[spell], lvl, undefined,
+                                           { taken, blocked, models: [] });
+      made.push(cloud);
+      const r = v => (v === Infinity ? -1 : Math.round(v * 1e5) / 1e5);
+      return { tile: [tile.gx, tile.gy, tile.gz], spell, level: lvl, body, round,
+               radius: cloud.radius, volume: cloud.volume, candidates: cloud.candidates, gMax: r(cloud.gMax),
+               box: cloud.box,
+               // bx, by, bz, travel, air, against, enclosed (-1 open to air)
+               cubes: cloud.cubes.map(c => [c[4], c[5], c[6], r(c[3]), c[7], c[8], r(c[9])]) };
+    });
+  }
+  json('smoke.json', out);
 }
 world.World.clear();
 world.clearWorldModels();
