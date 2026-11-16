@@ -385,6 +385,18 @@ int run(const Args& args, const Store& store) {
   TickClock ticks;
   WorldClock worldClock(9);
   ticks.every(1, [&](double, int64_t) { worldClock.tick(); });
+  // The player steps in the tick, as WebBXB's did (walking, paths, the ground),
+  // with the keys the frame read; it's drawn between its last two tick
+  // positions. capture() runs every tick, so a player that stops (free cam,
+  // the editor) settles where it is.
+  WalkKeys tickKeys;
+  double tickHeading = 0;
+  bool tickFollowing = false;
+  TickSmoothing playerSmoothing({&player.walker.position});
+  ticks.every(1, [&](double dt, int64_t) {
+    playerSmoothing.capture();
+    if (tickFollowing) updateCharacter(world, player, tickKeys, tickHeading, dt);
+  });
   Cvar& timeScale = cvars.addFloat("timescale", 1, 0, 10, "game speed: real seconds to game seconds", CvarSession);
   Cvar& dayCycle = cvars.addBool("daycycle", false, "whether the world clock's hour moves");
   worldClock.running = dayCycle.getBool();
@@ -424,7 +436,9 @@ int run(const Args& args, const Store& store) {
   Renderer renderer(modules, [&devui](VkCommandBuffer cmd, const PassContext&) { devui.render(cmd); });
   Cvar& shaderWatch =
       cvars.addBool("shader_watch", true, "recompile shaders as their sources change (dev builds; reload does it by hand)");
-  Cvar& controlOn = cvars.addBool("control", kDevBuild, "the control channel on 127.0.0.1, for bxbe-ctl (plan 7.2)");
+  // Off headless (+set control 1 turns it on), so a test run can't take the open game's port.
+  Cvar& controlOn = cvars.addBool("control", kDevBuild && windowed,
+                                  "the control channel on 127.0.0.1, for bxbe-ctl (plan 7.2); off headless");
   Cvar& controlPort = cvars.addInt("control_port", kDefaultControlPort, 1024, 65535, "the control channel's port");
   Cvar& devuiTheme = cvars.addEnum("devui_theme", "faded", {"faded", "dark"},
                                    "the dev UI's look: faded grey-blue, or ImGui's dark");
@@ -1478,7 +1492,6 @@ int run(const Args& args, const Store& store) {
 
     const Uint64 now = SDL_GetPerformanceCounter();
     const double frameSeconds = windowed ? static_cast<double>(now - lastFrame) / ticksPerSecond : kTickSeconds;
-    ticks.advance(frameSeconds * timeScale.getFloat());
     lastFrame = now;
 
     lap(PerfGraph::Logic);
@@ -1603,9 +1616,12 @@ int run(const Args& args, const Store& store) {
       keys = WalkKeys{};
     }
     const bool following = hasPlayer && !freeCam;
-    if (following) {
-      updateCharacter(world, player, keys, rig.settledHeading(), dt);
-    }
+    tickKeys = keys;
+    tickHeading = rig.settledHeading();
+    tickFollowing = following;
+    playerSmoothing.restore();  // a teleport (a load, stand) since the last frame jumps, not slides
+    ticks.advance(frameSeconds * timeScale.getFloat());
+    playerSmoothing.show(ticks.alpha());
     // Following, the pivot eases after the player as WebBXB's does; free cam, WASD flies it.
     rig.update(dt, following || editorMode ? CameraKeys{} : CameraKeys{keys.w, keys.a, keys.s, keys.d},
                following ? &player.walker.position : nullptr);
