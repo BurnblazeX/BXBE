@@ -120,11 +120,21 @@ endif()
 
 # On Android the program is libmain.so, which SDL's Java activity loads and
 # calls into (tools/android/build_apk.py packs it with the shaders, levels and art).
+# The game (src/game/) builds into the program, on the engine library.
+set(BXBE_GAME_SOURCES
+  src/game/game.cpp
+  src/game/art.cpp
+  src/game/models.cpp
+  src/game/player.cpp
+  src/game/editor.cpp
+  src/game/spells.cpp
+  src/game/torches.cpp
+  src/game/interior_lift.cpp)
 if(ANDROID)
-  add_library(bxbe SHARED src/main.cpp)
+  add_library(bxbe SHARED src/main.cpp ${BXBE_GAME_SOURCES})
   set_target_properties(bxbe PROPERTIES OUTPUT_NAME main)
 else()
-  add_executable(bxbe src/main.cpp)
+  add_executable(bxbe src/main.cpp ${BXBE_GAME_SOURCES})
 endif()
 target_link_libraries(bxbe PRIVATE bxbe_engine)
 

@@ -28,6 +28,10 @@ BXBE is the native rewrite of the BoxBlade engine. The old engine, **WebBXB**, i
 - **Tiers:** Tier A, hardware supported (Tier B on RT cores, plus whatever B can't do); Tier B, software supported (every WebBXB shader, tracing in compute); Tier C, neither supported (box light, voxel AO, no effects); Tier B- (or C+, name open), Tier B cut down for 30 fps on the phone target. They were Hardware, Software and Potato until 2026-11-14; WebBXB's docs still use the old names.
 - **Zone** = what loads behind a loading screen; **region** = storage (32×32 chunks); **area** = camera settings.
 
+## Code layout
+
+`src/engine/` is the engine library (`bxbe_engine`, what the tests link). `src/game/` is BoxBlade on it: `Game` (game.h) owns the world, camera and game time and calls the pieces (player, art, models, smoke spells, torches, editor, interior lift); each piece registers its own console commands. `src/main.cpp` is the program shell: arguments, window, device and tier, the dev commands, the frame loop, which calls `Game` each frame.
+
 ## Building
 
 `cmake --preset windows`, `cmake --build --preset debug`, `ctest --preset debug` (needs `VCPKG_ROOT`; vcpkg is at `C:\vcpkg`, the Vulkan SDK at `B:\Programs\VulkanSDK`). Dev box: RTX 5060 Ti, Ryzen 9 5950X. Phone target: Snapdragon 6s 4G Gen 2 (Cortex-A73s, Adreno 610): Tier C at 60 fps, Tier B- (Tier B cut down, as many effects as fit) at 30. Phone test device: Dimensity 7300 Pro (Mali-G615 MC2, about 3x the Adreno 610).
