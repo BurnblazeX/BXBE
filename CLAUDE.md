@@ -34,6 +34,7 @@ BXBE is the native rewrite of the BoxBlade engine. The old engine, **WebBXB**, i
 
 - `VCPKG_ROOT` is set for the user but a session started earlier may not have it: set it per command.
 - **Android:** `python tools/android/build_apk.py` (`--skip-native` to only repack, `--install` over adb) builds `build/android/BoxBlade-<version>.apk`: the `android` preset (arm64, API 28, Ninja from Visual Studio), SDL's Java glue from vcpkg's SDL source, no Gradle. SDK at `B:\Programs\Android\Sdk` (NDK 29, build-tools 36.1), debug key `B:\Programs\Android\bxbe-debug.keystore`. The phone's log: `adb logcat -s BXBE`. Don't use the SDK's `android` CLI (sdkmanager wraps it): it sends usage metrics unless given `--no-metrics`.
+- **Linux (.deb):** `wsl -d Debian -u root -- sh tools/linux/build_deb.sh` (WSL has Debian 13) builds `build/deb/boxblade_<version>_amd64.deb` in a Debian 12 chroot (`/srv/bookworm`, ChromeOS's container): Clang 20 + static libc++ (Debian 12's GCC has no `<format>`), triplet `x64-linux-libcxx`, runs the tests, installs to `/opt/boxblade` with `/usr/bin/boxblade` and a desktop entry. From Git Bash pass `MSYS_NO_PATHCONV=1`.
 - If the user's game is open, the Debug link fails (LNK1168, `bxbe.exe` locked): build and test Release (`--validation`) instead of closing their window.
 
 ## Testing tools (all in the console; `help` lists them)

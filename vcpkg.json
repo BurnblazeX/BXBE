@@ -10,7 +10,7 @@
     {
       "name": "tracy",
       "default-features": false,
-      "features": ["on-demand", { "name": "cli-tools", "platform": "!android" }]
+      "features": ["on-demand", { "name": "cli-tools", "platform": "windows" }]
     },
     "doctest",
     "stb",

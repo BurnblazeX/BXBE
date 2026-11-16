@@ -13,6 +13,11 @@ set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 set(CMAKE_CXX_SCAN_FOR_MODULES OFF)  # no C++ modules; Ninja would scan every source for them
+# Single-config generators (Ninja on Linux): the program in <build>/<config>/, beside
+# the shaders, levels and art it reads (multi-config Visual Studio does this itself).
+if(NOT ANDROID AND NOT CMAKE_CONFIGURATION_TYPES)
+  set(CMAKE_RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/$<CONFIG>")
+endif()
 
 find_package(SDL3 CONFIG REQUIRED)
 find_package(volk CONFIG REQUIRED)
@@ -220,3 +225,31 @@ add_executable(bxbe_tests tests/main.cpp tests/tier_tests.cpp tests/store_tests.
 target_link_libraries(bxbe_tests PRIVATE bxbe_engine doctest::doctest)
 target_compile_definitions(bxbe_tests PRIVATE BXBE_SOURCE_DIR="${CMAKE_SOURCE_DIR}")
 add_test(NAME bxbe_tests COMMAND bxbe_tests)
+
+# --- Linux: a .deb (cpack -G DEB in the build folder; tools/linux/build_deb.sh) ---
+#
+# The game in /opt/boxblade with its shaders, levels and art beside it, a
+# launcher in /usr/bin and a desktop entry (ChromeOS lists it in the launcher).
+if(UNIX AND NOT APPLE)
+  set(OUT "${CMAKE_BINARY_DIR}/$<CONFIG>")
+  install(PROGRAMS "${OUT}/bxbe" "${OUT}/bxbe-ctl" DESTINATION opt/boxblade)
+  install(DIRECTORY "${OUT}/shaders" "${OUT}/levels" "${OUT}/assets" DESTINATION opt/boxblade)
+  install(PROGRAMS tools/linux/boxblade DESTINATION usr/bin)
+  install(FILES tools/linux/boxblade.desktop DESTINATION usr/share/applications)
+  # src/version.h's A01//06a as a Debian version: 0.01.06a.
+  file(STRINGS src/version.h VERSION_LINE REGEX "VERSION = ")
+  string(REGEX REPLACE ".*\"A([0-9]+)//([0-9]+)([a-z]?)\".*" "0.\\1.\\2\\3" BXBE_DEB_VERSION "${VERSION_LINE}")
+  set(CPACK_GENERATOR DEB)
+  set(CPACK_PACKAGE_NAME boxblade)
+  set(CPACK_PACKAGE_VERSION "${BXBE_DEB_VERSION}")
+  set(CPACK_PACKAGING_INSTALL_PREFIX /)  # the destinations are whole paths (opt/, usr/)
+  set(CPACK_PACKAGE_CONTACT "BoxBlade")
+  set(CPACK_PACKAGE_DESCRIPTION_SUMMARY "BoxBlade (the BXBE engine)")
+  set(CPACK_DEBIAN_FILE_NAME DEB-DEFAULT)
+  set(CPACK_DEBIAN_PACKAGE_SECTION games)
+  set(CPACK_DEBIAN_PACKAGE_SHLIBDEPS ON)
+  # volk loads Vulkan at run time, so dpkg-shlibdeps can't see it.
+  set(CPACK_DEBIAN_PACKAGE_DEPENDS "libvulkan1")
+  set(CPACK_DEBIAN_PACKAGE_RECOMMENDS "mesa-vulkan-drivers")
+  include(CPack)
+endif()

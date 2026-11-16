@@ -2,3 +2,5 @@
 *.png binary
 *.bxz binary
 *.raw binary
+tools/linux/* text eol=lf
+*.sh text eol=lf

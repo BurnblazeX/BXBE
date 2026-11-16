@@ -1,0 +1,7 @@
+[Desktop Entry]
+Type=Application
+Name=BoxBlade
+Comment=BoxBlade (BXBE)
+Exec=/usr/bin/boxblade
+Terminal=false
+Categories=Game;

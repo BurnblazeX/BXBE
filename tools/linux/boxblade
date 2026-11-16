@@ -1,0 +1,3 @@
+#!/bin/sh
+# BoxBlade's launcher: the game lives in /opt/boxblade with its shaders, levels and art beside it.
+exec /opt/boxblade/bxbe "$@"

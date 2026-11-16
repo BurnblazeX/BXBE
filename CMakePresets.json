@@ -11,6 +11,20 @@
       "condition": { "type": "equals", "lhs": "${hostSystemName}", "rhs": "Windows" }
     },
     {
+      "name": "linux",
+      "displayName": "Linux x86_64 (Ninja, Release); tools/linux/build_deb.sh packages it as a .deb",
+      "generator": "Ninja",
+      "binaryDir": "${sourceDir}/build/linux",
+      "toolchainFile": "$env{VCPKG_ROOT}/scripts/buildsystems/vcpkg.cmake",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Release",
+        "VCPKG_TARGET_TRIPLET": "x64-linux-libcxx",
+        "VCPKG_OVERLAY_TRIPLETS": "${sourceDir}/tools/linux/triplets",
+        "VCPKG_CHAINLOAD_TOOLCHAIN_FILE": "${sourceDir}/tools/linux/clang-libcxx.cmake"
+      },
+      "condition": { "type": "equals", "lhs": "${hostSystemName}", "rhs": "Linux" }
+    },
+    {
       "name": "android",
       "displayName": "Android arm64 (NDK, Ninja); tools/android/build_apk.py packages it",
       "generator": "Ninja",
@@ -28,7 +42,8 @@
   "buildPresets": [
     { "name": "debug", "configurePreset": "windows", "configuration": "Debug" },
     { "name": "release", "configurePreset": "windows", "configuration": "Release" },
-    { "name": "android", "configurePreset": "android" }
+    { "name": "android", "configurePreset": "android" },
+    { "name": "linux", "configurePreset": "linux" }
   ],
   "testPresets": [
     { "name": "debug", "configurePreset": "windows", "configuration": "Debug", "output": { "outputOnFailure": true } }
