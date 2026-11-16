@@ -56,6 +56,8 @@ class Renderer {
   void setSprites(const SpriteSet* set, uint64_t generation) { terrain_.setSprites(set, generation); }
   void setSmoke(const SmokeClouds* smoke, double now) { terrain_.setSmoke(smoke, now); }
   void setLights(const Lights* lights) { terrain_.setLights(lights); }
+  void setModels(const ModelPlacements* placed, const ModelLibrary* library) { terrain_.setModels(placed, library); }
+  uint32_t modelFaces() const { return terrain_.modelFaces(); }
   void setInterior(const InteriorFrame& interior) { terrain_.setInterior(interior); }
   uint32_t smokeCubes() const { return terrain_.smokeCubes(); }
   std::string boxLightStats() const { return terrain_.boxLightStats(); }
@@ -105,6 +107,7 @@ class Renderer {
   int warmupDelayMs_ = 0;
   double renderScale_ = 1;
   VkExtent2D targetExtent_{};
+  int quarterTurns_ = 0;  // the swapchain's pre-rotation (RenderTarget::quarterTurns)
   VkExtent2D scaled(VkExtent2D target) const;
 };
 

@@ -16,6 +16,7 @@
 #include "engine/shaders.h"
 #include "engine/sim/clock.h"
 #include "engine/world/lights.h"
+#include "engine/world/model.h"
 #include "engine/world/smoke.h"
 #include "engine/world/world.h"
 
@@ -29,6 +30,7 @@ struct Push {
   float sun[4];    // xyz toward the sun, w its light
   float light[4];  // x the ambient's light, y the sky floor, z 1 with the box light on
   float debug[4];  // x the parts of the shading left out (profiling)
+  float misc[4];   // x seconds (the models' animated textures)
 };
 static_assert(sizeof(Push) <= 128);
 
@@ -80,8 +82,9 @@ constexpr VkFormat kLightFormat = VK_FORMAT_R8G8B8A8_UNORM;
 // moves a shadow's edge a box only 50 boxes from its caster (WebBXB SUN_STEP).
 const double kSunStep = std::cos(0.01);
 constexpr uint32_t kWalkGroup = 64;  // the kernels' numthreads
-constexpr uint32_t kWalkBindings = 15;  // shaders/boxlight.slang's
+constexpr uint32_t kWalkBindings = 18;  // shaders/boxlight.slang's
 constexpr bool walkImage(uint32_t i) { return i == 3 || i == 6 || i == 12; }  // its storage images
+constexpr bool walkSampled(uint32_t i) { return i == 16; }                     // and sampled ones (the sprite sheets)
 // The lights' list: a header, then two float4 a light.
 constexpr VkDeviceSize kLampsBytes = sizeof(float) * 4 * (1 + 2 * Lights::kMax);
 
@@ -123,7 +126,7 @@ VkFormat pickDepthFormat(VkPhysicalDevice pd) {
 
 // What the walks are pushed: the region, the sun, the bricks, glass and the smoke cubes.
 WalkPush walkPushFor(const BoxRegion& region, int top, uint32_t cells, const Vec3& sun, const std::array<int, 3>& atlas,
-                     bool glassy, uint32_t smokeCubes) {
+                     bool glassy, bool tints, uint32_t smokeCubes) {
   WalkPush push{};
   for (int a = 0; a < 3; ++a) {
     push.dims[a] = region.dims[a];
@@ -140,7 +143,7 @@ WalkPush walkPushFor(const BoxRegion& region, int top, uint32_t cells, const Vec
   push.grid[1] = atlas[0];
   push.grid[2] = atlas[1];
   push.grid[3] = region.words();
-  push.glass[0] = glassy ? 1 : 0;
+  push.glass[0] = (tints ? 1 : 0) | (glassy ? 2 : 0);
   push.glass[1] = static_cast<int32_t>(smokeCubes);
   push.world[3] = static_cast<float>(region.cellMetres());
   return push;
@@ -213,7 +216,7 @@ bool TerrainPass::create(Gpu& gpu) {
   // The box light: the fragment's texture, its bricks and their layout, and
   // what the walks read and write (masks, cells, sky, texture, bricks, the
   // tint texture and the glass's tints).
-  const VkDescriptorSetLayoutBinding drawBindings[11] = {
+  const VkDescriptorSetLayoutBinding drawBindings[13] = {
       {0, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},
       {1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},
       {2, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},
@@ -224,14 +227,17 @@ bool TerrainPass::create(Gpu& gpu) {
       {7, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},  // the lift
       {8, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},   // the room meter
       {9, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},   // the lights' list
-      {10, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr}};  // their light
+      {10, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},  // their light
+      {11, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},  // model quads
+      {12, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr}};  // the model atlas
   VkDescriptorSetLayoutCreateInfo dsl{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
-  dsl.bindingCount = 11;
+  dsl.bindingCount = 13;
   dsl.pBindings = drawBindings;
   if (vkCreateDescriptorSetLayout(dev, &dsl, nullptr, &drawSetLayout_) != VK_SUCCESS) return false;
   VkDescriptorSetLayoutBinding walkBindings[kWalkBindings] = {};
   for (uint32_t i = 0; i < kWalkBindings; ++i) {
-    walkBindings[i] = {i, walkImage(i) ? VK_DESCRIPTOR_TYPE_STORAGE_IMAGE : VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1,
+    walkBindings[i] = {i, walkImage(i) ? VK_DESCRIPTOR_TYPE_STORAGE_IMAGE
+                          : walkSampled(i) ? VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE : VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1,
                        VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
   }
   dsl.bindingCount = kWalkBindings;
@@ -247,10 +253,10 @@ bool TerrainPass::create(Gpu& gpu) {
   dsl.pBindings = smokeBindings;
   if (vkCreateDescriptorSetLayout(dev, &dsl, nullptr, &smokeSetLayout_) != VK_SUCCESS) return false;
   const VkDescriptorPoolSize sizes[] = {{VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 3},
-                                        {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 20},
+                                        {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 23},
                                         {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 3},
                                         {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 2},
-                                        {VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 2}};
+                                        {VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 4}};
   VkDescriptorPoolCreateInfo dp{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
   dp.maxSets = 3;
   dp.poolSizeCount = 5;
@@ -293,11 +299,14 @@ bool TerrainPass::create(Gpu& gpu) {
   // Until the art and sheets are in: white, and no sprite.
   const std::vector<uint8_t> white(static_cast<size_t>(kTextureTexels) * kTextureTexels * 4, 255);
   const std::vector<uint8_t> clear(static_cast<size_t>(kSpriteFrame) * kSpriteFrame * 4, 0);
+  const uint8_t whitePixel[4] = {255, 255, 255, 255};
   if (!albedo_.create(gpu, kTextureTexels, kTextureTexels, 1, kArtFormat, white.data()) ||
-      !sheets_.create(gpu, kSpriteFrame, kSpriteFrame, 1, kArtFormat, clear.data())) {
+      !sheets_.create(gpu, kSpriteFrame, kSpriteFrame, 1, kArtFormat, clear.data()) ||
+      !modelAtlas_.create(gpu, 1, 1, 1, kArtFormat, whitePixel)) {
     return false;
   }
   writeImages();
+  buildModels(false);  // no models yet: a quad's room, bound
   // The shadow cards: a header (x the count) and two vec4 a card, filled each
   // frame by vkCmdUpdateBuffer.
   {
@@ -314,7 +323,10 @@ bool TerrainPass::create(Gpu& gpu) {
     w.descriptorCount = 1;
     w.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
     w.pBufferInfo = &info;
-    vkUpdateDescriptorSets(dev, 1, &w, 0, nullptr);
+    VkWriteDescriptorSet both[2] = {w, w};
+    both[1].dstSet = walkSet_;  // the card walk's
+    both[1].dstBinding = 15;
+    vkUpdateDescriptorSets(dev, 2, both, 0, nullptr);
   }
   // The lights' list, updated inline when they change.
   {
@@ -338,17 +350,20 @@ bool TerrainPass::create(Gpu& gpu) {
 }
 
 void TerrainPass::writeImages() {
-  const VkDescriptorImageInfo images[2] = {{VK_NULL_HANDLE, albedo_.view(), VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL},
-                                           {VK_NULL_HANDLE, sheets_.view(), VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL}};
-  VkWriteDescriptorSet writes[2] = {{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET}, {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET}};
-  for (uint32_t i = 0; i < 2; ++i) {
-    writes[i].dstSet = drawSet_;
-    writes[i].dstBinding = 3 + i;
+  const VkDescriptorImageInfo images[3] = {{VK_NULL_HANDLE, albedo_.view(), VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL},
+                                           {VK_NULL_HANDLE, sheets_.view(), VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL},
+                                           {VK_NULL_HANDLE, modelAtlas_.view(), VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL}};
+  // The draws' art, sheets and model atlas; the card walk's sheets too.
+  VkWriteDescriptorSet writes[4] = {};
+  for (uint32_t i = 0; i < 4; ++i) {
+    writes[i].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+    writes[i].dstSet = i < 3 ? drawSet_ : walkSet_;
+    writes[i].dstBinding = i < 2 ? 3 + i : i == 2 ? 12 : 16;
     writes[i].descriptorCount = 1;
     writes[i].descriptorType = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE;
-    writes[i].pImageInfo = &images[i];
+    writes[i].pImageInfo = &images[i < 3 ? i : 1];
   }
-  vkUpdateDescriptorSets(gpu_->device, 2, writes, 0, nullptr);
+  vkUpdateDescriptorSets(gpu_->device, 4, writes, 0, nullptr);
 }
 
 void TerrainPass::uploadArt() {
@@ -408,7 +423,7 @@ bool TerrainPass::buildPipeline(const ShaderLibrary& shaders, const PipelineCach
       {1, 0, VK_FORMAT_R32G32_SFLOAT, offsetof(TerrainVertex, ab)},
       {2, 0, VK_FORMAT_R32_UINT, offsetof(TerrainVertex, packed)},
       {3, 0, VK_FORMAT_R32_UINT, offsetof(TerrainVertex, look)}};
-  enum class Kind { Solid, Blend, Sprite, Marker, Smoke };
+  enum class Kind { Solid, Blend, Sprite, Marker, Smoke, Model };
   // One of the four: the terrain's solid and cut-out faces, its translucent
   // ones (blended, not writing depth), the sprites (no vertex buffer, both
   // sides), the hover border (no vertex buffer, both sides, blended).
@@ -487,17 +502,19 @@ bool TerrainPass::buildPipeline(const ShaderLibrary& shaders, const PipelineCach
     return true;
   };
   bool ok = build("terrain.vert", "terrain.frag", Kind::Solid, &pipeline_);
+  ok = build("terrain.vert", "terrain.opaque", Kind::Solid, &opaquePipeline_) && ok;
   ok = build("terrain.vert", "terrain.blend", Kind::Blend, &blendPipeline_) && ok;
   ok = build("sprite.vert", "sprite.frag", Kind::Sprite, &spritePipeline_) && ok;
   ok = build("marker.vert", "marker.frag", Kind::Marker, &markerPipeline_) && ok;
   ok = build("smoke.vert", "smoke.frag", Kind::Smoke, &smokePipeline_) && ok;
+  ok = build("model.vert", "model.frag", Kind::Model, &modelPipeline_) && ok;
 
   // The box light's walks, and the smoke cubes' light.
   for (auto [name, slot] : {std::pair{"boxlight.sky", &skyPipeline_}, std::pair{"boxlight.sun", &sunPipeline_},
                             std::pair{"boxlight.compose", &composePipeline_},
                             std::pair{"boxlight.smoke", &smokeLightPipeline_},
                             std::pair{"boxlight.room", &roomPipeline_}, std::pair{"boxlight.roomease", &roomEasePipeline_},
-                            std::pair{"boxlight.lamp", &lampPipeline_}}) {
+                            std::pair{"boxlight.lamp", &lampPipeline_}, std::pair{"boxlight.card", &cardPipeline_}}) {
     VkComputePipelineCreateInfo cp{VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO};
     cp.stage = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO};
     cp.stage.stage = VK_SHADER_STAGE_COMPUTE_BIT;
@@ -566,7 +583,18 @@ void TerrainPass::update() {
     uploadedSprites_ = spriteGeneration_;
     uploadSprites();
   }
+  const uint64_t modelRevision = models_ ? models_->revision : 0, libraryGeneration = library_ ? library_->generation() : 0;
+  const bool modelsChanged = modelRevision != modelsBuilt_ || libraryGeneration != atlasBuilt_;
+  if (modelsChanged) {
+    vkDeviceWaitIdle(gpu_->device);
+    buildModels(libraryGeneration != atlasBuilt_);
+    modelsBuilt_ = modelRevision;
+    atlasBuilt_ = libraryGeneration;
+  }
   const uint64_t revision = world_ ? world_->blocks().revision() : 0;
+  if (modelsChanged && world_ == meshedWorld_ && revision == meshedRevision_ && world_) {
+    if (!buildLight()) freeMesh();  // the cells round the models walked
+  }
   if (world_ != meshedWorld_ || revision != meshedRevision_) {
     meshedWorld_ = world_;
     meshedRevision_ = revision;
@@ -575,12 +603,15 @@ void TerrainPass::update() {
     vkDeviceWaitIdle(gpu_->device);
     freeMesh();
     if (!mesh.vertices.empty()) {
-      const bool solid = mesh.indices.empty() ||
-                         makeBuffer(gpu_->allocator, mesh.indices.size() * sizeof(uint32_t),
-                                    VK_BUFFER_USAGE_INDEX_BUFFER_BIT, mesh.indices.data(), &indices_, &indexMemory_);
+      // The opaque faces, then the cut-out ones.
+      std::vector<uint32_t> all = mesh.indices;
+      all.insert(all.end(), mesh.cutIndices.begin(), mesh.cutIndices.end());
+      const bool solid = all.empty() || makeBuffer(gpu_->allocator, all.size() * sizeof(uint32_t),
+                                                   VK_BUFFER_USAGE_INDEX_BUFFER_BIT, all.data(), &indices_, &indexMemory_);
       if (solid && makeBuffer(gpu_->allocator, mesh.vertices.size() * sizeof(TerrainVertex),
                               VK_BUFFER_USAGE_VERTEX_BUFFER_BIT, mesh.vertices.data(), &vertices_, &vertexMemory_)) {
-        indexCount_ = static_cast<uint32_t>(mesh.indices.size());
+        indexCount_ = static_cast<uint32_t>(all.size());
+        opaqueCount_ = static_cast<uint32_t>(mesh.indices.size());
         blendIndices_ = mesh.blendIndices;
         for (const auto& f : mesh.blendFaces) {
           std::array<float, 4> c{f.centre[0], f.centre[1], f.centre[2], 0};
@@ -632,7 +663,7 @@ void TerrainPass::update() {
 bool TerrainPass::buildLight() {
   freeLight();
   if (!world_) return true;
-  BoxLightBuild b = buildBoxLight(*world_, kLightCells, art_);
+  BoxLightBuild b = buildBoxLight(*world_, kLightCells, art_, &modelBoxes_);
   // The bricks: n cells a side and one of the neighbours' all round, laid out
   // up to 32 along x and y (256 texels at 6 cells, what every GPU takes),
   // then in layers along z.
@@ -661,6 +692,7 @@ bool TerrainPass::buildLight() {
   const VkExtent3D extent{static_cast<uint32_t>(atlas[0] * side), static_cast<uint32_t>(atlas[1] * side),
                           static_cast<uint32_t>(atlas[2] * side)};
   glassy_ = !open && b.masks.hasGlass();
+  walkTints_ = !open && b.masks.hasTints();
   lightExtent_ = extent;
   if (!makeLightImage(gpu_, extent, &light_, &lightMemory_, &lightView_) ||
       !makeLightImage(gpu_, glassy_ ? extent : VkExtent3D{1, 1, 1}, &tint_, &tintMemory_, &tintView_)) {
@@ -713,7 +745,9 @@ bool TerrainPass::buildLight() {
     VmaAllocationCreateInfo ai{};
     ai.usage = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE;
     if (vmaCreateBuffer(gpu_->allocator, &bi, &ai, &sunWalkedBuffer_, &sunWalkedMemory_, nullptr) != VK_SUCCESS ||
-        vmaCreateBuffer(gpu_->allocator, &bi, &ai, &lampWalkedBuffer_, &lampWalkedMemory_, nullptr) != VK_SUCCESS) {
+        vmaCreateBuffer(gpu_->allocator, &bi, &ai, &lampWalkedBuffer_, &lampWalkedMemory_, nullptr) != VK_SUCCESS ||
+        !makeBuffer(gpu_->allocator, cells * sizeof(uint32_t), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
+                    std::vector<uint32_t>(cells, 0).data(), &cardedBuffer_, &cardedMemory_)) {
       log::error("box light: can't allocate the sun's walks ({} cells)", cells);
       freeLight();
       return false;
@@ -739,7 +773,10 @@ bool TerrainPass::buildLight() {
                                                              {roomBuffer_, 0, VK_WHOLE_SIZE},
                                                              {},
                                                              {lampsBuffer_, 0, VK_WHOLE_SIZE},
-                                                             {lampWalkedBuffer_, 0, VK_WHOLE_SIZE}};
+                                                             {lampWalkedBuffer_, 0, VK_WHOLE_SIZE},
+                                                             {cardBuffer_, 0, VK_WHOLE_SIZE},
+                                                             {},
+                                                             {cardedBuffer_, 0, VK_WHOLE_SIZE}};
   constexpr uint32_t kWrites = 4 + kWalkBindings;
   VkWriteDescriptorSet writes[kWrites] = {};
   for (auto& w : writes) {
@@ -764,8 +801,8 @@ bool TerrainPass::buildLight() {
   for (uint32_t i = 0, w = 4; i < kWalkBindings; ++i, ++w) {
     writes[w].dstSet = walkSet_;
     writes[w].dstBinding = i;
-    if (i == 12) {
-      writes[w].dstSet = VK_NULL_HANDLE;  // the lights' texture: makeLampImage writes it
+    if (i == 12 || walkSampled(i)) {
+      writes[w].dstSet = VK_NULL_HANDLE;  // the lights' texture (makeLampImage) and the sheets (writeImages) are written there
     } else if (walkImage(i)) {
       writes[w].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
       writes[w].pImageInfo = i == 3 ? &storage : &tintStorage;
@@ -817,7 +854,7 @@ void TerrainPass::recordWalks(VkCommandBuffer cmd) {
     }
     vkCmdPipelineBarrier(cmd, srcStage, dstStage, 0, 0, nullptr, 0, nullptr, 2, b);
   };
-  const WalkPush push = walkPushFor(region_, top_, cellCount_, walkedSun_, atlasBricks_, glassy_, smokeCount_);
+  const WalkPush push = walkPushFor(region_, top_, cellCount_, walkedSun_, atlasBricks_, glassy_, walkTints_, smokeCount_);
   const uint32_t groups = (cellCount_ + kWalkGroup - 1) / kWalkGroup;
   constexpr VkPipelineStageFlags kReaders = VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT;
   const VkDescriptorSet walkSets[2] = {walkSet_, smokeSet_};
@@ -872,6 +909,7 @@ void TerrainPass::recordWalks(VkCommandBuffer cmd) {
                VK_ACCESS_SHADER_WRITE_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, VK_ACCESS_SHADER_READ_BIT);
   walkSky_ = walkSun_ = composeSun_ = composeFull_ = false;
   lightReady_ = true;
+  cardsDirty_ = true;  // the walks laid the sun without the cards' shadows
   ++sunWalks_;
 }
 
@@ -882,7 +920,7 @@ uint32_t TerrainPass::slice(uint32_t total) const {
 
 void TerrainPass::recordSmokeLight(VkCommandBuffer cmd, bool full) {
   if (!smokeCount_ || !smokeLightPipeline_ || !light_) return;
-  WalkPush push = walkPushFor(region_, top_, cellCount_, frame_.sunDir, atlasBricks_, glassy_, smokeCount_);
+  WalkPush push = walkPushFor(region_, top_, cellCount_, frame_.sunDir, atlasBricks_, glassy_, walkTints_, smokeCount_);
   if (smokeCursor_ >= smokeCount_) smokeCursor_ = 0;
   const uint32_t n = full ? smokeCount_ : slice(smokeCount_);
   push.glass[2] = static_cast<int32_t>(full ? 0 : smokeCursor_);
@@ -906,6 +944,81 @@ void TerrainPass::recordSmokeLight(VkCommandBuffer cmd, bool full) {
   b.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
   vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_VERTEX_SHADER_BIT, 0, 0, nullptr, 1, &b,
                        0, nullptr);
+}
+
+// The placed models' faces as quads (shaders/model.slang has the layout),
+// and with `atlas` every library model's texture shelf-packed into one
+// image. The device is idle. With no faces, one quad's room so the binding holds.
+void TerrainPass::buildModels(bool atlas) {
+  if (atlas) {
+    atlasAt_.clear();
+    int width = 256, x = 0, y = 0, shelf = 0;
+    if (library_) {
+      for (const auto& [name, m] : library_->all()) width = std::max(width, m.width);
+      for (const auto& [name, m] : library_->all()) {
+        if (x + m.width > width) x = 0, y += shelf, shelf = 0;
+        atlasAt_.push_back({name, {x, y}});
+        x += m.width;
+        shelf = std::max(shelf, m.height);
+      }
+    }
+    const int height = std::max(y + shelf, 1);
+    std::vector<uint8_t> pixels(static_cast<size_t>(width) * height * 4, 255);
+    if (library_) {
+      for (const auto& [name, at] : atlasAt_) {
+        const Model& m = *library_->find(name);
+        for (int r = 0; r < m.height; ++r) {
+          std::copy_n(&m.rgba[static_cast<size_t>(r) * m.width * 4], static_cast<size_t>(m.width) * 4,
+                      &pixels[(static_cast<size_t>(at[1] + r) * width + at[0]) * 4]);
+        }
+      }
+    }
+    modelAtlas_.create(*gpu_, static_cast<uint32_t>(width), static_cast<uint32_t>(height), 1, kArtFormat, pixels.data());
+    writeImages();
+  }
+  std::vector<int32_t> quads;
+  modelBoxes_.clear();
+  if (models_) {
+    modelBoxes_ = models_->boxes();
+    for (const PlacedModel& p : models_->placed) {
+      std::array<int, 2> at{0, 0};
+      for (const auto& [name, a] : atlasAt_) {
+        if (name == p.name) at = a;
+      }
+      const Model& m = *p.model;
+      const int frameMs = m.frames > 1 ? static_cast<int>(std::lround(m.frameSeconds * 1000)) : 0;
+      for (const ModelCube& c : p.cubes) {
+        for (int d = 0; d < 6; ++d) {
+          if (!c.faces[d]) continue;
+          const ModelFace& f = *c.faces[d];
+          const int frames = f.baked ? 1 : m.frames;  // a baked face is the first frame's
+          const int32_t q[16] = {c.min[0], c.min[1], c.min[2], d | (c.light ? 8 : 0) | ((frames > 1 ? frameMs : 0) << 4),
+                                 c.max[0], c.max[1], c.max[2], (frames & 255) | (m.frameHeight << 8),
+                                 f.u.axis, f.u.o, f.u.d, f.v.axis,
+                                 f.v.o, f.v.d, at[0], at[1]};
+          quads.insert(quads.end(), q, q + 16);
+        }
+      }
+    }
+  }
+  modelQuadCount_ = static_cast<uint32_t>(quads.size() / 16);
+  if (quads.empty()) quads.assign(16, 0);
+  if (modelQuads_) vmaDestroyBuffer(gpu_->allocator, modelQuads_, modelQuadsMemory_);
+  modelQuads_ = VK_NULL_HANDLE;
+  if (!makeBuffer(gpu_->allocator, quads.size() * sizeof(int32_t), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, quads.data(),
+                  &modelQuads_, &modelQuadsMemory_)) {
+    log::error("models: can't allocate {} faces", modelQuadCount_);
+    modelQuadCount_ = 0;
+    return;
+  }
+  const VkDescriptorBufferInfo info{modelQuads_, 0, VK_WHOLE_SIZE};
+  VkWriteDescriptorSet w{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
+  w.dstSet = drawSet_;
+  w.dstBinding = 11;
+  w.descriptorCount = 1;
+  w.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+  w.pBufferInfo = &info;
+  vkUpdateDescriptorSets(gpu_->device, 1, &w, 0, nullptr);
 }
 
 // The lights' texture, laid out as light_ (full) or a texel (until there's a
@@ -1021,7 +1134,7 @@ bool TerrainPass::recordLamps(VkCommandBuffer cmd) {
   ib.srcAccessMask = 0;
   ib.dstAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
   vkCmdPipelineBarrier(cmd, kReaders, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 0, nullptr, 0, nullptr, 1, &ib);
-  WalkPush push = walkPushFor(region_, top_, cellCount_, frame_.sunDir, atlasBricks_, glassy_, smokeCount_);
+  WalkPush push = walkPushFor(region_, top_, cellCount_, frame_.sunDir, atlasBricks_, glassy_, walkTints_, smokeCount_);
   push.glass[1] = lampFull_ ? 1 : 0;  // the texture is there to write
   push.glass[2] = static_cast<int32_t>(walkLamps_ ? 0 : lampCursor_ % cellCount_);
   push.glass[3] = static_cast<int32_t>(n);
@@ -1058,7 +1171,7 @@ void TerrainPass::recordRoom(VkCommandBuffer cmd) {
     }
     return;
   }
-  WalkPush push = walkPushFor(region_, top_, cellCount_, frame_.sunDir, atlasBricks_, glassy_, smokeCount_);
+  WalkPush push = walkPushFor(region_, top_, cellCount_, frame_.sunDir, atlasBricks_, glassy_, walkTints_, smokeCount_);
   for (int a = 0; a < 3; ++a) push.room0[a] = static_cast<float>(interior_.origin[a]);
   push.room0[3] = static_cast<float>(interior_.floorY);
   push.room1[0] = static_cast<float>(interior_.roofY);
@@ -1107,6 +1220,7 @@ std::string TerrainPass::boxLightStats() const {
 void TerrainPass::record(VkCommandBuffer cmd, VkExtent2D extent) {
   albedo_.recordUpload(cmd);
   sheets_.recordUpload(cmd);
+  modelAtlas_.recordUpload(cmd);
   if (walkEveryFrame_ == 2) walkSky_ = true;
   if (walkEveryFrame_) walkSun_ = true;
   // Light that changes only as the smoke grows changes at game time: a frame
@@ -1156,8 +1270,30 @@ void TerrainPass::record(VkCommandBuffer cmd, VkExtent2D extent) {
     vkCmdUpdateBuffer(cmd, cardBuffer_, 0, cards.size() * sizeof(float), cards.data());
     b.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
     b.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
-    vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, 0, 0, nullptr, 1, &b,
+    vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                         VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 0, nullptr, 1, &b,
                          0, nullptr);
+    // The cards' sun shadows into the light cells (boxlight.slang cardMain):
+    // when they moved, or the walks laid the sun over them again.
+    if (cardPipeline_ && light_ && lightReady_ && cellCount_ && (cardsDirty_ || cards != lastCards_)) {
+      VkMemoryBarrier mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+      mb.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+      mb.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
+      vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                           VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &mb, 0, nullptr, 0, nullptr);
+      const WalkPush push = walkPushFor(region_, top_, cellCount_, frame_.sunDir, atlasBricks_, glassy_, walkTints_, smokeCount_);
+      const VkDescriptorSet walkSets[2] = {walkSet_, smokeSet_};
+      vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, walkLayout_, 0, 2, walkSets, 0, nullptr);
+      vkCmdPushConstants(cmd, walkLayout_, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(push), &push);
+      vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, cardPipeline_);
+      vkCmdDispatch(cmd, (cellCount_ + kWalkGroup - 1) / kWalkGroup, 1, 1);
+      mb.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+      mb.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+      vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, 0, 1, &mb, 0,
+                           nullptr, 0, nullptr);
+      lastCards_ = cards;
+      cardsDirty_ = false;
+    }
   }
   VkClearValue clears[2]{};
   clears[0].color = {{static_cast<float>(frame_.sky.x), static_cast<float>(frame_.sky.y),
@@ -1188,18 +1324,25 @@ void TerrainPass::record(VkCommandBuffer cmd, VkExtent2D extent) {
     push.light[2] = frame_.boxLight ? 1.0f : 0.0f;
     push.light[3] = static_cast<float>(interior_.dark);
     push.debug[0] = static_cast<float>(skip_);
+    push.misc[0] = static_cast<float>(smokeNow_);
     for (int a = 0; a < 3; ++a) push.debug[1 + a] = static_cast<float>(interior_.origin[a]);
     constexpr VkShaderStageFlags kStages = VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT;
     const VkDescriptorSet drawSets[2] = {drawSet_, smokeSet_};
     vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, layout_, 0, 2, drawSets, 0, nullptr);
     const VkDeviceSize offset = 0;
     vkCmdBindVertexBuffers(cmd, 0, 1, &vertices_, &offset);
-    // 1. The solid and cut-out faces.
+    // 1. The opaque faces (no discard), then the cut-out ones.
     if (indexCount_) {
+      vkCmdBindIndexBuffer(cmd, indices_, 0, VK_INDEX_TYPE_UINT32);
+      if (opaqueCount_ && opaquePipeline_) {
+        vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, opaquePipeline_);
+        vkCmdPushConstants(cmd, layout_, kStages, 0, sizeof(push), &push);
+        vkCmdDrawIndexed(cmd, opaqueCount_, 1, 0, 0, 0);
+      }
+      const uint32_t from = opaquePipeline_ ? opaqueCount_ : 0;
       vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline_);
       vkCmdPushConstants(cmd, layout_, kStages, 0, sizeof(push), &push);
-      vkCmdBindIndexBuffer(cmd, indices_, 0, VK_INDEX_TYPE_UINT32);
-      vkCmdDrawIndexed(cmd, indexCount_, 1, 0, 0, 0);
+      if (indexCount_ > from) vkCmdDrawIndexed(cmd, indexCount_ - from, 1, from, 0, 0);
     }
     // ... and the faces lifted blocks hid.
     if (revealedCount_) {
@@ -1207,6 +1350,12 @@ void TerrainPass::record(VkCommandBuffer cmd, VkExtent2D extent) {
       vkCmdBindIndexBuffer(cmd, revealedIndices_, 0, VK_INDEX_TYPE_UINT32);
       vkCmdDrawIndexed(cmd, revealedCount_, 1, 0, 0, 0);
       vkCmdBindVertexBuffers(cmd, 0, 1, &vertices_, &offset);
+    }
+    // ... and the placed models.
+    if (modelPipeline_ && modelQuadCount_) {
+      vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, modelPipeline_);
+      vkCmdPushConstants(cmd, layout_, kStages, 0, sizeof(push), &push);
+      vkCmdDraw(cmd, 6 * modelQuadCount_, 1, 0, 0);
     }
     // 2. The sprites, each its own card.
     if (spritePipeline_ && !frame_.sprites.empty()) {
@@ -1279,7 +1428,7 @@ void TerrainPass::freeMesh() {
   if (blendBuffer_) vmaDestroyBuffer(gpu_->allocator, blendBuffer_, blendMemory_);
   vertices_ = indices_ = blendBuffer_ = VK_NULL_HANDLE;
   vertexMemory_ = indexMemory_ = blendMemory_ = VK_NULL_HANDLE;
-  indexCount_ = blendCount_ = 0;
+  indexCount_ = opaqueCount_ = blendCount_ = 0;
   blendIndices_.clear();
   blendFaces_.clear();
   blendFaceCounts_.clear();
@@ -1294,6 +1443,7 @@ void TerrainPass::freeLight() {
   tint_ = VK_NULL_HANDLE;
   tintMemory_ = VK_NULL_HANDLE;
   glassy_ = false;
+  walkTints_ = false;
   if (lampView_) vkDestroyImageView(gpu_->device, lampView_, nullptr);
   if (lamp_) vmaDestroyImage(gpu_->allocator, lamp_, lampMemory_);
   lampView_ = VK_NULL_HANDLE;
@@ -1305,7 +1455,8 @@ void TerrainPass::freeLight() {
                                 std::pair{&gridBuffer_, &gridMemory_}, std::pair{&solidBuffer_, &solidMemory_},
                                 std::pair{&glassAtBuffer_, &glassAtMemory_}, std::pair{&tintsBuffer_, &tintsMemory_},
                                 std::pair{&sunWalkedBuffer_, &sunWalkedMemory_},
-                                std::pair{&lampWalkedBuffer_, &lampWalkedMemory_}}) {
+                                std::pair{&lampWalkedBuffer_, &lampWalkedMemory_},
+                                std::pair{&cardedBuffer_, &cardedMemory_}}) {
     if (*buffer) vmaDestroyBuffer(gpu_->allocator, *buffer, *memory);
     *buffer = VK_NULL_HANDLE;
     *memory = VK_NULL_HANDLE;
@@ -1325,6 +1476,10 @@ void TerrainPass::destroy() {
   freeLight();
   albedo_.destroy();
   sheets_.destroy();
+  modelAtlas_.destroy();
+  if (modelQuads_) vmaDestroyBuffer(gpu_->allocator, modelQuads_, modelQuadsMemory_);
+  modelQuads_ = VK_NULL_HANDLE;
+  modelQuadsMemory_ = VK_NULL_HANDLE;
   if (cardBuffer_) vmaDestroyBuffer(gpu_->allocator, cardBuffer_, cardMemory_);
   cardBuffer_ = VK_NULL_HANDLE;
   cardMemory_ = VK_NULL_HANDLE;
@@ -1333,9 +1488,9 @@ void TerrainPass::destroy() {
   lampsMemory_ = VK_NULL_HANDLE;
   destroySmoke();
   destroyLift();
-  for (VkPipeline* p : {&pipeline_, &blendPipeline_, &spritePipeline_, &markerPipeline_, &smokePipeline_, &skyPipeline_,
+  for (VkPipeline* p : {&pipeline_, &opaquePipeline_, &blendPipeline_, &spritePipeline_, &markerPipeline_, &smokePipeline_, &skyPipeline_,
                         &sunPipeline_, &composePipeline_, &smokeLightPipeline_, &roomPipeline_, &roomEasePipeline_,
-                        &lampPipeline_}) {
+                        &lampPipeline_, &cardPipeline_, &modelPipeline_}) {
     if (*p) vkDestroyPipeline(dev, *p, nullptr);
     *p = VK_NULL_HANDLE;
   }

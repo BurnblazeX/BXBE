@@ -1,5 +1,6 @@
 #include "engine/render/camera.h"
 
+#include <algorithm>
 #include <cmath>
 
 namespace bxbe {
@@ -51,6 +52,42 @@ Vec3 CameraRig::rayThrough(double sx, double sy, double aspect) const {
 
 Mat4 CameraRig::projection(double aspect) const {
   return perspectiveReversedZ(fov * std::numbers::pi / 180, aspect, 0.1);
+}
+
+Vec3 FlyCam::forward() const {
+  return {-std::sin(yaw) * std::cos(pitch), std::sin(pitch), -std::cos(yaw) * std::cos(pitch)};
+}
+
+Vec3 FlyCam::right() const { return {std::cos(yaw), 0, -std::sin(yaw)}; }
+
+void FlyCam::look(double dYaw, double dPitch) {
+  constexpr double kMost = 89 * std::numbers::pi / 180;
+  yaw = std::remainder(yaw + dYaw, 2 * std::numbers::pi);
+  pitch = std::clamp(pitch + dPitch, -kMost, kMost);
+}
+
+void FlyCam::lookFrom(const Vec3& eye, const Vec3& target) {
+  position = eye;
+  const Vec3 d = (target - eye).normalized();
+  yaw = std::atan2(-d.x, -d.z);
+  pitch = 0;
+  look(0, std::asin(std::clamp(d.y, -1.0, 1.0)));
+}
+
+void FlyCam::fly(double dt, int forwardKeys, int rightKeys, int upKeys, bool fast) {
+  const Vec3 move = forward() * forwardKeys + right() * rightKeys + Vec3{0, 1, 0} * upKeys;
+  const double l = move.length();
+  if (l < 1e-9) return;
+  position += move * (speed * (fast ? kFlyFast : 1) * dt / l);
+}
+
+Mat4 FlyCam::projection(double aspect) const { return perspectiveReversedZ(fov * std::numbers::pi / 180, aspect, 0.05); }
+
+Vec3 FlyCam::rayThrough(double sx, double sy, double aspect) const {
+  const Vec3 f = forward(), s = right();
+  const Vec3 u{s.y * f.z - s.z * f.y, s.z * f.x - s.x * f.z, s.x * f.y - s.y * f.x};
+  const double t = std::tan(fov * std::numbers::pi / 360);
+  return (f + s * (sx * t * aspect) + u * (sy * t)).normalized();
 }
 
 }  // namespace bxbe

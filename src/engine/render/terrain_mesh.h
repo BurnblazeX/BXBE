@@ -43,7 +43,8 @@ inline uint32_t packLook(int layer, int d) { return static_cast<uint32_t>(layer 
 
 struct TerrainMesh {
   std::vector<TerrainVertex> vertices;
-  std::vector<uint32_t> indices;       // solid and cut-out faces
+  std::vector<uint32_t> indices;       // opaque faces
+  std::vector<uint32_t> cutIndices;    // cut-out faces (their own pipeline: a discard costs opaque ones early-Z on a phone)
   std::vector<uint32_t> blendIndices;  // translucent faces
   struct BlendFace {
     float centre[3];

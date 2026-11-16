@@ -41,7 +41,11 @@ class RenderTarget {
   // How long the last draw() waited: on its frame's fence, to acquire and to present (ms).
   double lastWaitMs() const { return waitMs_; }
 
-  VkExtent2D extent() const { return extent_; }
+  VkExtent2D extent() const { return extent_; }  // the picture's size, as the game sees it
+  // A phone's swapchain pre-rotated to its panel: the picture goes in turned
+  // this many quarters clockwise, its images imageExtent() (extent turned).
+  int quarterTurns() const { return quarterTurns_; }
+  VkExtent2D imageExtent() const { return quarterTurns_ % 2 ? VkExtent2D{extent_.height, extent_.width} : extent_; }
   VkFormat format() const { return format_; }
   VkRenderPass renderPass() const { return renderPass_; }
   uint32_t imageCount() const { return static_cast<uint32_t>(images_.size()); }
@@ -76,6 +80,7 @@ class RenderTarget {
   VkFormat format_ = VK_FORMAT_UNDEFINED;
   VkImageLayout finalLayout_ = VK_IMAGE_LAYOUT_UNDEFINED;
   VkExtent2D extent_{};
+  int quarterTurns_ = 0;
   VkRenderPass renderPass_ = VK_NULL_HANDLE;
   std::vector<VkImage> images_;
   std::vector<VkImageView> views_;
@@ -89,7 +94,8 @@ class RenderTarget {
     CaptureDone done;
     VkBuffer buffer = VK_NULL_HANDLE;
     VmaAllocation allocation = VK_NULL_HANDLE;
-    VkExtent2D extent{};
+    VkExtent2D extent{};  // the image's
+    int turns = 0;
     VkFormat format = VK_FORMAT_UNDEFINED;
     uint32_t frame = 0;
     bool recorded = false;

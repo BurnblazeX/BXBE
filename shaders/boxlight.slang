@@ -16,6 +16,10 @@
 // quarter cube at a time, and the sky over it.
 //   smoke the light on each smoke cube drawn, every frame: the sun walked to
 //         from its centre, through the smoke, and the sky straight up.
+//   card  the sprites' shadows from the sun (render/terrain.h's cards), every
+//         frame they or the light change: each surface cell a card blocks
+//         toward the sun gets no sun; one it blocked last frame gets it back.
+//         The fragments read it with the rest, filtered over the cells.
 //   lamp  the lights (world/lights.h): from each surface cell, a walk to every
 //         light in reach; the brightest that gets through, its colour at its
 //         drawn level (lampBand), into the lamp texture (laid
@@ -27,7 +31,7 @@ struct Params {
   int4 size;   // the region in blocks; w how many surface cells
   float4 sun;  // xyz toward the sun, w the sky's reach in cells
   int4 grid;   // cells a block, bricks along the texture's x and y, u32s of a block's mask
-  int4 glass;  // x 1 when the world has glass: walks take tints, and the sun's colour is stored;
+  int4 glass;  // x bit 0: walks take glass tints and model cells; bit 1: the world has glass, the sun's colour is stored;
                // y the smoke cubes drawn; z, w the slice compose and smoke take this
                // frame (from z, w of them, wrapping round); lamp: y 1 with the lights' texture full
                // size, z, w its slice
@@ -54,6 +58,10 @@ struct Params {
 [[vk::binding(12, 0)]] [[vk::image_format("rgba8")]] RWTexture3D<float4> lampLit;  // the lights, laid out as lit
 [[vk::binding(13, 0)]] StructuredBuffer<float4> lamps;  // the lights (lampcommon.slang has the layout)
 [[vk::binding(14, 0)]] RWStructuredBuffer<uint> lampWalked;  // per cell: the lights, rgb and level a byte each
+// The sprites' shadow cards (terrain.slang's layout), their sheets, and per cell 1 where a card shadowed it.
+[[vk::binding(15, 0)]] StructuredBuffer<float4> cards;
+[[vk::binding(16, 0)]] Texture2DArray<float4> sheets;
+[[vk::binding(17, 0)]] RWStructuredBuffer<uint> carded;
 #include "lampcommon.slang"
 
 #include "smokecommon.slang"
@@ -88,7 +96,10 @@ bool solidAt(int3 c) {
   return ((blocks[at] >> (bit & 31u)) & 1u) != 0u;
 }
 
-// Cell c's glass tint, packed (bit 24 set), or 0 where it isn't glass.
+// Cell c's glass tint, packed (bit 24 set), what a model cell lets through
+// along x, y, z (bit 25 set), or 0 where it's neither.
+static const uint kGlassFlag = 0x1000000u;
+static const uint kModelFlag = 0x2000000u;
 uint glassOf(int3 c) {
   const int n = params.grid.x;
   const int3 b = c / n;
@@ -96,7 +107,7 @@ uint glassOf(int3 c) {
   if (at == 0u) return 0u;
   const int3 l = c - b * n;
   const uint v = tints[at + uint(l.x + n * (l.y + n * l.z))];
-  return (v & 0x1000000u) != 0u ? v : 0u;
+  return (v & (kGlassFlag | kModelFlag)) != 0u ? v : 0u;
 }
 
 float3 unpackTint(uint v) { return float3(float(v & 255u), float((v >> 8) & 255u), float((v >> 16) & 255u)) / 255.0; }
@@ -129,7 +140,7 @@ void store(int3 c, float4 v, float3 sun) {
     uint3 at;
     if (!texelOf(c, k, at)) continue;
     lit[at] = v;
-    if (params.glass.x != 0) tint[at] = float4(sun, 1.0);
+    if ((params.glass.x & 2) != 0) tint[at] = float4(sun, 1.0);
   }
 }
 
@@ -137,15 +148,19 @@ int stepOf(float v) { return v > 0.0 ? 1 : (v < 0.0 ? -1 : 0); }
 float deltaOf(float v) { return abs(v) > 1e-6 ? 1.0 / abs(v) : 1e30; }
 
 // The walk from cell c's centre along dir: the light that gets out, rgb - 0
-// at anything solid, each pane of glass entered multiplying in its tint. In a block with no solid cell it jumps to where the ray leaves it:
+// at anything solid, each pane of glass entered multiplying in its tint, each
+// model cell entered what it lets through along dir (boxModelPass). In a block with no solid cell it jumps to where the ray leaves it:
 // the first cell past the face it leaves by, the other axes' cells where the
 // ray is then (cell boundaries along an axis are crossed at td/2 + k td).
 float3 walk(int3 c, float3 dir, float maxT) {
   int3 p = c;
-  const bool glassy = params.glass.x != 0;
-  // Starting in glass (a cell behind a pane): through it already.
+  const bool glassy = (params.glass.x & 1) != 0;
+  // Starting in glass (a cell behind a pane): through it already. Starting in a model cell: not shaded by it.
   uint g = glassy ? glassOf(c) : 0u;
+  if ((g & kModelFlag) != 0u) g = 0u;
   bool inGlass = g != 0u;
+  const float3 ad = abs(dir);
+  const float adSum = max(ad.x + ad.y + ad.z, 1e-9);
   float3 light = inGlass ? unpackTint(g) : float3(1.0, 1.0, 1.0);
   const int3 s = int3(stepOf(dir.x), stepOf(dir.y), stepOf(dir.z));
   const float3 td = float3(deltaOf(dir.x), deltaOf(dir.y), deltaOf(dir.z));
@@ -186,7 +201,12 @@ float3 walk(int3 c, float3 dir, float maxT) {
     if (solidAt(p)) return float3(0.0, 0.0, 0.0);
     if (glassy) {
       g = glassOf(p);
-      if (g != 0u && !inGlass) light *= unpackTint(g);
+      if ((g & kModelFlag) != 0u) {
+        light *= dot(ad, unpackTint(g)) / adSum;
+        g = 0u;
+      } else if (g != 0u && !inGlass) {
+        light *= unpackTint(g);
+      }
       inGlass = g != 0u;
     }
   }
@@ -230,6 +250,50 @@ void composeMain(uint3 id: SV_DispatchThreadID) {
   const float grey = dot(sun, float3(1.0, 1.0, 1.0)) / 3.0;
   const float tinted = any(abs(sun - grey) > 0.5 / 255.0) ? 1.0 : 0.0;
   store(c, float4(grey, sky[at] * smokeSky(p), 1.0, tinted), sun);
+}
+
+// Whether a sprite's card blocks the sun at p: each card upright at the feet,
+// facing the sun, its frame as the sun sees it (cardshadow.slang's test).
+bool cardShades(float3 p) {
+  const float3 L = params.sun.xyz;
+  const float flat = length(L.xz);
+  if (flat < 1e-3) return false;  // straight overhead, a card has no shadow
+  const float3 toward = float3(L.x, 0.0, L.z) / flat;
+  const float3 right = float3(toward.z, 0.0, -toward.x);
+  const float frameSide = 32.0, size = frameSide / 16.0;  // a frame's pixels, and its metres at 16 a metre
+  const int count = int(cards[0].x);
+  for (int i = 0; i < count; ++i) {
+    const float3 feet = cards[1 + 2 * i].xyz;
+    const float4 frame = cards[2 + 2 * i];
+    const float t = dot(feet - p, toward) / flat;
+    if (t <= 0.0) continue;
+    const float u = dot(p - feet, right) / size + 0.5;
+    const float v = (p.y + L.y * t - feet.y) / size + (frameSide - frame.w) / frameSide;
+    if (u < 0.0 || u >= 1.0 || v < 0.0 || v >= 1.0) continue;
+    const int2 pixel = int2(floor(float2(u, 1.0 - v) * frameSide));
+    const int2 at = int2(int(frame.y), int(frame.z)) * int(frameSide) + clamp(pixel, 0, int(frameSide) - 1);
+    if (sheets.Load(int4(at, int(frame.x), 0)).a >= 0.5) return true;
+  }
+  return false;
+}
+
+[shader("compute")]
+[numthreads(64, 1, 1)]
+void cardMain(uint3 id: SV_DispatchThreadID) {
+  if (int(id.x) >= params.size.w) return;
+  const int3 c = cellAt(cells[id.x]);
+  const float3 p = cellWorld(c);
+  const bool shaded = cardShades(p);
+  if (!shaded && carded[id.x] == 0u) return;
+  carded[id.x] = shaded ? 1u : 0u;
+  // As composeMain lays it, with the card's shadow over it.
+  const uint w = sunWalked[id.x];
+  float3 sun = float3(float(w & 255u), float((w >> 8) & 255u), float((w >> 16) & 255u)) / 255.0;
+  if (any(sun > 0.0)) sun *= smokeSun(p, params.sun.xyz);
+  if (shaded) sun = float3(0.0, 0.0, 0.0);
+  const float grey = dot(sun, float3(1.0, 1.0, 1.0)) / 3.0;
+  const float tinted = any(abs(sun - grey) > 0.5 / 255.0) ? 1.0 : 0.0;
+  store(c, float4(grey, sky[id.x] * smokeSky(p), 1.0, tinted), sun);
 }
 
 // The lights on cell c (its world point p): rgb the brightest that gets

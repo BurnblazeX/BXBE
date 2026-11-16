@@ -87,7 +87,9 @@ class Lights {
   // The carried light: none, or where it is now (moved once it's gone kMoveStep).
   void setCarried(const std::optional<Light>& light);
   const Light* carried() const { return carried_ ? &lights_.back() : nullptr; }
-  // Every light, the placed ones then the carried one.
+  // The lights placed models give (world/model.h), replacing the last ones.
+  void setModelLights(std::vector<Light> lights);
+  // Every light: the placed ones, the models', then the carried one.
   const std::vector<Light>& all() const { return lights_; }
   bool empty() const { return lights_.empty(); }
   // Changes with every light added, taken away or moved.
@@ -96,8 +98,9 @@ class Lights {
   uint64_t walkRevision() const { return walkRevision_; }
 
  private:
-  std::vector<Light> lights_;
-  bool carried_ = false;
+  void refresh();
+  std::vector<Light> placed_, models_, lights_;
+  std::optional<Light> carried_;
   uint64_t revision_ = 0, walkRevision_ = 0;
   Vec3 walkedAt_;  // the carried light, when walkRevision_ last changed for it
 };

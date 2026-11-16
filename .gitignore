@@ -6,3 +6,4 @@ vcpkg_installed/
 .claude/
 CMakeUserPresets.json
 *.user
+AGENTS.md

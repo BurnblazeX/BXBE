@@ -52,6 +52,8 @@ class DevUi {
   void newFrame();
   void drawConsole(Console& console);
   void drawVersion(const std::string& version);  // bottom right
+  // The editor's panel, top left: its lines (an empty one a separator).
+  void drawEditor(const std::vector<std::string>& lines);
   // Phones: Q, E, Cast and the console key as buttons, bottom left.
   // Returns the one tapped ('q', 'e', 'c' or '`'), else 0. casting lights Cast.
   char drawTouchButtons(bool casting, bool torching = false);
@@ -87,6 +89,7 @@ class DevUi {
   bool frame_ = false;
   std::string iniFile_;
   VkRenderPass renderPass_ = VK_NULL_HANDLE;
+  int quarterTurns_ = 0;  // the swapchain's pre-rotation
 
   bool consoleOpen_ = false;
   bool focusInput_ = false;

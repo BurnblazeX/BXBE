@@ -221,6 +221,52 @@ TEST_CASE("glass tints the light through it, a clear texel not at all") {
   CHECK(differ == 0);
 }
 
+TEST_CASE("model cubes shade the light by the share of each cell they cover") {
+  World w;
+  Part stone;
+  stone.material = materialId("stone");
+  for (int x = -2; x <= 2; ++x) {
+    for (int z = -2; z <= 2; ++z) w.setBlock(x, 0, z, Block(stone));
+  }
+  // On the floor (its top at texel 12): a chair's seat, texels 17..19 up, and a cube filling one cell whole.
+  const std::vector<ModelBox> models{{{-4, 17, -4}, {4, 19, 4}}, {{8, 12, 8}, {12, 16, 12}}, {{-8, 12, 0}, {-4, 16, 0}}};
+  const BoxLightBuild b = buildBoxLight(w, 6, nullptr, &models);
+  REQUIRE(b.masks.hasTints());
+  CHECK_FALSE(b.masks.hasGlass());
+  // Global cell g spans texels 4g .. 4g + 4 at 6 cells a block.
+  const auto local = [&](int x, int y, int z) {
+    return std::array<int, 3>{x - b.region.box0[0], y - b.region.box0[1], z - b.region.box0[2]};
+  };
+  const auto kind = [&](std::array<int, 3> c) { return boxKind(b.region, b.masks, c[0], c[1], c[2]); };
+  const Vec3 down{0, 1, 0};
+  const auto sun = [&](std::array<int, 3> c, const Vec3& d) { return boxSun(b.region, b.masks, b.cells.top, c, d); };
+  // The seat: from overhead its cells are covered whole, from the side half.
+  const auto seat = local(0, 4, 0);
+  CHECK(kind(seat) == 3);
+  CHECK(boxModelPass(b.region, b.masks, seat[0], seat[1], seat[2], down) == doctest::Approx(0));
+  CHECK(boxModelPass(b.region, b.masks, seat[0], seat[1], seat[2], Vec3{1, 0, 0}) == doctest::Approx(0.5).epsilon(0.01));
+  CHECK(sun(local(0, 3, 0), down) == Vec3{});
+  CHECK(sun(local(-2, 3, 0), down) == Vec3{1, 1, 1});
+  // A low sun crosses two seat cells, each passing half along x and none along y, weighted.
+  const Vec3 low = Vec3{-1, 0.2, 0}.normalized();
+  const double each = std::abs(low.x) * 0.5 / (std::abs(low.x) + low.y);
+  CHECK(sun(local(1, 4, 0), low).x == doctest::Approx(each * each).epsilon(0.02));
+  // A cell filled whole is solid; a plane casts nothing.
+  CHECK(kind(local(2, 3, 2)) == 1);
+  CHECK(kind(local(-2, 3, 0)) == 0);
+  // The skipping walk meets the model cells the plain one does.
+  const auto bits = blockSolidBits(b.region, b.masks);
+  size_t differ = 0;
+  for (uint32_t v : b.cells.cells) {
+    for (const Vec3& d : {down, Vec3{0.3, 0.9, 0.316}, Vec3{-0.5, 0.6, 0.6245}}) {
+      const auto c = unpackCell(v);
+      differ += boxRay(b.region, b.masks, c, d, 1e300, b.cells.top) !=
+                boxRaySkipping(b.region, b.masks, bits, c, d, 1e300, b.cells.top);
+    }
+  }
+  CHECK(differ == 0);
+}
+
 TEST_CASE("a torch lights bright to 20 feet and dim to 40, blended, and walls shadow it") {
   World w;
   Part stone;

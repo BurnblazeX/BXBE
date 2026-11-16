@@ -1,0 +1,108 @@
+// --- Placed models (world/model.h): their faces, drawn in Tier C ---
+//
+// Every placed face is a quad in a buffer (render/terrain.h), four int4: its
+// cube's box in world texels and its direction; its pixel map (pixel = o + d x
+// the texel's coordinate along an axis, as world/model.h AxisMap) and where
+// its model's texture is in the atlas; its frames. The vertex shader makes
+// the quad's corners (no vertex buffer), wound outward. The fragment takes
+// the pixel of the texel it's in - one pixel per texel - cut out under half
+// alpha, and lights it as the terrain is lit (terrain.slang), sprites'
+// shadows too, without the voxel AO; a lightSource cube is drawn unlit. The
+// models shade each other and themselves through the box light's model cells.
+
+#include "lightread.slang"
+#include "interiorcommon.slang"
+
+struct Params {
+  float4 row0, row1, row2, row3;  // the view-projection, by row
+  float4 sun;                     // xyz toward the sun, w its light
+  float4 light;                   // x the ambient, y the sky floor, z 1 with the box light on, w outside's dark
+  float4 debug;                   // x the shading left out, yzw the lift mask's origin
+  float4 misc;                    // x seconds (animated textures)
+};
+[[vk::push_constant]] ConstantBuffer<Params> params;
+
+// Per quad: (box min xyz, dir | unlit << 3 | frame ms << 4), (box max xyz, frames | frame height << 8),
+// (u axis, u o, u d, v axis), (v o, v d, atlas x, atlas y).
+[[vk::binding(11, 0)]] StructuredBuffer<int4> quads;
+[[vk::binding(12, 0)]] Texture2DArray<float4> atlas;
+
+static const float kPi = 3.14159265;
+static const float kTexelMetres = 1.5 / 24.0;
+static const float kAmbientDiffuse = 0.95;
+
+#include "cardshadow.slang"
+
+struct VertexOut {
+  float4 position : SV_Position;
+  float3 world : TEXCOORD0;
+  nointerpolation int4 q0 : TEXCOORD1;
+  nointerpolation int4 q1 : TEXCOORD2;
+  nointerpolation int4 q2 : TEXCOORD3;
+  nointerpolation int4 q3 : TEXCOORD4;
+};
+
+float3 normalOf(int dir) {
+  const float s = (dir & 1) != 0 ? -1.0 : 1.0;
+  const int axis = dir >> 1;
+  return axis == 0 ? float3(s, 0, 0) : (axis == 1 ? float3(0, s, 0) : float3(0, 0, s));
+}
+
+[shader("vertex")]
+VertexOut vsMain(uint vid : SV_VulkanVertexID) {
+  const uint q = vid / 6u, k = vid % 6u;
+  VertexOut out;
+  out.q0 = quads[4 * q];
+  out.q1 = quads[4 * q + 1];
+  out.q2 = quads[4 * q + 2];
+  out.q3 = quads[4 * q + 3];
+  const int dir = out.q0.w & 7;
+  const int axis = dir >> 1, t1 = (axis + 1) % 3, t2 = (axis + 2) % 3;
+  // Two triangles over (s, t) along t1 and t2: counter-clockwise seen from
+  // +axis (t1 x t2 = axis), so a face looking down the axis swaps them.
+  static const float2 kCorners[6] = {float2(0, 0), float2(1, 0), float2(1, 1), float2(0, 0), float2(1, 1), float2(0, 1)};
+  float2 st = kCorners[k];
+  if ((dir & 1) != 0) st = st.yx;
+  const float3 lo = float3(out.q0.xyz), hi = float3(out.q1.xyz);
+  float3 p;
+  p[axis] = (dir & 1) != 0 ? lo[axis] : hi[axis];
+  p[t1] = lerp(lo[t1], hi[t1], st.x);
+  p[t2] = lerp(lo[t2], hi[t2], st.y);
+  const float4 w = float4(p * kTexelMetres, 1.0);
+  out.position = float4(dot(params.row0, w), dot(params.row1, w), dot(params.row2, w), dot(params.row3, w));
+  out.world = w.xyz;
+  return out;
+}
+
+// The centre of the texel at p on a face with normal n (terrain.slang texelCentre).
+float3 texelCentre(float3 p, float3 n) {
+  const float3 a = step(0.99, abs(n));
+  const float3 across = (floor((p - n * (kTexelMetres * 0.01)) / kTexelMetres) + 0.5) * kTexelMetres;
+  const float3 onPlane = round(p / kTexelMetres) * kTexelMetres;
+  return lerp(across, onPlane, a);
+}
+
+[shader("fragment")]
+float4 fsMain(VertexOut in) : SV_Target {
+  const int dir = in.q0.w & 7;
+  const float3 n = normalOf(dir);
+  const int3 m = int3(floor(in.world / kTexelMetres - n * 0.01));
+  int2 px = int2(in.q2.y + in.q2.z * m[in.q2.x], in.q3.x + in.q3.y * m[in.q2.w]);
+  const int frames = in.q1.w & 255, frameH = in.q1.w >> 8, frameMs = in.q0.w >> 4;
+  if (frames > 1 && frameMs > 0) px.y += (int(params.misc.x * 1000.0 / float(frameMs)) % frames) * frameH;
+  const float4 albedo = atlas.Load(int4(in.q3.zw + px, 0, 0));
+  if (albedo.a < 0.5) discard;
+  const float outside = outsideShade(in.world, params.debug.yzw, params.light.w);
+  if (((in.q0.w >> 3) & 1) != 0) return float4(albedo.rgb * outside, 1.0);  // a light: unlit
+
+  BoxLit lit;
+  lit.sun = float3(1.0, 1.0, 1.0);
+  lit.sky = 1.0;
+  lit.lamp = float3(0.0, 0.0, 0.0);
+  if (params.light.z > 0.5 && (uint(params.debug.x) & 4u) == 0) lit = boxLitAt(texelCentre(in.world, n), n);
+  const float ambient = params.light.x * kAmbientDiffuse * lerp(params.light.y, 1.0, lit.sky);
+  float3 sun = params.sun.w * lit.sun * max(dot(n, params.sun.xyz), 0.0);
+  const float3 at = texelCentre(in.world, n);
+  if (any(lit.lamp > 0.0) && cards[0].x > 0.5 && (uint(params.debug.x) & 1u) == 0) lit.lamp *= lampCards(at, n);
+  return float4(albedo.rgb * (ambient + sun + lit.lamp) / kPi * outside, 1.0);
+}

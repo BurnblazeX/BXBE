@@ -48,6 +48,7 @@
 #include "engine/module.h"
 #include "engine/offscreen.h"
 #include "engine/perf.h"
+#include "engine/perfhint.h"
 #include "engine/renderdoc.h"
 #include "engine/renderer.h"
 #include "engine/render/camera.h"
@@ -64,6 +65,7 @@
 #include "engine/world/interior.h"
 #include "engine/world/movement.h"
 #include "engine/world/lights.h"
+#include "engine/world/model.h"
 #include "engine/world/smoke.h"
 #include "engine/world/world_commands.h"
 #include "version.h"
@@ -328,6 +330,9 @@ int run(const Args& args, const Store& store) {
   Character player;
   bool hasPlayer = false;
   bool freeCam = false;
+  // The editor (F1, `editor`): the fly cam, and the player left standing.
+  bool editorMode = false, flyLooking = false;
+  FlyCam fly;
   // Interiors (world/interior.h): under a roof, the roof and the walls facing
   // the camera lift away and outside the building darkens. Clicks pass
   // through what's lifted.
@@ -531,6 +536,48 @@ int run(const Args& args, const Store& store) {
                        freeCam = a.size() == 2 ? a[1] != "0" : !freeCam;
                        out.print(freeCam ? "free cam" : "following the player");
                      });
+  auto setEditor = [&](bool on) {
+    if (on && !editorMode) fly.lookFrom(rig.eye(), rig.pivot);  // from where the camera is
+    if (!on) flyLooking = false;  // the frame lets the mouse go
+    editorMode = on;
+  };
+  console.addCommand("editor", "editor [0|1]",
+                     "the editor: a fly cam (hold the right button to look, WASD, Space/E up, Ctrl/Q down, Shift faster, "
+                     "the wheel its speed); F1 in the window",
+                     [&](const CommandArgs& a, CommandOutput& out) {
+                       if (a.size() > 2) return out.fail("usage: editor [0|1]");
+                       setEditor(a.size() == 2 ? a[1] != "0" : !editorMode);
+                       out.print(editorMode ? "editor" : "playing");
+                     });
+  console.addCommand(
+      "fly", "fly [at <x> <y> <z> [yaw pitch]] | fly speed <m/s>",
+      "the editor's fly cam: alone, where it is; at puts it there (metres; degrees, yaw 0 looking north)",
+      [&](const CommandArgs& a, CommandOutput& out) {
+        const auto number = [](const std::string& t, double* v) {
+          const auto res = std::from_chars(t.data(), t.data() + t.size(), *v);
+          return res.ec == std::errc{} && res.ptr == t.data() + t.size();
+        };
+        constexpr double kDeg = std::numbers::pi / 180;
+        if (a.size() == 3 && a[1] == "speed") {
+          double v = 0;
+          if (!number(a[2], &v) || v <= 0) return out.fail("usage: fly speed <m/s>");
+          fly.speed = v;
+        } else if (a.size() >= 5 && a[1] == "at") {
+          double x = 0, y = 0, z = 0, yaw = fly.yaw / kDeg, pitch = fly.pitch / kDeg;
+          if (!number(a[2], &x) || !number(a[3], &y) || !number(a[4], &z) || (a.size() >= 6 && !number(a[5], &yaw)) ||
+              (a.size() == 7 && !number(a[6], &pitch)) || a.size() > 7) {
+            return out.fail("usage: fly at <x> <y> <z> [yaw pitch]");
+          }
+          fly.position = {x, y, z};
+          fly.yaw = 0, fly.pitch = 0;
+          fly.look(yaw * kDeg, pitch * kDeg);
+        } else if (a.size() != 1) {
+          return out.fail("usage: fly [at <x> <y> <z> [yaw pitch]] | fly speed <m/s>");
+        }
+        out.print(std::format("fly cam at {:.2f} {:.2f} {:.2f}, yaw {:.1f}, pitch {:.1f}, {:.1f} m/s{}", fly.position.x,
+                              fly.position.y, fly.position.z, fly.yaw / kDeg, fly.pitch / kDeg, fly.speed,
+                              editorMode ? "" : " (editor off)"));
+      });
   // Sprinting: toggled from the console or Shift held (a double click sprints a path, phones included).
   bool sprint = false;
   console.addCommand("sprint", "sprint [0|1]", "the player runs (kRunSpeed, the run animation) instead of walking",
@@ -578,9 +625,9 @@ int run(const Args& args, const Store& store) {
   Cvar& renderScale = cvars.addFloat("render_scale", kTouch ? 0.5 : 1.0, 0.25, 1.0,
                                      "the scene's resolution, a fraction of the screen's a side (0.5: a texel 2 x 2 pixels)");
   renderScale.onChange([&](Cvar& c) { renderer.setRenderScale(c.getFloat()); });
-  Cvar& terrainSkip = cvars.addInt("terrain_skip", 0, 0, 15,
+  Cvar& terrainSkip = cvars.addInt("terrain_skip", 0, 0, 31,
                                    "profiling: leave out parts of the terrain's shading (1 sprite shadows, 2 glass tint, "
-                                   "4 box light, 8 textures; add them), then read gpuprofile",
+                                   "4 box light, 8 textures, 16 the cards against lights only; add them), then read gpuprofile",
                                    CvarSession);
   terrainSkip.onChange([&](Cvar& c) { renderer.setTerrainSkip(static_cast<uint32_t>(c.getInt())); });
 
@@ -678,6 +725,30 @@ int run(const Args& args, const Store& store) {
     return 1;
   }
   devui.setTheme(devuiTheme.getString() == "faded");
+  // Android's performance hints (engine/perfhint.h): each frame's CPU and GPU
+  // time against the display's refresh, so the clocks rise without a finger
+  // on the screen.
+  PerfHint perfHint;
+  const auto refreshMs = [&] {
+    const SDL_DisplayMode* mode = window ? SDL_GetCurrentDisplayMode(SDL_GetDisplayForWindow(window)) : nullptr;
+    return mode && mode->refresh_rate > 0 ? 1000.0 / mode->refresh_rate : 1000.0 / 60.0;
+  };
+  Cvar& perfHintOn = cvars.addBool("perf_hint", true,
+                                   "Android: tell the system each frame's CPU and GPU time, so it raises the clocks "
+                                   "to hold the refresh (off: the governors guess, and a still screen runs slow)");
+  const auto applyPerfHint = [&] {
+    if (perfHintOn.getBool() && windowed) {
+      perfHint.start(refreshMs());
+      void* native = SDL_GetPointerProperty(SDL_GetWindowProperties(window), SDL_PROP_WINDOW_ANDROID_WINDOW_POINTER, nullptr);
+      if (native) log::info("frame rate {:.0f} asked of the display: {}", 1000.0 / refreshMs(),
+                            PerfHint::requestFrameRate(native, static_cast<float>(1000.0 / refreshMs())) ? "taken" : "refused");
+    } else {
+      perfHint.stop();
+    }
+    log::info("{}", perfHint.describe());
+  };
+  applyPerfHint();
+  perfHintOn.onChange([&](const Cvar&) { applyPerfHint(); });
   Swapchain swapchain;
   // Vsync, or uncapped for benchmarks (WebBXB's pacing 'uncapped'). Saved; a
   // change rebuilds the swapchain.
@@ -717,7 +788,9 @@ int run(const Args& args, const Store& store) {
   Cell popTile{};
   auto pickAt = [&](double sx, double sy) -> std::optional<Cell> {
     const auto [w, h] = targetSize();
-    const Vec3 dir = rig.rayThrough(sx * 2 - 1, 1 - sy * 2, h ? static_cast<double>(w) / h : 1.0);
+    const double aspect = h ? static_cast<double>(w) / h : 1.0;
+    if (editorMode) return pickTile(world, fly.position, fly.rayThrough(sx * 2 - 1, 1 - sy * 2, aspect), 400, liftedAt);
+    const Vec3 dir = rig.rayThrough(sx * 2 - 1, 1 - sy * 2, aspect);
     return pickTile(world, rig.eye(), dir, 400, liftedAt);
   };
   // run: a double click's, sprinting there.
@@ -921,6 +994,107 @@ int run(const Args& args, const Store& store) {
         }
         if (!tile) return out.fail("nothing to stand a torch on there");
         out.print(toggleTorch(*tile));
+      });
+
+  // Models (world/model.h): every .bbmodel under assets/objects, placed from
+  // the zone's rows when a zone loads, reloaded as their files change.
+  const std::filesystem::path objectsDir = assetsDir / "objects";
+  ModelLibrary modelLibrary;
+  ModelPlacements placements;
+  std::string modelStamp;
+  uint64_t modelLoads = UINT64_MAX;
+  auto modelFilesStamp = [&] {
+    std::string out;
+    std::error_code ec;
+    for (const auto& dir : {objectsDir, assetsDir / "textures" / "objects"}) {
+      for (auto it = std::filesystem::recursive_directory_iterator(dir, ec);
+           !ec && it != std::filesystem::recursive_directory_iterator(); it.increment(ec)) {
+        if (!it->is_regular_file()) continue;
+        out += it->path().string() + std::to_string(it->file_size(ec)) +
+               std::to_string(static_cast<long long>(it->last_write_time(ec).time_since_epoch().count())) + ";";
+      }
+    }
+    return out;
+  };
+  auto placeModels = [&] {
+    placements.rebuild(world, modelLibrary);
+    lights.setModelLights(placements.lights());
+    modelLoads = world.loads();
+    if (!placements.missing.empty()) {
+      std::string names;
+      for (const auto& n : placements.missing) names += (names.empty() ? "" : ", ") + n;
+      log::info("models: {} placed; not in assets/objects (skipped): {}", placements.placed.size(), names);
+    }
+  };
+  auto loadModels = [&] {
+    modelLibrary.load(objectsDir);
+    modelStamp = modelFilesStamp();
+    for (const auto& e : modelLibrary.errors()) log::warn("models: {}", e);
+    for (const auto& [name, m] : modelLibrary.all()) {
+      for (const auto& w : m.warnings) log::warn("models: {}: {}", name, w);
+    }
+    log::info("models: {} from {}", modelLibrary.all().size(), objectsDir.string());
+    placeModels();
+  };
+  loadModels();
+  renderer.setModels(&placements, &modelLibrary);
+  console.addCommand(
+      "models", "models [reload]", "the models in assets/objects (cubes, frames, light, warnings) and how many are placed",
+      [&](const CommandArgs& a, CommandOutput& out) {
+        if (a.size() == 2 && a[1] == "reload") loadModels();
+        for (const auto& [name, m] : modelLibrary.all()) {
+          out.print(std::format("{}: {} cubes, {} x {} texture{}{}{}", name, m.cubes.size(), m.width, m.height,
+                                m.frames > 1 ? std::format(", {} frames at {:.2f} s", m.frames, m.frameSeconds) : "",
+                                m.lightTiles ? std::format(", a light of {} tiles", *m.lightTiles) : "",
+                                m.warnings.empty() ? "" : std::format(", {} warnings", m.warnings.size())));
+          for (const auto& w : m.warnings) out.print("  " + w);
+        }
+        std::string missing;
+        for (const auto& n : placements.missing) missing += (missing.empty() ? "" : ", ") + n;
+        out.print(std::format("{} placed ({} faces drawn){}", placements.placed.size(), renderer.modelFaces(),
+                              missing.empty() ? "" : "; not drawn yet: " + missing));
+      });
+  console.addCommand(
+      "model", "model place <name> <x> <z> [yaw] | model at <px> <py> <name> [yaw] | model remove <x> <y> <z>",
+      "puts a model on a column's ground or the tile at a pixel of the picture (a row of the zone: it saves with it), "
+      "or takes away the models on a block",
+      [&](const CommandArgs& a, CommandOutput& out) {
+        const auto integer = [](const std::string& t, int* v) {
+          const auto res = std::from_chars(t.data(), t.data() + t.size(), *v);
+          return res.ec == std::errc{} && res.ptr == t.data() + t.size();
+        };
+        const char* usage = "usage: model place <name> <x> <z> [yaw] | model at <px> <py> <name> [yaw] | model remove <x> <y> <z>";
+        if (a.size() >= 2 && a[1] == "remove") {
+          int x = 0, y = 0, z = 0;
+          if (a.size() != 5 || !integer(a[2], &x) || !integer(a[3], &y) || !integer(a[4], &z)) return out.fail(usage);
+          auto& rows = world.models.asArray();
+          const size_t before = rows.size();
+          std::erase_if(rows, [&](const JsonValue& row) {
+            const auto& r = row.asArray();
+            return r.size() >= 4 && r[1].asNumber() == x && r[2].asNumber() == y && r[3].asNumber() == z;
+          });
+          placeModels();
+          return out.print(std::format("{} taken off block {} {} {}", before - rows.size(), x, y, z));
+        }
+        const bool at = a.size() >= 2 && a[1] == "at";
+        if (a.size() < 5 || a.size() > 6 || (a[1] != "place" && !at)) return out.fail(usage);
+        const std::string& name = at ? a[4] : a[2];
+        int u = 0, v = 0, yaw = 0;
+        if (!integer(at ? a[2] : a[3], &u) || !integer(at ? a[3] : a[4], &v) || (a.size() == 6 && !integer(a[5], &yaw))) {
+          return out.fail(usage);
+        }
+        if (!modelLibrary.find(name)) return out.fail(std::format("no model {} (models lists them)", name));
+        std::optional<Cell> tile;
+        if (!at) {
+          if (const auto y = columnTop(world, u, v)) tile = Cell{u, *y, v};
+        } else {
+          const auto [w, h] = targetSize();
+          if (w && h) tile = pickAt((u + 0.5) / w, (v + 0.5) / h);
+        }
+        if (!tile) return out.fail("nothing to stand it on there");
+        world.models.asArray().push_back(JsonValue::array({name, tile->x, tile->y, tile->z, ((yaw % 4) + 4) % 4}));
+        placeModels();
+        out.print(std::format("{} on block {} {} {}, turned {}", name, tile->x, tile->y, tile->z, ((yaw % 4) + 4) % 4));
       });
 
   bool running = true;
@@ -1188,6 +1362,14 @@ int run(const Args& args, const Store& store) {
       switch (e.type) {
         case SDL_EVENT_QUIT: running = false; break;
         case SDL_EVENT_MOUSE_BUTTON_DOWN:
+          // The editor: the right button held looks round; the left is for editing (to come).
+          if (editorMode) {
+            if (e.button.button == SDL_BUTTON_RIGHT && !devui.wantsMouse()) {
+              flyLooking = true;
+              SDL_SetWindowRelativeMouseMode(window, true);
+            }
+            break;
+          }
           // A finger leaves no hover, so ImGui's "wants the mouse" is still last tap's
           // (on a button): a touch is the UI's only on the buttons, or with the console open.
           if (e.button.button == SDL_BUTTON_LEFT &&
@@ -1213,12 +1395,23 @@ int run(const Args& args, const Store& store) {
           break;
         case SDL_EVENT_MOUSE_BUTTON_UP:
           if (e.button.button == SDL_BUTTON_LEFT) mouseHeld = false;
+          if (e.button.button == SDL_BUTTON_RIGHT && flyLooking) {
+            flyLooking = false;
+            SDL_SetWindowRelativeMouseMode(window, false);
+          }
           break;
-        case SDL_EVENT_MOUSE_MOTION: hoverPoint.reset(); break;
+        case SDL_EVENT_MOUSE_MOTION:
+          hoverPoint.reset();
+          if (flyLooking) fly.look(-e.motion.xrel * kFlyLookPerPixel, -e.motion.yrel * kFlyLookPerPixel);
+          break;
+        case SDL_EVENT_MOUSE_WHEEL:
+          if (editorMode && !devui.wantsMouse()) fly.speed = std::clamp(fly.speed * std::pow(1.25, e.wheel.y), 1.0, 200.0);
+          break;
         case SDL_EVENT_KEY_DOWN:
           // Q/E turn the camera a quarter (as WebBXB's do).
-          if (!e.key.repeat && e.key.scancode == SDL_SCANCODE_Q) rig.turn(1);
-          if (!e.key.repeat && e.key.scancode == SDL_SCANCODE_E) rig.turn(-1);
+          if (!editorMode && !e.key.repeat && e.key.scancode == SDL_SCANCODE_Q) rig.turn(1);
+          if (!editorMode && !e.key.repeat && e.key.scancode == SDL_SCANCODE_E) rig.turn(-1);
+          if (!e.key.repeat && e.key.scancode == SDL_SCANCODE_F1) setEditor(!editorMode);
           // T lights or puts out the player's torch.
           if (!e.key.repeat && e.key.scancode == SDL_SCANCODE_T) holdingTorch = !holdingTorch;
           // F casts the chosen cloud spell on the tile under the pointer; Shift+F clears.
@@ -1293,6 +1486,23 @@ int run(const Args& args, const Store& store) {
       devui.newFrame();
       if (!renderer.ready()) devui.drawProgress(renderer.pipelinesBuilt(), renderer.pipelineCount());
       devui.drawConsole(console);
+      if (editorMode) {
+        constexpr double kDeg = 180 / std::numbers::pi;
+        std::vector<std::string> lines = {
+            "Editor (F1 to play)",
+            std::format("camera {:.1f} {:.1f} {:.1f}, yaw {:.0f}, pitch {:.0f}", fly.position.x, fly.position.y,
+                        fly.position.z, fly.yaw * kDeg, fly.pitch * kDeg),
+            std::format("speed {:.1f} m/s (wheel; Shift x{:.0f})", fly.speed, kFlyFast),
+            "right button: look   WASD: move   Space/E up   Ctrl/Q down",
+            "",
+            std::format("models: {} in assets, {} placed, {} faces", modelLibrary.all().size(), placements.placed.size(),
+                        renderer.modelFaces())};
+        for (const auto& [name, m] : modelLibrary.all()) {
+          lines.push_back(std::format("  {}{}", name, m.warnings.empty() ? "" : std::format(" ({} warnings)", m.warnings.size())));
+        }
+        if (!placements.missing.empty()) lines.push_back(std::format("  {} names not in assets yet", placements.missing.size()));
+        devui.drawEditor(lines);
+      }
       if (modules.active("overlay")) devui.drawVersion(VERSION);
       if (touchButtons.getBool()) {
         const char tapped = devui.drawTouchButtons(castArmed, holdingTorch);
@@ -1339,6 +1549,7 @@ int run(const Args& args, const Store& store) {
     // The art again if a file changed (twice a second).
     if (assetWatch.getBool() && drawn % 30 == 0) {
       if (folderStamp(terrainDir) != terrainStamp) loadArt();
+      if (modelFilesStamp() != modelStamp) loadModels();
       const auto dir = playerDir();
       if ((dir.empty() ? std::string{} : bxbe::spriteStamp(dir)) != spriteStamp) loadSprites();
     }
@@ -1372,7 +1583,7 @@ int run(const Args& args, const Store& store) {
     }
     keys.run = keys.run || sprint;
     // Held, the button paths to the tile under the pointer as it moves.
-    if (windowed && mouseHeld && !devui.wantsMouse()) {
+    if (windowed && mouseHeld && !devui.wantsMouse() && !editorMode) {
       float mx = 0, my = 0;
       int ww = 0, wh = 0;
       SDL_GetMouseState(&mx, &my);
@@ -1380,12 +1591,23 @@ int run(const Args& args, const Store& store) {
       if (ww > 0 && wh > 0) clickAt(mx / ww, my / wh, clickRun);
     }
     const double dt = std::min(frameSeconds, 0.1);
+    // The editor flies the camera; the player takes no keys.
+    if (windowed && !flyLooking && SDL_GetWindowRelativeMouseMode(window)) SDL_SetWindowRelativeMouseMode(window, false);
+    if (editorMode) {
+      if (windowed && !devui.consoleOpen()) {
+        const bool* k = SDL_GetKeyboardState(nullptr);
+        fly.fly(dt, k[SDL_SCANCODE_W] - k[SDL_SCANCODE_S], k[SDL_SCANCODE_D] - k[SDL_SCANCODE_A],
+                (k[SDL_SCANCODE_SPACE] || k[SDL_SCANCODE_E]) - (k[SDL_SCANCODE_LCTRL] || k[SDL_SCANCODE_Q]),
+                k[SDL_SCANCODE_LSHIFT] || k[SDL_SCANCODE_RSHIFT]);
+      }
+      keys = WalkKeys{};
+    }
     const bool following = hasPlayer && !freeCam;
     if (following) {
       updateCharacter(world, player, keys, rig.settledHeading(), dt);
     }
     // Following, the pivot eases after the player as WebBXB's does; free cam, WASD flies it.
-    rig.update(dt, following ? CameraKeys{} : CameraKeys{keys.w, keys.a, keys.s, keys.d},
+    rig.update(dt, following || editorMode ? CameraKeys{} : CameraKeys{keys.w, keys.a, keys.s, keys.d},
                following ? &player.walker.position : nullptr);
     lap(PerfGraph::Logic);
     {
@@ -1395,6 +1617,11 @@ int run(const Args& args, const Store& store) {
       const double settled = rig.settledHeading(), pitch = CameraRig::framing(rig.mode).pitch;
       view.forward = Vec3{-std::sin(settled) * std::cos(pitch), -std::sin(pitch), -std::cos(settled) * std::cos(pitch)};
       view.heading = rig.heading;
+      if (editorMode) {
+        view.viewProjection = fly.viewProjection(h ? static_cast<double>(w) / h : 1.0);
+        view.forward = fly.forward();
+        view.heading = fly.yaw;
+      }
       // The hover border: the click's pop, else the tile under the pointer.
       pop = std::max(0.0, pop - dt * 4);
       std::optional<std::pair<double, double>> pointer = hoverPoint;
@@ -1439,7 +1666,7 @@ int run(const Args& args, const Store& store) {
       // changes, lifted after kRoofDelay under the roof, each cell eased.
       {
         const double realDt = std::min(frameSeconds, 0.1);
-        const bool on = interiorsOn.getBool() && hasPlayer && !freeCam;
+        const bool on = interiorsOn.getBool() && hasPlayer && !freeCam && !editorMode;
         const std::optional<Cell> cell = on ? std::optional<Cell>(interiorCell(player.walker.position)) : std::nullopt;
         // The mask's bytes are relative to its origin: written again whenever it or the room moves.
         bool rewrite = false;
@@ -1536,6 +1763,7 @@ int run(const Args& args, const Store& store) {
         smoke.update(bodies, smokeNow());
         renderer.setSmoke(&smoke, smokeNow());
         lights.setCarried(hasPlayer && holdingTorch ? std::optional<Light>(torchHeld(player.walker.position, player.facing)) : std::nullopt);
+        if (world.loads() != modelLoads) placeModels();
         renderer.setLights(&lights);
       }
       renderer.setScene(&world, view);
@@ -1576,6 +1804,13 @@ int run(const Args& args, const Store& store) {
       if (renderer.gpuFramesRead() != gpuFramesSeen) {
         gpuFramesSeen = renderer.gpuFramesRead();
         perfGraph.pushGpu(renderer.lastGpuMs(), nowMs);
+      }
+      if (perfHint.active()) {
+        double cpu = 0;
+        for (double v : sectionMs) cpu += v;
+        const auto now = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                             std::chrono::steady_clock::now().time_since_epoch()).count();
+        perfHint.report(cpu, renderer.lastGpuMs(), now - static_cast<int64_t>((cpu + wait) * 1e6));
       }
     }
     switch (result) {

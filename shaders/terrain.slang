@@ -14,15 +14,16 @@
 // shading falls in whole texels like everything else. The box light is read
 // at the texel's centre too, filtered over the light cells round it.
 //
-// Two fragment entries: fsMain for solid and cut-out art (a texel under half
-// alpha is discarded), fsBlend for translucent art (its alpha blended).
+// Three fragment entries: fsOpaque for opaque art, fsMain for cut-out art (a
+// texel under half alpha is discarded), fsBlend for translucent art (its alpha
+// blended).
 //
 // Sprites shadow the sun through cards (render/terrain.h): each card -
 // upright at the sprite's feet, facing the sun, its frame as the sun sees it -
-// blocks the sun where a ray toward it meets a solid pixel. The rays start
-// where the box light's do, at the centres of the light cells in front of the
-// face, and blend as its read does (the four nearest across the face), so a
-// sprite's shadow steps and softens like the blocks'.
+// blocks the sun where a ray toward it meets a solid pixel. It's tested at
+// the light cells' centres in a compute pass (boxlight.slang cardMain) and
+// laid into the box light's sun, so the read here filters it like the
+// blocks' shadows: it steps and softens as they do, for no work a pixel.
 //
 // Sprites shadow the lights the same way (WebBXB gpu/cards.js): for each
 // light reaching the face, each card turned to face THAT light, showing the
@@ -52,19 +53,14 @@ struct Params {
 
 // The art: 24 x 24 layers, sRGB (read linear), rows top-down as the PNGs have them.
 [[vk::binding(3, 0)]] Texture2DArray<float4> art;
-// The sprite sheets (sprite.slang has the frame layout) and this frame's shadow
-// cards: [0].x the count, then per card (feet xyz, world facing or -1) and (layer, column, row the sun
-// sees, feet's pixel row).
-[[vk::binding(4, 0)]] Texture2DArray<float4> sheets;
-[[vk::binding(5, 0)]] StructuredBuffer<float4> cards;
-static const float kFrame = 32.0;
-static const float kPixelsPerMetre = 16.0;
 
 static const float kPi = 3.14159265;
 static const float kTexels = 24.0;           // a block's texels
 static const float kTexelMetres = 1.5 / 24.0;
 static const float kAOMin = 0.45;            // the most enclosed corner
 static const float kAmbientDiffuse = 0.95;   // of three's ambient, what reaches the diffuse layer
+
+#include "cardshadow.slang"
 
 struct VertexIn {
   [[vk::location(0)]] float3 pos : POSITION;
@@ -139,183 +135,6 @@ int2 artPixel(int2 t, uint d) {
   }
 }
 
-// How much sun reaches p past the sprites' cards: 0 or 1.
-float spriteSun(float3 p) {
-  const float3 L = params.sun.xyz;
-  const float flat = length(L.xz);
-  if (flat < 1e-3) return 1.0;  // straight overhead, a card has no shadow
-  const float3 toward = float3(L.x, 0.0, L.z) / flat;  // each card's face, toward the sun
-  const float3 right = float3(toward.z, 0.0, -toward.x);
-  const float size = kFrame / kPixelsPerMetre;
-  const int count = int(cards[0].x);
-  for (int i = 0; i < count; ++i) {
-    const float3 feet = cards[1 + 2 * i].xyz;
-    const float4 frame = cards[2 + 2 * i];
-    const float t = dot(feet - p, toward) / dot(L, toward);
-    if (t <= 0.0) continue;
-    const float3 hit = p + L * t;
-    const float u = dot(hit - feet, right) / size + 0.5;
-    const float v = (hit.y - feet.y) / size + (kFrame - frame.w) / kFrame;  // up from the frame's bottom
-    if (u < 0.0 || u >= 1.0 || v < 0.0 || v >= 1.0) continue;
-    const int2 pixel = int2(floor(float2(u, 1.0 - v) * kFrame));
-    const int2 at = int2(int(frame.y), int(frame.z)) * int(kFrame) + clamp(pixel, 0, int(kFrame) - 1);
-    if (sheets.Load(int4(at, int(frame.x), 0)).a >= 0.5) return 0.0;
-  }
-  return 1.0;
-}
-
-// Whether any card's shadow can reach the light cells round p (within two
-// cells of it): p's own ray to the sun meets a card's plane within that much
-// of the card. Most of the screen is far from every sprite; this one test
-// spares it the four below (they were half the terrain's cost on a phone).
-bool nearCard(float3 p) {
-  const float3 L = params.sun.xyz;
-  const float flat = length(L.xz);
-  if (flat < 1e-3) return false;
-  const float3 toward = float3(L.x, 0.0, L.z) / flat;
-  const float3 right = float3(toward.z, 0.0, -toward.x);
-  const float size = kFrame / kPixelsPerMetre;
-  const float m = 2.0 / grid.origin.w;                     // two light cells, in metres
-  const float mu = m / size, mv = m * (1.0 + abs(L.y) / flat) / size;  // a point m away moves the hit this much
-  const int count = int(cards[0].x);
-  for (int i = 0; i < count; ++i) {
-    const float3 feet = cards[1 + 2 * i].xyz;
-    const float4 frame = cards[2 + 2 * i];
-    const float t = dot(feet - p, toward) / flat;
-    if (t <= -m / flat) continue;
-    const float3 hit = p + L * t;
-    const float u = dot(hit - feet, right) / size + 0.5;
-    const float v = (hit.y - feet.y) / size + (kFrame - frame.w) / kFrame;
-    if (u >= -mu && u <= 1.0 + mu && v >= -mv && v <= 1.0 + mv) return true;
-  }
-  return false;
-}
-
-// The sprites' shadow at a face, on the box light's scale: the cards tested
-// from the four light-cell centres nearest p in the layer in front of the
-// face (n: its normal), blended with the weights the box light's filtered
-// read gives them.
-float spriteSunCells(float3 p, float3 n) {
-  if (!nearCard(p)) return 1.0;
-  const float3 u = cellAt(p + n * (0.5 / grid.origin.w));  // light cell coordinates, centres whole
-  const float3 an = abs(n);
-  const int axis = an.x >= an.y && an.x >= an.z ? 0 : (an.y >= an.z ? 1 : 2);
-  const int t1 = axis == 0 ? 1 : 0, t2 = axis == 2 ? 1 : 2;
-  const float3 base = floor(u);
-  const float3 w = u - base;
-  float sum = 0.0;
-  for (int k = 0; k < 4; ++k) {
-    float3 c = base;
-    c[axis] = round(u[axis]);
-    c[t1] += float(k & 1);
-    c[t2] += float(k >> 1);
-    const float weight = ((k & 1) != 0 ? w[t1] : 1.0 - w[t1]) * ((k >> 1) != 0 ? w[t2] : 1.0 - w[t2]);
-    if (weight > 0.0) sum += weight * spriteSun((c + grid.origin.xyz) / grid.origin.w);
-  }
-  return sum;
-}
-
-// Whether a card stands between p and a light at L, solid where the ray meets it.
-static const int kRowFor[4] = {0, 3, 2, 1};  // render/sprites.cpp lpcRow: a facing on screen, LPC's row
-bool cardBlocks(float3 p, float3 L) {
-  const float size = kFrame / kPixelsPerMetre;
-  const float3 dir = L - p;
-  const int count = int(cards[0].x);
-  for (int i = 0; i < count; ++i) {
-    const float4 feet = cards[1 + 2 * i];
-    const float4 frame = cards[2 + 2 * i];
-    const float2 to = L.xz - feet.xz;
-    const float flat = length(to);
-    if (flat < 1e-3) continue;
-    const float3 toward = float3(to.x, 0.0, to.y) / flat;
-    const float denom = dot(dir, toward);
-    if (abs(denom) < 1e-6) continue;
-    const float t = dot(feet.xyz - p, toward) / denom;
-    if (t <= 0.0 || t >= 1.0) continue;
-    const float3 hit = p + dir * t;
-    const float3 right = float3(toward.z, 0.0, -toward.x);
-    const float u = dot(hit - feet.xyz, right) / size + 0.5;
-    const float v = (hit.y - feet.y) / size + (kFrame - frame.w) / kFrame;
-    if (u < 0.0 || u >= 1.0 || v < 0.0 || v >= 1.0) continue;
-    // The row the light sees: as lpcRow takes the sun's quarter.
-    int row = int(frame.z);
-    if (feet.w >= 0.0) {
-      const int turn = int(round(atan2(to.x, to.y) / (kPi * 0.5)));
-      row = kRowFor[(((int(feet.w) + turn) % 4) + 4) % 4];
-    }
-    const int2 pixel = int2(floor(float2(u, 1.0 - v) * kFrame));
-    const int2 at = int2(int(frame.y), row) * int(kFrame) + clamp(pixel, 0, int(kFrame) - 1);
-    if (sheets.Load(int4(at, int(frame.x), 0)).a >= 0.5) return true;
-  }
-  return false;
-}
-
-// Whether any card's shadow from a light at L can reach the light cells round
-// p (within two cells of it): p's own ray meets a card within that much of
-// it (moving p moves the hit no further). The four tests below run only then.
-bool nearLampCard(float3 p, float3 L) {
-  const float size = kFrame / kPixelsPerMetre;
-  const float m = 2.0 / grid.origin.w;
-  const float mu = m / size;
-  const float3 dir = L - p;
-  const int count = int(cards[0].x);
-  for (int i = 0; i < count; ++i) {
-    const float4 feet = cards[1 + 2 * i];
-    const float4 frame = cards[2 + 2 * i];
-    const float2 to = L.xz - feet.xz;
-    const float flat = length(to);
-    if (flat < 1e-3) continue;
-    const float3 toward = float3(to.x, 0.0, to.y) / flat;
-    const float denom = dot(dir, toward);
-    if (abs(denom) < 1e-6) continue;
-    const float t = dot(feet.xyz - p, toward) / denom;
-    if (t >= 1.0 || t * abs(denom) < -m) continue;
-    const float3 hit = p + dir * t;
-    const float u = dot(hit - feet.xyz, float3(toward.z, 0.0, -toward.x)) / size + 0.5;
-    const float v = (hit.y - feet.y) / size + (kFrame - frame.w) / kFrame;
-    if (u >= -mu && u <= 1.0 + mu && v >= -mu && v <= 1.0 + mu) return true;
-  }
-  return false;
-}
-
-// What's left of the lights' read at a face past the cards: per channel, the
-// brightest light no card blocks over the brightest of all that reach it. On
-// the box light's scale, as spriteSunCells: tested from the four light-cell
-// centres nearest p in the layer in front of the face, blended.
-float3 lampCards(float3 p, float3 n) {
-  const int count = int(lamps[0].x);
-  const float3 u = cellAt(p + n * (0.5 / grid.origin.w));
-  const float3 an = abs(n);
-  const int axis = an.x >= an.y && an.x >= an.z ? 0 : (an.y >= an.z ? 1 : 2);
-  const int t1 = axis == 0 ? 1 : 0, t2 = axis == 2 ? 1 : 2;
-  const float3 base = floor(u);
-  const float3 w = u - base;
-  float3 all = float3(0.0, 0.0, 0.0), open = all;
-  for (int i = 0; i < count; ++i) {
-    const float4 a = lamps[1 + 2 * i], b = lamps[2 + 2 * i];
-    const float3 L = (a.xyz + grid.origin.xyz) / grid.origin.w;
-    const float d = length(L - p) * grid.origin.w;  // in cells, as the list has the reaches
-    const float3 v = b.rgb * lampBand(d, a.w, b.w, lamps[0].z, lamps[0].w);
-    if (!any(v > 0.0)) continue;
-    all = max(all, v);
-    if (!nearLampCard(p, L)) {
-      open = max(open, v);
-      continue;
-    }
-    float seen = 0.0;
-    for (int k = 0; k < 4; ++k) {
-      float3 c = base;
-      c[axis] = round(u[axis]);
-      c[t1] += float(k & 1);
-      c[t2] += float(k >> 1);
-      const float weight = ((k & 1) != 0 ? w[t1] : 1.0 - w[t1]) * ((k >> 1) != 0 ? w[t2] : 1.0 - w[t2]);
-      if (weight > 0.0 && !cardBlocks((c + grid.origin.xyz) / grid.origin.w, L)) seen += weight;
-    }
-    open = max(open, v * seen);
-  }
-  return float3(all.x > 0.0 ? open.x / all.x : 1.0, all.y > 0.0 ? open.y / all.y : 1.0, all.z > 0.0 ? open.z / all.z : 1.0);
-}
-
 // The face lit: its art's colour (alpha in a) under the light.
 // Parts of the shading left out, for profiling (terrain_skip): each alone
 // shows what it costs in gpuprofile.
@@ -323,6 +142,7 @@ static const uint kSkipSpriteShadow = 1;  // the cards' tests (spriteSunCells, l
 static const uint kSkipTint = 2;          // the sun's colour through glass
 static const uint kSkipBoxLight = 4;      // the box light's reads
 static const uint kSkipArt = 8;           // the texture read
+static const uint kSkipLampCards = 16;    // the cards' tests against the lights only (lampCards)
 
 float4 shade(VertexOut in) {
   const uint skip = uint(params.debug.x);
@@ -353,8 +173,7 @@ float4 shade(VertexOut in) {
   if (params.light.z > 0.5 && (skip & kSkipBoxLight) == 0) lit = boxLitAt(texelCentre(in.world, n), n, (skip & kSkipTint) == 0);
   const float ambient = params.light.x * ao * kAmbientDiffuse * lerp(params.light.y, 1.0, lit.sky);
   float3 sun = params.sun.w * lit.sun * max(dot(n, params.sun.xyz), 0.0);
-  if (any(sun > 0.0) && (skip & kSkipSpriteShadow) == 0) sun *= spriteSunCells(texelCentre(in.world, n), n);
-  if (any(lit.lamp > 0.0) && cards[0].x > 0.5 && (skip & kSkipSpriteShadow) == 0) {
+  if (any(lit.lamp > 0.0) && cards[0].x > 0.5 && (skip & (kSkipSpriteShadow | kSkipLampCards)) == 0) {
     lit.lamp *= lampCards(texelCentre(in.world, n), n);
   }
   return float4(albedo.rgb * (ambient + sun + lit.lamp * ao) / kPi, albedo.a);
@@ -365,6 +184,13 @@ float4 fsMain(VertexOut in) : SV_Target {
   const float4 c = shade(in);
   if (c.a < 0.5) discard;
   return float4(c.rgb * outsideShade(in.world, params.debug.yzw, params.light.w), 1.0);
+}
+
+// Opaque art: no discard, so the GPU can drop hidden fragments early (a
+// phone's tile GPU stops doing that for a whole pipeline that discards).
+[shader("fragment")]
+float4 fsOpaque(VertexOut in) : SV_Target {
+  return float4(shade(in).rgb * outsideShade(in.world, params.debug.yzw, params.light.w), 1.0);
 }
 
 [shader("fragment")]

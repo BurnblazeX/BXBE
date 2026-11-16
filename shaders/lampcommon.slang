@@ -1,3 +1,4 @@
+#pragma once
 // --- A light's drawn share at a distance (world/lights.h Light::drawnAt) ---
 //
 // Included by boxlight.slang (the walks) and lightread.slang (the cards'

@@ -88,6 +88,7 @@ bool DevUi::initGpu(Gpu& gpu, const RenderTarget& swapchain) {
     return false;
   }
   renderPass_ = swapchain.renderPass();
+  quarterTurns_ = swapchain.quarterTurns();
   gpu_ = true;
   if (!ImGui::GetMainViewport()->PlatformHandle) {
     log::error("ImGui lost the main window: the console won't take input");
@@ -121,6 +122,7 @@ void DevUi::applyTheme() {
 
 void DevUi::swapchainRebuilt(const RenderTarget& swapchain) {
   if (!gpu_) return;
+  quarterTurns_ = swapchain.quarterTurns();
   ImGui_ImplVulkan_SetMinImageCount(swapchain.minImageCount());
   if (swapchain.renderPass() != renderPass_) {  // the surface format changed
     ImGui_ImplVulkan_PipelineInfo pipeline{};
@@ -550,6 +552,24 @@ char DevUi::drawTouchButtons(bool casting, bool torching) {
   return tapped;
 }
 
+void DevUi::drawEditor(const std::vector<std::string>& lines) {
+  const ImGuiViewport* vp = ImGui::GetMainViewport();
+  const float pad = 12.0f * ImGui::GetStyle().FontScaleDpi;
+  ImGui::SetNextWindowPos(ImVec2(vp->WorkPos.x + pad, vp->WorkPos.y + pad), ImGuiCond_FirstUseEver);
+  ImGui::SetNextWindowBgAlpha(0.8f);
+  if (ImGui::Begin("Editor", nullptr,
+                   ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoFocusOnAppearing)) {
+    for (const std::string& l : lines) {
+      if (l.empty()) {
+        ImGui::Separator();
+      } else {
+        ImGui::TextUnformatted(l.c_str());
+      }
+    }
+  }
+  ImGui::End();
+}
+
 bool DevUi::overTouchButtons(float x, float y) const {
   return x >= touchRect_[0] && x < touchRect_[2] && y >= touchRect_[1] && y < touchRect_[3];
 }
@@ -583,7 +603,26 @@ void DevUi::render(VkCommandBuffer cmd) {
   if (!frame_) return;
   ImGui::Render();
   frame_ = false;
-  ImGui_ImplVulkan_RenderDrawData(ImGui::GetDrawData(), cmd);
+  ImDrawData* dd = ImGui::GetDrawData();
+  if (quarterTurns_ % 2 && dd->Valid) {
+    // Into a pre-rotated image (RenderTarget::quarterTurns): every vertex and
+    // clip rectangle turned, the picture's (x, y) the image's (h - y, x) a
+    // quarter on, (y, w - x) three.
+    const float w = dd->DisplaySize.x, h = dd->DisplaySize.y;
+    const bool one = quarterTurns_ == 1;
+    const auto turn = [&](ImVec2 p) { return one ? ImVec2(h - p.y, p.x) : ImVec2(p.y, w - p.x); };
+    for (ImDrawList* list : dd->CmdLists) {
+      for (ImDrawVert& v : list->VtxBuffer) v.pos = turn(ImVec2(v.pos.x - dd->DisplayPos.x, v.pos.y - dd->DisplayPos.y));
+      for (ImDrawCmd& c : list->CmdBuffer) {
+        const ImVec2 a = turn(ImVec2(c.ClipRect.x - dd->DisplayPos.x, c.ClipRect.y - dd->DisplayPos.y));
+        const ImVec2 b = turn(ImVec2(c.ClipRect.z - dd->DisplayPos.x, c.ClipRect.w - dd->DisplayPos.y));
+        c.ClipRect = ImVec4(std::min(a.x, b.x), std::min(a.y, b.y), std::max(a.x, b.x), std::max(a.y, b.y));
+      }
+    }
+    dd->DisplayPos = ImVec2(0, 0);
+    dd->DisplaySize = ImVec2(h, w);
+  }
+  ImGui_ImplVulkan_RenderDrawData(dd, cmd);
 }
 
 bool DevUi::wantsKeyboard() const { return context_ && (consoleOpen_ || ImGui::GetIO().WantCaptureKeyboard); }

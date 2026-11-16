@@ -78,11 +78,21 @@ bool Swapchain::build(uint32_t width, uint32_t height) {
   info.imageArrayLayers = 1;
   info.imageUsage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | (canCapture_ ? VK_IMAGE_USAGE_TRANSFER_SRC_BIT : 0u);
   info.imageSharingMode = VK_SHARING_MODE_EXCLUSIVE;
-  // Phones: the compositor turns the picture to the screen's rotation (no
-  // pre-rotation yet), so the swapchain asks for none; Android then calls
-  // every frame suboptimal, which isn't a reason to rebuild.
+  // Phones: a landscape picture on a portrait panel. Left to the compositor,
+  // turning it costs the GPU about half a millisecond a frame (Mali-G615), so
+  // a quarter or three-quarter turn is pre-rotated: the images are the
+  // panel's way up and the output pass and dev UI draw into them turned
+  // (quarterTurns). Anything else (a half turn) is left to the compositor,
+  // which then calls every frame suboptimal: no reason to rebuild.
+  const VkSurfaceTransformFlagBitsKHR t = caps.currentTransform;
+  const bool turnable = (t == VK_SURFACE_TRANSFORM_ROTATE_90_BIT_KHR || t == VK_SURFACE_TRANSFORM_ROTATE_270_BIT_KHR) &&
+                        (caps.supportedTransforms & t);
   const bool identity = (caps.supportedTransforms & VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR) != 0;
-  info.preTransform = identity ? VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR : caps.currentTransform;
+  info.preTransform = turnable ? t : identity ? VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR : t;
+  quarterTurns_ = turnable ? (t == VK_SURFACE_TRANSFORM_ROTATE_90_BIT_KHR ? 1 : 3) : 0;
+  // The picture is the screen's way up (the surface may give its size the panel's).
+  if (turnable && extent_.width < extent_.height) std::swap(extent_.width, extent_.height);
+  info.imageExtent = imageExtent();
   compositorRotates_ = info.preTransform != caps.currentTransform;
   info.compositeAlpha = alpha;
   presentMode_ = VK_PRESENT_MODE_FIFO_KHR;
@@ -125,8 +135,8 @@ bool Swapchain::build(uint32_t width, uint32_t height) {
     if (vkCreateSemaphore(dev, &semInfo, nullptr, &s) != VK_SUCCESS) return false;
     rendered_.push_back(s);
   }
-  log::info("swapchain {}x{}, {} images, format {}, {}", extent_.width, extent_.height, images_.size(),
-            static_cast<int>(format_), presentModeName());
+  log::info("swapchain {}x{}, {} images, format {}, {}{}", extent_.width, extent_.height, images_.size(),
+            static_cast<int>(format_), presentModeName(), quarterTurns_ ? std::format(", pre-rotated {} deg", 90 * quarterTurns_) : "");
   if (!vsync_) {
     std::string offered;
     for (VkPresentModeKHR m : modes) {

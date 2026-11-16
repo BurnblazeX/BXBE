@@ -153,7 +153,9 @@ class Builder {
     const int d = faceOf(aoNormal);
     const uint32_t look = packLook(art_ ? art_->layerFor(material_, d) : 0, d);
     const bool blend = art_ && art_->lookOf(material_) == Look::Translucent;
-    std::vector<uint32_t>& indices = blend ? out_.blendIndices : out_.indices;
+    // No art: whether it's cut out isn't known, so it is.
+    const bool cut = !art_ || art_->lookOf(material_) == Look::Cutout;
+    std::vector<uint32_t>& indices = blend ? out_.blendIndices : cut ? out_.cutIndices : out_.indices;
     const auto first = static_cast<uint32_t>(indices.size());
     const auto base = static_cast<uint32_t>(out_.vertices.size());
     const int cellXyz[3] = {x, y, z};

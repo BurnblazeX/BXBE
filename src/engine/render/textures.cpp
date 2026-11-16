@@ -26,8 +26,13 @@ bool readPng(const std::filesystem::path& file, std::vector<uint8_t>* rgba, int*
   std::ifstream in(file, std::ios::binary);
   if (!in) return false;
   const std::vector<unsigned char> bytes{std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>()};
+  return decodePng(bytes.data(), bytes.size(), rgba, width, height);
+}
+
+bool decodePng(const uint8_t* bytes, size_t size, std::vector<uint8_t>* rgba, int* width, int* height) {
+  if (!size) return false;
   int w = 0, h = 0, channels = 0;
-  stbi_uc* pixels = stbi_load_from_memory(bytes.data(), static_cast<int>(bytes.size()), &w, &h, &channels, 4);
+  stbi_uc* pixels = stbi_load_from_memory(bytes, static_cast<int>(size), &w, &h, &channels, 4);
   if (!pixels) return false;
   rgba->assign(pixels, pixels + static_cast<size_t>(w) * h * 4);
   stbi_image_free(pixels);

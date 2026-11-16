@@ -14,7 +14,10 @@
     <uses-feature android:name="android.hardware.gamepad" android:required="false" />
     <uses-feature android:name="android.hardware.type.pc" android:required="false" />
 
+    <!-- A game: the system's Game Mode and the phone maker's game space (clock boosts) look for these. -->
     <application android:label="BoxBlade"
+        android:appCategory="game"
+        android:isGame="true"
         android:allowBackup="false"
         android:extractNativeLibs="true"
         android:hasCode="true"

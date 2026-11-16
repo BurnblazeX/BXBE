@@ -1,6 +1,8 @@
 #include "engine/render/boxlight.h"
 
 #include <algorithm>
+#include <bit>
+#include <unordered_map>
 #include <chrono>
 #include <cmath>
 #include <limits>
@@ -150,6 +152,7 @@ BoxMasks buildBoxMasks(const BoxRegion& region, const World& world, const Terrai
               const bool passes = isGlassMaterial(id) || isTranslucentMaterial(id);
               setBit(passes ? glass : solid, cellBit(n, i, j, k));
               if (!passes) continue;
+              m.glassCells = true;
               if (!m.glassAt[blockAt]) {
                 m.glassAt[blockAt] = static_cast<uint32_t>(m.tints.size());
                 m.tints.resize(m.tints.size() + n * n * n, 0);
@@ -185,7 +188,74 @@ int boxKind(const BoxRegion& region, const BoxMasks& masks, int x, int y, int z)
   const size_t at = static_cast<size_t>(region.block(bx, by, bz)) * region.words();
   const int bit = cellBit(n, x - bx * n, y - by * n, z - bz * n);
   if (getBit(&masks.solid[at], bit)) return 1;
-  return getBit(&masks.glass[at], bit) ? 2 : 0;
+  if (!getBit(&masks.glass[at], bit)) return 0;
+  const uint32_t g = masks.glassAt[region.block(bx, by, bz)];
+  return g && (masks.tints[g + bit] & kModelFlag) ? 3 : 2;
+}
+
+double boxModelPass(const BoxRegion& region, const BoxMasks& masks, int x, int y, int z, const Vec3& dir) {
+  const int n = region.n, bx = x / n, by = y / n, bz = z / n;
+  const Vec3 t = unpackTint(masks.tints[masks.glassAt[region.block(bx, by, bz)] + cellBit(n, x - bx * n, y - by * n, z - bz * n)]);
+  const double ax = std::abs(dir.x), ay = std::abs(dir.y), az = std::abs(dir.z);
+  return (ax * t.x + ay * t.y + az * t.z) / std::max(ax + ay + az, 1e-9);
+}
+
+void addModelCells(const BoxRegion& region, BoxMasks& masks, const std::vector<ModelBox>& models) {
+  const int n = region.n, per = kModelUnits / n, w = region.words();
+  // Global cell g spans texels g per + off .. (block b's first cell starts at 24 b - 12).
+  const int off = (n / 2) * per - kModelUnits / 2;
+  const auto floorDiv = [](int a, int b) { return a >= 0 ? a / b : -((-a + b - 1) / b); };
+  // Per cell, its face covered seen down each axis: a bit a texel (per x per <= 64).
+  struct Cover { uint64_t along[3] = {0, 0, 0}; bool full = false; };
+  std::unordered_map<uint32_t, Cover> cover;
+  for (const ModelBox& m : models) {
+    if (m.min[0] >= m.max[0] || m.min[1] >= m.max[1] || m.min[2] >= m.max[2]) continue;  // a plane
+    std::array<int, 3> lo{}, hi{};
+    for (int a = 0; a < 3; ++a) {
+      lo[a] = std::max(floorDiv(m.min[a] - off, per) - region.box0[a], 0);
+      hi[a] = std::min(floorDiv(m.max[a] - 1 - off, per) - region.box0[a], region.dims[a] - 1);
+    }
+    for (int z = lo[2]; z <= hi[2]; ++z) {
+      for (int y = lo[1]; y <= hi[1]; ++y) {
+        for (int x = lo[0]; x <= hi[0]; ++x) {
+          const int c[3] = {x, y, z};
+          int a0[3], a1[3];  // the cube in the cell, texels 0..per
+          for (int a = 0; a < 3; ++a) {
+            const int base = (c[a] + region.box0[a]) * per + off;
+            a0[a] = std::max(m.min[a] - base, 0);
+            a1[a] = std::min(m.max[a] - base, per);
+          }
+          Cover& cv = cover[packCell(x, y, z)];
+          cv.full = cv.full || (a0[0] == 0 && a0[1] == 0 && a0[2] == 0 && a1[0] == per && a1[1] == per && a1[2] == per);
+          for (int a = 0; a < 3; ++a) {
+            const int u = (a + 1) % 3, v = (a + 2) % 3;
+            for (int j = a0[v]; j < a1[v]; ++j) {
+              for (int i = a0[u]; i < a1[u]; ++i) cv.along[a] |= uint64_t{1} << (i + per * j);
+            }
+          }
+        }
+      }
+    }
+  }
+  const double area = per * per;
+  for (const auto& [key, cv] : cover) {
+    const auto [x, y, z] = unpackCell(key);
+    if (boxKind(region, masks, x, y, z)) continue;  // solid or glass already
+    const int bx = x / n, by = y / n, bz = z / n, blockAt = region.block(bx, by, bz);
+    const int bit = cellBit(n, x - bx * n, y - by * n, z - bz * n);
+    if (cv.full) {
+      setBit(&masks.solid[static_cast<size_t>(blockAt) * w], bit);
+      continue;
+    }
+    setBit(&masks.glass[static_cast<size_t>(blockAt) * w], bit);
+    if (!masks.glassAt[blockAt]) {
+      masks.glassAt[blockAt] = static_cast<uint32_t>(masks.tints.size());
+      masks.tints.resize(masks.tints.size() + n * n * n, 0);
+    }
+    const Vec3 pass{1 - std::popcount(cv.along[0]) / area, 1 - std::popcount(cv.along[1]) / area,
+                    1 - std::popcount(cv.along[2]) / area};
+    masks.tints[masks.glassAt[blockAt] + bit] = (packTint(pass) & ~kGlassFlag) | kModelFlag;
+  }
 }
 
 BoxCells buildBoxCells(const BoxRegion& region, const BoxMasks& masks) {
@@ -276,6 +346,7 @@ Vec3 boxRay(const BoxRegion& region, const BoxMasks& masks, const std::array<int
     if (x < 0 || y < 0 || z < 0 || x >= d[0] || y >= d[1] || z >= d[2]) break;
     const int kind = boxKind(region, masks, x, y, z);
     if (kind == 1) return {};
+    if (kind == 3) light = light * boxModelPass(region, masks, x, y, z, dir);
     if (kind == 2 && !inGlass) light = times(light, boxTint(region, masks, x, y, z));
     inGlass = kind == 2;
   }
@@ -349,6 +420,7 @@ Vec3 boxRaySkipping(const BoxRegion& region, const BoxMasks& masks, const std::v
     if (p[0] < 0 || p[1] < 0 || p[2] < 0 || p[0] >= d[0] || p[1] >= d[1] || p[2] >= d[2]) break;
     const int kind = boxKind(region, masks, p[0], p[1], p[2]);
     if (kind == 1) return {};
+    if (kind == 3) light = light * boxModelPass(region, masks, p[0], p[1], p[2], dir);
     if (kind == 2 && !inGlass) light = times(light, boxTint(region, masks, p[0], p[1], p[2]));
     inGlass = kind == 2;
   }
@@ -389,11 +461,30 @@ double boxSky(const BoxRegion& region, const BoxMasks& masks, int top, const std
   return sum / kSkyRays;
 }
 
-BoxLightBuild buildBoxLight(const World& world, int n, const TerrainArt* art) {
+BoxLightBuild buildBoxLight(const World& world, int n, const TerrainArt* art, const std::vector<ModelBox>* models) {
   const auto t0 = std::chrono::steady_clock::now();
   BoxLightBuild b;
   b.region = boxLightRegion(world, n);
   b.masks = buildBoxMasks(b.region, world, art);
+  // The cells a model's faces read: those round each cube, a cell out.
+  if (models) {
+    addModelCells(b.region, b.masks, *models);
+    const int per = kModelUnits / n;  // texels a cell
+    const int off = (n / 2) * per - kModelUnits / 2;
+    const auto cellOf = [&](int t) { t -= off; return t >= 0 ? t / per : -((-t + per - 1) / per); };
+    for (const ModelBox& m : *models) {
+      std::array<int, 3> lo{}, hi{};
+      for (int a = 0; a < 3; ++a) {
+        lo[a] = std::max(cellOf(m.min[a]) - 1 - b.region.box0[a], 0);
+        hi[a] = std::min(cellOf(std::max(m.max[a] - 1, m.min[a])) + 1 - b.region.box0[a], b.region.dims[a] - 1);
+      }
+      for (int z = lo[2]; z <= hi[2]; ++z) {
+        for (int y = lo[1]; y <= hi[1]; ++y) {
+          for (int x = lo[0]; x <= hi[0]; ++x) b.masks.touch.push_back(packCell(x, y, z));
+        }
+      }
+    }
+  }
   b.cells = buildBoxCells(b.region, b.masks);
   b.bricks = buildBoxBricks(b.region, b.cells);
   b.ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();

@@ -51,59 +51,73 @@ Light torchHeld(const Vec3& feet, int facing) {
   return l;
 }
 
+void Lights::refresh() {
+  lights_ = placed_;
+  lights_.insert(lights_.end(), models_.begin(), models_.end());
+  if (lights_.size() > kMax - (carried_ ? 1 : 0)) lights_.resize(kMax - (carried_ ? 1 : 0));
+  if (carried_) lights_.push_back(*carried_);
+}
+
 bool Lights::add(const Light& light) {
-  if (lights_.size() >= kMax) return false;
-  lights_.insert(lights_.end() - (carried_ ? 1 : 0), light);
+  if (placed_.size() + models_.size() + (carried_ ? 1 : 0) >= kMax) return false;
+  placed_.push_back(light);
   ++revision_, ++walkRevision_;
+  refresh();
   return true;
 }
 
 bool Lights::removeOn(const Cell& tile) {
-  const auto end = lights_.end() - (carried_ ? 1 : 0);
-  const auto it = std::find_if(lights_.begin(), end, [&](const Light& l) { return l.tile == tile; });
-  if (it == end) return false;
-  lights_.erase(it);
+  const auto it = std::find_if(placed_.begin(), placed_.end(), [&](const Light& l) { return l.tile == tile; });
+  if (it == placed_.end()) return false;
+  placed_.erase(it);
   ++revision_, ++walkRevision_;
+  refresh();
   return true;
 }
 
 const Light* Lights::on(const Cell& tile) const {
-  for (size_t i = 0; i + (carried_ ? 1 : 0) < lights_.size(); ++i) {
-    if (lights_[i].tile == tile) return &lights_[i];
+  for (const Light& l : placed_) {
+    if (l.tile == tile) return &l;
   }
   return nullptr;
 }
 
 void Lights::clear() {
-  if (lights_.size() == (carried_ ? 1u : 0u)) return;
-  lights_.erase(lights_.begin(), lights_.end() - (carried_ ? 1 : 0));
+  if (placed_.empty()) return;
+  placed_.clear();
   ++revision_, ++walkRevision_;
+  refresh();
+}
+
+void Lights::setModelLights(std::vector<Light> lights) {
+  models_ = std::move(lights);
+  ++revision_, ++walkRevision_;
+  refresh();
 }
 
 void Lights::setCarried(const std::optional<Light>& light) {
   if (!light) {
     if (!carried_) return;
-    lights_.pop_back();
-    carried_ = false;
+    carried_.reset();
     ++revision_, ++walkRevision_;
+    refresh();
     return;
   }
   if (carried_) {
-    Light& was = lights_.back();
-    if (was.at.distanceTo(light->at) < kMoveStep && was.colour == light->colour && was.brightFeet == light->brightFeet &&
-        was.reachFeet == light->reachFeet) {
+    if (carried_->at.distanceTo(light->at) < kMoveStep && carried_->colour == light->colour &&
+        carried_->brightFeet == light->brightFeet && carried_->reachFeet == light->reachFeet) {
       return;
     }
-    was = *light;
+    carried_ = *light;
     ++revision_;
     if (walkedAt_.distanceTo(light->at) >= kWalkStep) walkedAt_ = light->at, ++walkRevision_;
+    refresh();
     return;
   }
-  if (lights_.size() >= kMax) lights_.pop_back();  // the carried one comes first
-  lights_.push_back(*light);
-  carried_ = true;
+  carried_ = *light;
   walkedAt_ = light->at;
   ++revision_, ++walkRevision_;
+  refresh();
 }
 
 const char* levelName(LightLevel level) {

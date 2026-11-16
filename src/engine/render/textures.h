@@ -67,6 +67,8 @@ std::string folderStamp(const std::filesystem::path& dir);
 
 // A PNG as top-down RGBA8; false if it can't be read.
 bool readPng(const std::filesystem::path& file, std::vector<uint8_t>* rgba, int* width, int* height);
+// The same from a PNG's bytes in memory.
+bool decodePng(const uint8_t* bytes, size_t size, std::vector<uint8_t>* rgba, int* width, int* height);
 // Top-down RGBA8 to a PNG (tests, tools).
 bool writePng(const std::filesystem::path& file, const uint8_t* rgba, int width, int height);
 

@@ -26,7 +26,16 @@
 // wherever it has any alpha (stained glass colours all the light through it,
 // however see-through it's painted) and white where it has none (a hole), so
 // stained glass throws its panes' colours (WebBXB took the colour whole, alpha
-// ignored). Without art, glass is white. Placed models come with their system.
+// ignored). Without art, glass is white.
+//
+// Placed models shade what's past their cubes, cell by cell: a cell a cube
+// reaches into (a MODEL cell) lets through, along each axis, the share of its
+// face the cubes leave open seen down that axis (a chair's seat, two texels
+// of a cell's four thick, blocks the sun from overhead whole and half of it
+// from the side). A walk entering one multiplies in its share along the
+// walk's direction (the axes' shares weighted by the direction's parts). A
+// cell a cube fills whole is solid. Planes and the lightSource cubes cast
+// nothing.
 //
 // Lights (world/lights.h) are walked to as the sun is: from each surface cell
 // to every light in reach, straight at it, stopping at it. What gets through
@@ -39,6 +48,7 @@
 
 #include "engine/vec.h"
 #include "engine/world/lights.h"
+#include "engine/world/model.h"
 
 namespace bxbe {
 
@@ -84,13 +94,17 @@ inline int cellBit(int n, int i, int j, int k) { return i + n * (j + n * k); }
 // beside them: a slope's (packed local cells). A block with glass has n^3
 // entries in tints from glassAt[block] (0: none): a glass cell's tint, linear
 // rgb a byte each, with kGlassFlag set; 0 for any other cell. tints[0] is
-// unused.
+// unused. A model cell is in the glass mask too, its entry what it lets
+// through along x, y and z a byte each, with kModelFlag set.
 inline constexpr uint32_t kGlassFlag = 1u << 24;
+inline constexpr uint32_t kModelFlag = 1u << 25;
 struct BoxMasks {
   std::vector<uint32_t> solid, glass;
   std::vector<uint32_t> touch;
   std::vector<uint32_t> glassAt, tints;
-  bool hasGlass() const { return tints.size() > 1; }
+  bool glassCells = false;
+  bool hasGlass() const { return glassCells; }          // the sun can come through coloured
+  bool hasTints() const { return tints.size() > 1; }   // walks read tints (glass or model cells)
 };
 // art: the glass's colours; without it, glass is white.
 BoxMasks buildBoxMasks(const BoxRegion& region, const World& world, const TerrainArt* art = nullptr);
@@ -100,8 +114,12 @@ Vec3 glassCellTint(const uint8_t* rgba, int n, int i, int j, int k, bool alongX)
 // Local glass cell (x, y, z)'s tint.
 Vec3 boxTint(const BoxRegion& region, const BoxMasks& masks, int x, int y, int z);
 
-// Local cell (x, y, z): 0 air, 1 solid, 2 glass. Off the region is air.
+// Local cell (x, y, z): 0 air, 1 solid, 2 glass, 3 a model cell. Off the region is air.
 int boxKind(const BoxRegion& region, const BoxMasks& masks, int x, int y, int z);
+// What model cell (x, y, z) lets through along dir (unit).
+double boxModelPass(const BoxRegion& region, const BoxMasks& masks, int x, int y, int z, const Vec3& dir);
+// The model cells of these cubes (world texels) put into the masks.
+void addModelCells(const BoxRegion& region, BoxMasks& masks, const std::vector<ModelBox>& models);
 
 inline uint32_t packCell(int x, int y, int z) {
   return static_cast<uint32_t>(x) | (static_cast<uint32_t>(y) << 10) | (static_cast<uint32_t>(z) << 20);
@@ -129,7 +147,8 @@ BoxBricks buildBoxBricks(const BoxRegion& region, const BoxCells& cells);
 
 // The walk from local cell c's centre along dir (unit): the light that gets
 // through, rgb - 0 at anything solid, each pane of glass entered multiplying
-// in its tint (starting in glass, its own). It ends maxT cells along, at
+// in its tint (starting in glass, its own), each model cell entered what it
+// lets through (not the one it starts in). It ends maxT cells along, at
 // y = top, or at the region's edge. WebBXB's walk, and the reference for the
 // one below.
 Vec3 boxRay(const BoxRegion& region, const BoxMasks& masks, const std::array<int, 3>& c, const Vec3& dir,
@@ -170,6 +189,9 @@ struct BoxLightBuild {
   BoxBricks bricks;
   double ms = 0;  // how long it took
 };
-BoxLightBuild buildBoxLight(const World& world, int n = kLightCells, const TerrainArt* art = nullptr);
+// models: the placed models' cubes (world texels): their model cells, and the
+// cells round them walked too, so their faces have light.
+BoxLightBuild buildBoxLight(const World& world, int n = kLightCells, const TerrainArt* art = nullptr,
+                            const std::vector<ModelBox>* models = nullptr);
 
 }  // namespace bxbe

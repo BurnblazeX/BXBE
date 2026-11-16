@@ -1,3 +1,4 @@
+#pragma once
 // --- Reading the box light (included by terrain.slang and sprite.slang) ---
 //
 // render/terrain.h has the layout: light cells, n a block, kept in bricks of
@@ -26,6 +27,19 @@ struct LightGrid {
 
 // A world point as light cell coordinates: cell centres on whole numbers.
 float3 cellAt(float3 q) { return q * grid.origin.w - grid.origin.xyz; }
+
+// Whether any light reaches near cell coordinates u (its reach and the
+// filter's two cells): only then is the lights' texture read. A few ALU ops
+// a light are cheaper than a 3D read a pixel on a phone.
+bool lampNear(float3 u) {
+  const int count = int(lamps[0].x);
+  for (int i = 0; i < count; ++i) {
+    const float3 d = lamps[1 + 2 * i].xyz - u;
+    const float r = lamps[2 + 2 * i].w + 2.0;
+    if (dot(d, d) < r * r) return true;
+  }
+  return false;
+}
 
 // Where the light at cell coordinates u is in the texture: in the brick of
 // the block holding u, whose border has the neighbours' cells. False where
@@ -84,6 +98,6 @@ BoxLit boxLitAt(float3 p, float3 n, bool tint = true) {
   if (tint && grid.atlasInv.w > 0.5 && a.a > 0.0 && has) out.sun = boxTint.SampleLevel(at, 0.0).rgb;
   out.sun *= k;
   out.sky = a.g * k;
-  if (has && lamps[0].x > 0.5) out.lamp = lampLight.SampleLevel(at, 0.0).rgb * (k * lamps[0].y);
+  if (has && lamps[0].x > 0.5 && lampNear(u)) out.lamp = lampLight.SampleLevel(at, 0.0).rgb * (k * lamps[0].y);
   return out;
 }

@@ -69,6 +69,8 @@ class ShaderLibrary;
 class World;
 class SmokeClouds;
 class Lights;
+class ModelLibrary;
+struct ModelPlacements;
 struct TerrainArt;
 struct SpriteSet;
 
@@ -140,6 +142,9 @@ class TerrainPass {
   void setSmoke(const SmokeClouds* smoke, double now) { smoke_ = smoke, smokeNow_ = now; }
   void setInterior(const InteriorFrame& interior) { interior_ = interior; }
   void setLights(const Lights* lights) { lights_ = lights; }
+  // The placed models and the library they come from (world/model.h); null for none.
+  void setModels(const ModelPlacements* placed, const ModelLibrary* library) { models_ = placed, library_ = library; }
+  uint32_t modelFaces() const { return modelQuadCount_; }
   // For measuring: walks again every frame, 1 the sun's, 2 the sky's too (gpuprofile's terrain then includes them).
   void setWalkEveryFrame(int which) { walkEveryFrame_ = which; }
   // For profiling: parts of the shading left out (shaders/terrain.slang kSkip*).
@@ -177,6 +182,7 @@ class TerrainPass {
   void recordLiftUpload(VkCommandBuffer cmd);
   void recordRoom(VkCommandBuffer cmd);
   bool makeLampImage(bool full);
+  void buildModels(bool atlas);  // terrain_models
   bool recordLamps(VkCommandBuffer cmd);  // true when the lights were walked or their list changed
   uint32_t slice(uint32_t total) const;
 
@@ -186,6 +192,7 @@ class TerrainPass {
   VkFormat depthFormat_ = VK_FORMAT_UNDEFINED;
   VkRenderPass renderPass_ = VK_NULL_HANDLE;
   VkPipelineLayout layout_ = VK_NULL_HANDLE;
+  VkPipeline opaquePipeline_ = VK_NULL_HANDLE;  // the opaque faces: terrain.slang fsOpaque, no discard
   VkPipeline pipeline_ = VK_NULL_HANDLE, blendPipeline_ = VK_NULL_HANDLE, spritePipeline_ = VK_NULL_HANDLE;
   VkPipeline markerPipeline_ = VK_NULL_HANDLE, smokePipeline_ = VK_NULL_HANDLE;
   // The art and the sprite sheets: what's drawn from, and what's uploaded.
@@ -240,10 +247,27 @@ class TerrainPass {
   VkBuffer roomBuffer_ = VK_NULL_HANDLE;  // the room meter: sums, a count, the eased mean
   VmaAllocation roomMemory_ = VK_NULL_HANDLE;
   bool roomPrimed_ = true;  // so the first frame clears it
+  // The placed models: their faces as quads (set 0 binding 11), their
+  // textures in one atlas (12), and the cubes the box light walks round.
+  const ModelPlacements* models_ = nullptr;
+  const ModelLibrary* library_ = nullptr;
+  uint64_t modelsBuilt_ = UINT64_MAX, atlasBuilt_ = UINT64_MAX;
+  ImageArray modelAtlas_;
+  VkBuffer modelQuads_ = VK_NULL_HANDLE;
+  VmaAllocation modelQuadsMemory_ = VK_NULL_HANDLE;
+  uint32_t modelQuadCount_ = 0;
+  VkPipeline modelPipeline_ = VK_NULL_HANDLE;
+  std::vector<ModelBox> modelBoxes_;
+  std::vector<std::pair<std::string, std::array<int, 2>>> atlasAt_;  // each model's texture in the atlas
   // The lights: their list (set 0 binding 9 of the draws, 13 of the walks),
   // their walk, and its texture and per-cell buffer (for the room meter).
   const Lights* lights_ = nullptr;
   VkPipeline lampPipeline_ = VK_NULL_HANDLE;
+  VkPipeline cardPipeline_ = VK_NULL_HANDLE;  // the cards' sun shadows into the light cells (boxlight.slang cardMain)
+  VkBuffer cardedBuffer_ = VK_NULL_HANDLE;    // per cell: 1 where a card shadowed it
+  VmaAllocation cardedMemory_ = VK_NULL_HANDLE;
+  std::vector<float> lastCards_;              // the cards the light cells were last shaded by
+  bool cardsDirty_ = true;                    // the cells need the cards laid over them again
   VkBuffer lampsBuffer_ = VK_NULL_HANDLE, lampWalkedBuffer_ = VK_NULL_HANDLE;
   VmaAllocation lampsMemory_ = VK_NULL_HANDLE, lampWalkedMemory_ = VK_NULL_HANDLE;
   VkImage lamp_ = VK_NULL_HANDLE;
@@ -266,6 +290,7 @@ class TerrainPass {
   VkBuffer glassAtBuffer_ = VK_NULL_HANDLE, tintsBuffer_ = VK_NULL_HANDLE;
   VmaAllocation glassAtMemory_ = VK_NULL_HANDLE, tintsMemory_ = VK_NULL_HANDLE;
   bool glassy_ = false;
+  bool walkTints_ = false;  // walks read the tints: glass or model cells
   VkBuffer blockBuffer_ = VK_NULL_HANDLE, cellBuffer_ = VK_NULL_HANDLE, skyBuffer_ = VK_NULL_HANDLE;
   VkBuffer brickBuffer_ = VK_NULL_HANDLE, gridBuffer_ = VK_NULL_HANDLE, solidBuffer_ = VK_NULL_HANDLE;
   VkBuffer cardBuffer_ = VK_NULL_HANDLE;  // the sprites' shadow cards, updated every frame
@@ -292,7 +317,7 @@ class TerrainPass {
   VkFramebuffer framebuffer_ = VK_NULL_HANDLE;
   VkBuffer vertices_ = VK_NULL_HANDLE, indices_ = VK_NULL_HANDLE, blendBuffer_ = VK_NULL_HANDLE;
   VmaAllocation vertexMemory_ = VK_NULL_HANDLE, indexMemory_ = VK_NULL_HANDLE, blendMemory_ = VK_NULL_HANDLE;
-  uint32_t indexCount_ = 0, blendCount_ = 0;
+  uint32_t indexCount_ = 0, opaqueCount_ = 0, blendCount_ = 0;  // the first opaqueCount_ indices are opaque
   // The translucent faces, kept to re-sort them, and the view they're sorted for.
   std::vector<uint32_t> blendIndices_;
   std::vector<std::array<float, 4>> blendFaces_;  // centre xyz, first index (as a float's bits)

@@ -66,4 +66,32 @@ class CameraRig {
   Vec3 rayThrough(double sx, double sy, double aspect) const;
 };
 
+// --- The editor's fly cam ---
+//
+// Free in place and look: yaw about up (0 looks along -z, as the rig's
+// heading), pitch above the horizon (held inside +-89 degrees). It flies in
+// its own basis: forward where it looks, right along the ground, up straight up.
+inline constexpr double kFlySpeed = 12;      // m/s
+inline constexpr double kFlyFast = 4;        // Shift
+inline constexpr double kFlyLookPerPixel = 0.0025;  // radians a pixel of mouse
+
+struct FlyCam {
+  Vec3 position;
+  double yaw = 0, pitch = 0;
+  double fov = 60;
+  double speed = kFlySpeed;
+
+  Vec3 forward() const;
+  Vec3 right() const;
+  void look(double dYaw, double dPitch);
+  // Looking from eye at target.
+  void lookFrom(const Vec3& eye, const Vec3& target);
+  // One frame of keys: forward - back, right - left, up - down (each -1..1), fast with Shift.
+  void fly(double dt, int forwardKeys, int rightKeys, int upKeys, bool fast);
+  Mat4 view() const { return lookAt(position, position + forward()); }
+  Mat4 projection(double aspect) const;
+  Mat4 viewProjection(double aspect) const { return projection(aspect) * view(); }
+  Vec3 rayThrough(double sx, double sy, double aspect) const;
+};
+
 }  // namespace bxbe

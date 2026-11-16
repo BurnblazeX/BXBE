@@ -14,6 +14,14 @@ using namespace bxbe;
 
 namespace {
 
+// Every face, opaque and cut out (without art, all are cut out), in indices.
+TerrainMesh meshAll(const World& w) {
+  TerrainMesh m = meshWorld(w);
+  m.indices.insert(m.indices.end(), m.cutIndices.begin(), m.cutIndices.end());
+  m.cutIndices.clear();
+  return m;
+}
+
 Block blockOf(const char* json) { return *blockFromRows(*parseJson(json)); }
 
 World loadRaw(const std::string& name) {
@@ -90,7 +98,7 @@ TEST_CASE("covering rectangles") {
 TEST_CASE("a lone block is six outward faces; neighbours bury theirs") {
   World w;
   w.setBlock(0, 0, 0, blockOf(R"([["marble"]])"));
-  TerrainMesh m = meshWorld(w);
+  TerrainMesh m = meshAll(w);
   CHECK(m.vertices.size() == 24);
   CHECK(m.indices.size() == 36);
   CHECK(woundOutward(m));
@@ -104,12 +112,12 @@ TEST_CASE("a lone block is six outward faces; neighbours bury theirs") {
   CHECK(hi == doctest::Approx(0.75));
 
   w.setBlock(1, 0, 0, blockOf(R"([["marble"]])"));
-  m = meshWorld(w);
+  m = meshAll(w);
   CHECK(m.indices.size() == 10 * 6);  // the two faces between are buried
   // Two slabs stacked into one tile with a glass one: the glass hides nothing.
   World s;
   s.setBlock(0, 0, 0, blockOf(R"([["marble","slab"],["glass","slab",null,null,3]])"));
-  m = meshWorld(s);
+  m = meshAll(s);
   // The opaque slab's top under the glass is drawn (glass hides nothing); the
   // glass slab's underside, on the opaque one, is buried.
   CHECK(m.indices.size() == 11 * 6);
@@ -121,7 +129,7 @@ TEST_CASE("a slope is drawn as its plane, leaning back from uphill") {
     CAPTURE(facing);
     World w;
     w.setBlock(0, 0, 0, *blockFromRows(JsonValue::array({JsonValue::array({"grass", "slope", facing, "high"})})));
-    const TerrainMesh m = meshWorld(w);
+    const TerrainMesh m = meshAll(w);
     CHECK(m.indices.size() == 8 * 3);  // the plane, the uphill side, two side triangles, the floor
     CHECK(woundOutward(m));
     const auto step = std::string(facing) == "N" ? std::array<int, 2>{0, -1}
@@ -153,7 +161,7 @@ TEST_CASE("voxel AO: a wall beside a floor darkens the floor's near corners") {
   w.setBlock(0, 1, 1, blockOf(R"([["marble"]])"));
   CHECK(faceCornerAO(w, 1, 0, 1, {0, 1, 0})[0] == 0);
   // The mesh carries them: the middle top's corner (a, b) = (0, 0) is at x, z = 0.75 m.
-  const TerrainMesh m = meshWorld(w);
+  const TerrainMesh m = meshAll(w);
   bool found = false;
   for (const auto& v : m.vertices) {
     if (v.pos[0] == 0.75f && v.pos[1] == 0.75f && v.pos[2] == 0.75f && v.ab[0] == 0 && v.ab[1] == 0 &&
@@ -169,7 +177,7 @@ TEST_CASE("WebBXB's zones mesh whole") {
   for (const std::string name : {"dev_level", "test_b", "test_area"}) {
     CAPTURE(name);
     const World w = loadRaw(name);
-    const TerrainMesh m = meshWorld(w);
+    const TerrainMesh m = meshAll(w);
     CHECK(m.indices.size() > 1000);
     CHECK(m.indices.size() % 3 == 0);
     bool inRange = true;

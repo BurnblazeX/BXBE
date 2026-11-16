@@ -108,12 +108,16 @@ Renderer::Renderer(ModuleRegistry& modules, RecordFn uiPass)
   output.stage = Stage::Swapchain;
   output.uses = {{scene_, Access::FragmentSample}};
   output.record = [this](VkCommandBuffer cmd, const PassContext& ctx) {
-    const VkViewport viewport{0, 0, static_cast<float>(ctx.extent.width), static_cast<float>(ctx.extent.height), 0, 1};
-    const VkRect2D scissor{{0, 0}, ctx.extent};
+    // Into the image, the panel's way up on a phone (the picture turned: output.slang).
+    const VkExtent2D image = quarterTurns_ % 2 ? VkExtent2D{ctx.extent.height, ctx.extent.width} : ctx.extent;
+    const VkViewport viewport{0, 0, static_cast<float>(image.width), static_cast<float>(image.height), 0, 1};
+    const VkRect2D scissor{{0, 0}, image};
+    const int32_t turns = quarterTurns_;
     vkCmdSetViewport(cmd, 0, 1, &viewport);
     vkCmdSetScissor(cmd, 0, 1, &scissor);
     vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, p_->output);
     vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, p_->outputLayout, 0, 1, &p_->outputSet, 0, nullptr);
+    vkCmdPushConstants(cmd, p_->outputLayout, VK_SHADER_STAGE_VERTEX_BIT, 0, sizeof(turns), &turns);
     vkCmdDraw(cmd, 3, 1, 0, 0);
   };
   graph_.addPass(std::move(output));
@@ -163,8 +167,8 @@ bool Renderer::create(Gpu& gpu, const RenderTarget& swapchain, const ShaderLibra
   pl.pPushConstantRanges = &push;
   if (vkCreatePipelineLayout(dev, &pl, nullptr, &p_->patternLayout) != VK_SUCCESS) return false;
   pl.pSetLayouts = &p_->outputSetLayout;
-  pl.pushConstantRangeCount = 0;
-  pl.pPushConstantRanges = nullptr;
+  const VkPushConstantRange turnPush{VK_SHADER_STAGE_VERTEX_BIT, 0, sizeof(int32_t)};
+  pl.pPushConstantRanges = &turnPush;
   if (vkCreatePipelineLayout(dev, &pl, nullptr, &p_->outputLayout) != VK_SUCCESS) return false;
 
   VkSamplerCreateInfo si{VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO};
@@ -193,6 +197,7 @@ bool Renderer::create(Gpu& gpu, const RenderTarget& swapchain, const ShaderLibra
 
   renderPass_ = swapchain.renderPass();
   targetExtent_ = swapchain.extent();
+  quarterTurns_ = swapchain.quarterTurns();
   if (!graph_.resize(scaled(targetExtent_), targetExtent_)) return false;
   writeDescriptors();
   shaderGeneration_ = shaders_.generation();
@@ -374,6 +379,7 @@ void Renderer::setRenderScale(double scale) {
 void Renderer::swapchainChanged(const RenderTarget& swapchain) {
   if (!gpu_) return;
   targetExtent_ = swapchain.extent();
+  quarterTurns_ = swapchain.quarterTurns();
   graph_.resize(scaled(targetExtent_), targetExtent_);
   if (graph_.imageGeneration() != imageGeneration_) writeDescriptors();
   if (swapchain.renderPass() != renderPass_) {

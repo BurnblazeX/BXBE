@@ -89,8 +89,8 @@ bool RenderTarget::buildFramebuffers() {
     fb.renderPass = renderPass_;
     fb.attachmentCount = 1;
     fb.pAttachments = &v;
-    fb.width = extent_.width;
-    fb.height = extent_.height;
+    fb.width = imageExtent().width;
+    fb.height = imageExtent().height;
     fb.layers = 1;
     VkFramebuffer f = VK_NULL_HANDLE;
     if (vkCreateFramebuffer(dev, &fb, nullptr, &f) != VK_SUCCESS) return false;
@@ -161,7 +161,7 @@ RenderTarget::Frame RenderTarget::draw(const std::array<float, 4>& clear, const 
   VkRenderPassBeginInfo pass{VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO};
   pass.renderPass = renderPass_;
   pass.framebuffer = framebuffers_[a.image];
-  pass.renderArea.extent = extent_;
+  pass.renderArea.extent = imageExtent();
   pass.clearValueCount = 1;
   pass.pClearValues = &value;
   vkCmdBeginRenderPass(cmd, &pass, VK_SUBPASS_CONTENTS_INLINE);
@@ -205,12 +205,13 @@ void RenderTarget::requestCapture(std::filesystem::path file, CaptureDone done) 
 
 void RenderTarget::recordCapture(VkCommandBuffer cmd, uint32_t frame, uint32_t image) {
   Capture& c = captures_.front();
-  c.extent = extent_;
+  c.extent = imageExtent();
+  c.turns = quarterTurns_;
   c.format = format_;
   c.frame = frame;
 
   VkBufferCreateInfo bi{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
-  bi.size = static_cast<VkDeviceSize>(extent_.width) * extent_.height * 4;
+  bi.size = static_cast<VkDeviceSize>(c.extent.width) * c.extent.height * 4;
   bi.usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT;
   VmaAllocationCreateInfo ai{};
   ai.usage = VMA_MEMORY_USAGE_AUTO_PREFER_HOST;
@@ -234,7 +235,7 @@ void RenderTarget::recordCapture(VkCommandBuffer cmd, uint32_t frame, uint32_t i
                        nullptr, 0, nullptr, 1, &b);
   VkBufferImageCopy region{};
   region.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
-  region.imageExtent = {extent_.width, extent_.height, 1};
+  region.imageExtent = {c.extent.width, c.extent.height, 1};
   vkCmdCopyImageToBuffer(cmd, img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, c.buffer, 1, &region);
   if (finalLayout_ != VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL) {
     b.srcAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
@@ -257,8 +258,23 @@ void RenderTarget::finishCapture() {
     vmaInvalidateAllocation(gpu_->allocator, c.allocation, 0, VK_WHOLE_SIZE);
     std::error_code ec;
     if (c.file.has_parent_path()) std::filesystem::create_directories(c.file.parent_path(), ec);
-    ok = writePng(c.file, static_cast<const uint8_t*>(data), c.extent.width, c.extent.height, c.extent.width * 4,
-                  c.format, &error);
+    // A pre-rotated image turned back: logical (x, y) is image (h - 1 - y, x) a quarter on, (y, w - 1 - x) three.
+    const uint32_t iw = c.extent.width, ih = c.extent.height;
+    const uint32_t* src = static_cast<const uint32_t*>(data);
+    std::vector<uint32_t> turned;
+    if (c.turns % 2) {
+      const uint32_t w = ih, h = iw;  // the picture's
+      turned.resize(static_cast<size_t>(w) * h);
+      for (uint32_t y = 0; y < h; ++y) {
+        for (uint32_t x = 0; x < w; ++x) {
+          const uint32_t bx = c.turns == 1 ? iw - 1 - y : y, by = c.turns == 1 ? x : ih - 1 - x;
+          turned[static_cast<size_t>(y) * w + x] = src[static_cast<size_t>(by) * iw + bx];
+        }
+      }
+      c.extent = {w, h};
+    }
+    ok = writePng(c.file, turned.empty() ? static_cast<const uint8_t*>(data) : reinterpret_cast<const uint8_t*>(turned.data()),
+                  c.extent.width, c.extent.height, c.extent.width * 4, c.format, &error);
     vmaUnmapMemory(gpu_->allocator, c.allocation);
   } else {
     error = "couldn't read the screenshot back";
