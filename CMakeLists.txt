@@ -86,6 +86,7 @@ add_library(bxbe_engine STATIC
   src/engine/world/interior.cpp
   src/engine/world/path.cpp
   src/engine/world/movement.cpp
+  src/engine/world/gridwalk.cpp
   src/engine/sim/clock.cpp
   src/engine/sim/rng.cpp
   src/engine/world/faces.cpp

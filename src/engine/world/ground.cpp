@@ -166,7 +166,7 @@ std::optional<int> columnTop(const World& world, int x, int z) {
 }
 
 std::optional<Cell> pickTile(const World& world, const Vec3& origin, const Vec3& dir, double maxMetres,
-                             const std::function<bool(int, int, int)>& passes) {
+                             const std::function<bool(int, int, int)>& passes, Vec3* hitAt) {
   // Amanatides & Woo over block cells: cell c spans (c - 0.5 .. c + 0.5) x kBlockMetres.
   const double o[3] = {origin.x / kBlockMetres + 0.5, origin.y / kBlockMetres + 0.5, origin.z / kBlockMetres + 0.5};
   const double d[3] = {dir.x, dir.y, dir.z};
@@ -198,7 +198,10 @@ std::optional<Cell> pickTile(const World& world, const Vec3& origin, const Vec3&
         if (!hit) break;
         level = surfaceLevelAt(world, c[0], c[1], c[2], std::clamp(fx, 0.0, 1.0), std::clamp(fz, 0.0, 1.0)).value_or(level);
       }
-      if (hit && t >= tEnter - kEps && t <= tExit + kEps) return Cell{c[0], c[1], c[2]};
+      if (hit && t >= tEnter - kEps && t <= tExit + kEps) {
+        if (hitAt) *hitAt = origin + dir * t;
+        return Cell{c[0], c[1], c[2]};
+      }
     }
     const int a = next[0] == tExit ? 0 : next[1] == tExit ? 1 : 2;
     c[a] += step[a];

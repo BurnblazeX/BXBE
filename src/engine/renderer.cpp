@@ -428,4 +428,6 @@ void Renderer::recordInPass(VkCommandBuffer cmd, uint32_t frame) {
   graph_.recordSwapchain(cmd, frame, time);
 }
 
+void Renderer::recordAfterPass(VkCommandBuffer cmd, uint32_t frame) { graph_.recordAfterSwapchain(cmd, frame); }
+
 }  // namespace bxbe

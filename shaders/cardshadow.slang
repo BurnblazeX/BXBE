@@ -17,6 +17,29 @@ static const float kFrame = 32.0;
 static const float kPixelsPerMetre = 16.0;
 static const float kCardPi = 3.14159265;
 
+// The sprites' contact AO (WebBXB's createSpriteAOTSL): a soft disc on the
+// ground under each sprite's feet, radius half its body's width ([0].y, in
+// pixels): a flat core to kContactCore of it, then a fade to its edge and
+// with height above the feet. Analytic: no field, no marches. p is a texel's
+// centre, so it lands in whole texels. Multiplied, so two sprites close
+// together darken together. It scales all the light, not just the ambient
+// as WebBXB's did: on the ambient alone it vanished in the sun.
+static const float kContactStrength = 0.45;
+static const float kContactCore = 0.4;
+float spriteContact(float3 p) {
+  const int count = int(cards[0].x);
+  const float radius = max(cards[0].y, 1.0) / kPixelsPerMetre;
+  float ao = 1.0;
+  for (int i = 0; i < count; ++i) {
+    const float3 feet = cards[1 + 2 * i].xyz;
+    const float above = p.y - feet.y;
+    if (above < -0.05) continue;  // below the feet: a floor under this one
+    const float r = length(p.xz - feet.xz);
+    ao *= 1.0 - kContactStrength * (1.0 - smoothstep(kContactCore * radius, radius, r)) * (1.0 - smoothstep(0.0, radius, max(above, 0.0)));
+  }
+  return ao;
+}
+
 // Whether any card's shadow from a light at L can reach the light cells round
 // p (within two cells of it): p's own ray meets a card within that much of
 // it (moving p moves the hit no further). The four tests below run only then.

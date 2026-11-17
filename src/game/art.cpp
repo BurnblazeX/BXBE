@@ -70,7 +70,8 @@ void GameArt::loadSprites() {
   for (const std::string& p : sprites_.problems) log::warn("sprites: {}", p);
   profile_ = {};
   if (!sprites_.empty()) {
-    log::info("sprites: {}, {} animations, feet at row {}", sprites_.name, sprites_.anims.size(), sprites_.feetRow);
+    log::info("sprites: {}, {} animations, feet at row {}, {:.1f} px half wide", sprites_.name, sprites_.anims.size(),
+              sprites_.feetRow, sprites_.halfWidth);
     const SpriteAnim* idle = sprites_.anim("idle");
     if (!idle) idle = &sprites_.anims.front();
     const int row = idle->rows >= 4 ? lpcRow(kFaceS, 0) : 0;

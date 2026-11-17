@@ -72,6 +72,8 @@ class FrameGraph {
 
   void recordOffscreen(VkCommandBuffer cmd, uint32_t frame, double time, const ModuleRegistry& modules);
   void recordSwapchain(VkCommandBuffer cmd, uint32_t frame, double time);
+  // After the swapchain's render pass: its timer's end and the frame's.
+  void recordAfterSwapchain(VkCommandBuffer cmd, uint32_t frame);
 
   struct Timing {
     std::string name;
@@ -107,6 +109,7 @@ class FrameGraph {
     std::vector<std::string> names;  // pass i used queries 1 + 2i and 2 + 2i
     uint32_t written = 0;
     bool pending = false;
+    bool swapchainOpen = false;  // the swapchain pass's start is written, its end not yet
   };
 
   void transition(VkCommandBuffer cmd, ImageHandle h, Access access);

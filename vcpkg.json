@@ -1,6 +1,6 @@
 {
   "name": "bxbe",
-  "version-string": "A01-07",
+  "version-string": "A01-08",
   "builtin-baseline": "91f0baffae4e06a68a961d7f6493e8a1ca6775eb",
   "dependencies": [
     { "name": "sdl3", "features": ["vulkan"] },

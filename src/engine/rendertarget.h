@@ -34,10 +34,12 @@ class RenderTarget {
 
   enum class Frame { Drawn, Stale, Failed };  // Stale: recreate, then draw again
   // `before` records ahead of the render pass (compute, barriers); the pass
-  // then clears the image and `inPass` records into it. `frame` is the
-  // frame-in-flight slot, whose fence has passed when they run.
+  // then clears the image and `inPass` records into it; `after` records once
+  // it has ended. `frame` is the frame-in-flight slot, whose fence has passed
+  // when they run.
   using PassFn = std::function<void(VkCommandBuffer cmd, uint32_t frame)>;
-  Frame draw(const std::array<float, 4>& clear, const PassFn& before = {}, const PassFn& inPass = {});
+  Frame draw(const std::array<float, 4>& clear, const PassFn& before = {}, const PassFn& inPass = {},
+             const PassFn& after = {});
   // How long the last draw() waited: on its frame's fence, to acquire and to present (ms).
   double lastWaitMs() const { return waitMs_; }
 

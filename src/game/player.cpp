@@ -49,9 +49,9 @@ Player::Player(World& world, const GameArt& art, TickClock& ticks, Console& cons
                        const Walker& w = character.walker;
                        const char* doing = character.running ? "running" : character.moving ? "walking" : "standing";
                        out.print(std::format("{} at {:.2f} {:.2f} {:.2f} on cell {} {} {}, facing {}, {} ({:.2f} s), "
-                                             "sprint {:.2f} ({:.1f} m/s)",
+                                             "Grid cell {} {}, sprint {:.2f} ({:.1f} m/s)",
                                              sprites.name, w.position.x, w.position.y, w.position.z, w.at.x, w.at.y,
-                                             w.at.z, kFacingNames[character.facing], doing, character.animTime,
+                                             w.at.z, kFacingNames[character.facing], doing, character.animTime, w.spot.x, w.spot.z,
                                              character.sprint, sprintSpeed(character.sprint)));
                        if (const SpriteAnim* anim = art_.anim(character)) {
                          const double fps = art_.fps(*anim);
@@ -61,7 +61,7 @@ Player::Player(World& world, const GameArt& art, TickClock& ticks, Console& cons
                        }
                      });
   console.addCommand("click", "click <x> <y> [2]",
-                     "a left click at that pixel of the picture: walks the player to the tile there (2: a double click, sprinting)",
+                     "a left click at that pixel of the picture: walks the player to the Grid cell there (2: a double click, sprinting)",
                      [this](const CommandArgs& a, CommandOutput& out) {
                        const auto [w, h] = pick_.size();
                        double px = 0, py = 0;
@@ -70,17 +70,18 @@ Player::Player(World& world, const GameArt& art, TickClock& ticks, Console& cons
                          return out.fail("usage: click <x> <y> [2] (pixels of the picture; 2: a double click)");
                        }
                        const bool twice = a.size() == 4 && a[3] == "2";
-                       const std::optional<Cell> tile = clickAt((px + 0.5) / w, (py + 0.5) / h, twice);
-                       if (!tile) return out.fail("nothing to stand on there");
-                       if (!present || freeCam) {
-                         return out.print(std::format("tile {} {} {} (no player to walk)", tile->x, tile->y, tile->z));
-                       }
-                       const std::string what = *tile == character.walker.at ? std::string("where it stands")
-                                                : character.path.empty() || character.path.back() != *tile
+                       const std::optional<GridSpot> spot = clickAt((px + 0.5) / w, (py + 0.5) / h, twice);
+                       if (!spot) return out.fail("nothing to stand on there");
+                       const Cell tile = spotTile(*spot);
+                       const std::string where = std::format("Grid cell {} {} on tile {} {} {}", spot->x, spot->z, tile.x,
+                                                             tile.y, tile.z);
+                       if (!present || freeCam) return out.print(where + " (no player to walk)");
+                       const std::string what = *spot == character.walker.spot ? std::string("where it stands")
+                                                : character.path.empty() || character.path.back() != *spot
                                                     ? std::string("no way there")
                                                     : std::format("a path of {}{}", character.path.size(),
                                                                   character.pathRun ? ", sprinting" : "");
-                       out.print(std::format("tile {} {} {}: {}", tile->x, tile->y, tile->z, what));
+                       out.print(std::format("{}: {}", where, what));
                      });
   console.addCommand("hover", "hover <x> <y> | hover off",
                      "points the hover border at that pixel of the picture, as the mouse would (tests); moving the mouse ends it",
@@ -95,14 +96,18 @@ Player::Player(World& world, const GameArt& art, TickClock& ticks, Console& cons
                          return out.fail("usage: hover <x> <y> (pixels of the picture) | hover off");
                        }
                        hoverPoint = {(px + 0.5) / w, (py + 0.5) / h};
-                       const std::optional<Cell> tile = pick_.at(hoverPoint->first, hoverPoint->second);
-                       out.print(tile ? std::format("tile {} {} {}", tile->x, tile->y, tile->z) : "nothing to stand on there");
+                       const std::optional<GridSpot> spot = pick_.spot(hoverPoint->first, hoverPoint->second);
+                       out.print(spot ? std::format("Grid cell {} {} on tile level {}", spot->x, spot->z, spot->y)
+                                      : "nothing to stand on there");
                      });
 }
 
 void Player::spawn(const Cell& at) {
   present = !art_.sprites().empty();
-  if (present) spawnCharacter(world_, character, at, kId);
+  if (!present) return;
+  spawnCharacter(world_, character, at, kId);
+  // Where clicks can reach, flooded now behind the zone's load rather than on the first click.
+  character.reach = GridReach::flood(world_, character.walker.spot, kId);
 }
 
 WalkKeys Player::heldKeys() {
@@ -120,26 +125,26 @@ void Player::begin(const WalkKeys& keys, double heading, bool following) {
 
 void Player::end(double alpha) { smoothing_.show(alpha); }
 
-std::optional<Cell> Player::clickAt(double sx, double sy, bool run) {
-  const std::optional<Cell> tile = pick_.at(sx, sy);
-  if (!tile || !present || freeCam) return tile;
-  if (tile == clickedTile_ && !character.path.empty()) {  // still walking there; a double click sprints on
+std::optional<GridSpot> Player::clickAt(double sx, double sy, bool run) {
+  const std::optional<GridSpot> spot = pick_.spot(sx, sy);
+  if (!spot || !present || freeCam) return spot;
+  if (spot == clickedSpot_ && !character.path.empty()) {  // still walking there; a double click sprints on
     character.pathRun = run;
-    return tile;
+    return spot;
   }
-  const std::pair<Cell, Cell> attempt{character.walker.at, *tile};
-  if (failedClick_ == attempt) return tile;
-  if (walkTo(world_, character, *tile, run)) {
-    if (tile != clickedTile_ || pop <= 0) {
+  const std::pair<GridSpot, GridSpot> attempt{character.walker.spot, *spot};
+  if (failedClick_ == attempt) return spot;
+  if (walkTo(world_, character, *spot, run)) {
+    if (spot != clickedSpot_ || pop <= 0) {
       pop = 1;
-      popTile = *tile;
+      popSpot = *spot;
     }
-    clickedTile_ = tile;
+    clickedSpot_ = spot;
     failedClick_.reset();
   } else {
     failedClick_ = attempt;
   }
-  return tile;
+  return spot;
 }
 
 }  // namespace bxbe

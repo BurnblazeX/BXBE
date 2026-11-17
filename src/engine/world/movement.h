@@ -40,6 +40,9 @@ struct Walker {
   bool grounded = false;
   double groundY = 0, groundLift = 0;
   bool alongGround = true;  // speeds along the ground (climbScale); false: across it, as WebBXB (its golden replays)
+  // Walking the Grid (explore, gridwalk.h): spot is where it stands, at its tile.
+  bool onGrid = false;
+  GridSpot spot;
 };
 
 struct WalkKeys {

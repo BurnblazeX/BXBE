@@ -8,7 +8,7 @@
 #include <string_view>
 #include <utility>
 
-#include "engine/world/world.h"
+#include "engine/world/path.h"
 
 namespace bxbe {
 
@@ -27,6 +27,7 @@ inline bool parseNumber(std::string_view s, double* v) {
 struct TilePicker {
   std::function<std::optional<Cell>(double sx, double sy)> at;  // 0..1 from the picture's top left
   std::function<std::pair<uint32_t, uint32_t>()> size;           // the picture's pixels
+  std::function<std::optional<GridSpot>(double sx, double sy)> spot;  // the Grid cell there (explore's walking)
 
   // The tile at a pixel's centre; none while the picture has no size.
   std::optional<Cell> atPixel(double px, double py) const {

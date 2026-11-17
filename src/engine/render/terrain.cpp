@@ -382,6 +382,7 @@ void TerrainPass::uploadSprites() {
     sheets_.create(*gpu_, static_cast<uint32_t>(sprites_->width), static_cast<uint32_t>(sprites_->height),
                    static_cast<uint32_t>(sprites_->layers), kArtFormat, sprites_->rgba.data());
     spriteFeetRow_ = sprites_->feetRow;
+    spriteHalfWidth_ = sprites_->halfWidth;
   } else {
     const std::vector<uint8_t> clear(static_cast<size_t>(kSpriteFrame) * kSpriteFrame * 4, 0);
     sheets_.create(*gpu_, kSpriteFrame, kSpriteFrame, 1, kArtFormat, clear.data());
@@ -1303,6 +1304,7 @@ void TerrainPass::record(VkCommandBuffer cmd, VkExtent2D extent) {
     const size_t count = std::min<size_t>(frame_.sprites.size(), kMaxSpriteCards);
     std::vector<float> cards(4 * (1 + 2 * count), 0.0f);
     cards[0] = static_cast<float>(count);
+    cards[1] = spriteHalfWidth_;  // the contact discs' radius, in pixels (cardshadow.slang spriteContact)
     for (size_t i = 0; i < count; ++i) {
       const SpriteDraw& s = frame_.sprites[i];
       float* c = &cards[4 * (1 + 2 * i)];

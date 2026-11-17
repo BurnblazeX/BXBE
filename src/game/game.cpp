@@ -13,6 +13,7 @@
 #include "engine/renderer.h"
 #include "engine/store.h"
 #include "engine/world/ground.h"
+#include "engine/world/gridwalk.h"
 #include "engine/world/interior.h"
 #include "engine/world/movement.h"
 #include "engine/world/world_commands.h"
@@ -30,7 +31,8 @@ Game::Game(GameHost& host)
                                         "how far outside the building darkens under a lifted roof")),
       torchLight_(host.cvars.addFloat("torch_light", 1.2, 0, 8, "a light's bright light (dim is half of it), as the sun's 1.2")),
       touchButtons_(host.cvars.addBool("touch_buttons", kTouch, "Q, E, Cast and the console key as buttons, bottom left (phones)")),
-      pick_{[this](double sx, double sy) { return pickAt(sx, sy); }, [this] { return host_.targetSize(); }},
+      pick_{[this](double sx, double sy) { return pickAt(sx, sy); }, [this] { return host_.targetSize(); },
+            [this](double sx, double sy) { return pickSpotAt(sx, sy); }},
       art_(host.assetsDir, host.renderer, host.cvars, host.console),
       torches_(world_, host.console, pick_),
       smoke_(world_, host.renderer, host.console, ticks_, pick_),
@@ -79,14 +81,20 @@ Game::Game(GameHost& host)
 
 std::string Game::startZone() const { return startZone_.getString(); }
 
-std::optional<Cell> Game::pickAt(double sx, double sy) const {
+std::optional<Cell> Game::pickAt(double sx, double sy, Vec3* hit) const {
   const auto [w, h] = host_.targetSize();
   const double aspect = h ? static_cast<double>(w) / h : 1.0;
   const auto lifted = [this](int x, int y, int z) { return lift_.liftedAt(x, y, z); };
   if (editor_.on()) {
-    return pickTile(world_, editor_.fly.position, editor_.fly.rayThrough(sx * 2 - 1, 1 - sy * 2, aspect), 400, lifted);
+    return pickTile(world_, editor_.fly.position, editor_.fly.rayThrough(sx * 2 - 1, 1 - sy * 2, aspect), 400, lifted, hit);
   }
-  return pickTile(world_, rig_.eye(), rig_.rayThrough(sx * 2 - 1, 1 - sy * 2, aspect), 400, lifted);
+  return pickTile(world_, rig_.eye(), rig_.rayThrough(sx * 2 - 1, 1 - sy * 2, aspect), 400, lifted, hit);
+}
+
+std::optional<GridSpot> Game::pickSpotAt(double sx, double sy) const {
+  Vec3 hit;
+  if (!pickAt(sx, sy, &hit)) return std::nullopt;
+  return spotAt(world_, hit, Player::kId);
 }
 
 void Game::standRig(int x, int z, std::optional<int> level) {
@@ -255,18 +263,19 @@ void Game::scene(double frameSeconds) {
     view.forward = editor_.fly.forward();
     view.heading = editor_.fly.yaw;
   }
-  // The hover border: the click's pop, else the tile under the pointer.
+  // The hover border: the click's pop, else the pointer's - round the whole tile of the Grid cell there.
   player_.pop = std::max(0.0, player_.pop - dt * 4);
   std::optional<std::pair<double, double>> pointer = player_.hoverPoint;
   if (!pointer && host_.windowed && SDL_GetMouseFocus() == host_.window && !host_.devui.wantsMouse()) pointer = mousePoint();
-  const std::optional<Cell> hovered = player_.pop > 0             ? std::optional<Cell>(player_.popTile)
-                                      : pointer && following() ? pickAt(pointer->first, pointer->second)
-                                                               : std::nullopt;
-  if (hovered && world_.block(hovered->x, hovered->y, hovered->z)) {
+  const std::optional<GridSpot> hovered = player_.pop > 0             ? std::optional<GridSpot>(player_.popSpot)
+                                          : pointer && following() ? pickSpotAt(pointer->first, pointer->second)
+                                                                   : std::nullopt;
+  const std::optional<Cell> hoveredTile = hovered ? std::optional<Cell>(spotTile(*hovered)) : std::nullopt;
+  if (hoveredTile && world_.block(hoveredTile->x, hoveredTile->y, hoveredTile->z)) {
     constexpr double kHalf = 0.475;  // of a block: WebBXB's 0.95 across
     TileMarker m;
-    m.centre = {hovered->x * kBlockMetres, 0, hovered->z * kBlockMetres};
-    m.heights = outlineHeights(world_, *hovered, kHalf);
+    m.centre = {hoveredTile->x * kBlockMetres, 0, hoveredTile->z * kBlockMetres};
+    m.heights = outlineHeights(world_, *hoveredTile, kHalf);
     m.half = kHalf * kBlockMetres * (1 + std::sin(player_.pop * std::numbers::pi) * 0.15);
     m.colour = player_.pop > 0 ? Vec3{1, 1, 0} : Vec3{0, 0.246, 1};  // 0xffff00, 0x0088ff
     view.marker = m;

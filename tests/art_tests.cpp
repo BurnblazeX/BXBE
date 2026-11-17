@@ -246,7 +246,7 @@ TEST_CASE("a clicked tile is walked to, facing the way; a key drops the path") {
   std::optional<Cell> target;
   for (const auto& [dx, dz] : {std::pair{4, 0}, std::pair{-4, 0}, std::pair{0, 4}, std::pair{0, -4}, std::pair{3, 3}}) {
     const auto y = columnTop(w, c.walker.at.x + dx, c.walker.at.z + dz);
-    if (y && walkTo(w, c, {c.walker.at.x + dx, *y, c.walker.at.z + dz})) {
+    if (y && walkTo(w, c, spotOf({c.walker.at.x + dx, *y, c.walker.at.z + dz}))) {
       target = Cell{c.walker.at.x + dx, *y, c.walker.at.z + dz};
       break;
     }
@@ -264,16 +264,16 @@ TEST_CASE("a clicked tile is walked to, facing the way; a key drops the path") {
   updateCharacter(w, c, {}, 0, 1.0 / 60);
   CHECK(!c.moving);
   // Back again, and a key mid-way stops it.
-  REQUIRE(walkTo(w, c, {start->at[0], start->at[1], start->at[2]}));
+  REQUIRE(walkTo(w, c, spotOf({start->at[0], start->at[1], start->at[2]})));
   updateCharacter(w, c, {.run = true}, 0, 1.0 / 60);
   CHECK((c.running && animName(c) == std::string("run")));
   updateCharacter(w, c, {false, false, true, false}, 0, 1.0 / 60);
   CHECK(c.path.empty());
   CHECK(c.facing == kFaceS);
-  CHECK(!walkTo(w, c, c.walker.at));  // no path to where it stands
+  CHECK(!walkTo(w, c, c.walker.spot));  // no path to where it stands
   // A double click's path is sprinted to its end, the keys up; then it walks again.
   spawnCharacter(w, c, {start->at[0], start->at[1], start->at[2]}, 7);
-  REQUIRE(walkTo(w, c, *target, true));
+  REQUIRE(walkTo(w, c, spotOf(*target), true));
   int runFrames = 0;
   while (!c.path.empty() && runFrames < 600) {
     updateCharacter(w, c, {}, 0, 1.0 / 60);
@@ -287,7 +287,7 @@ TEST_CASE("a clicked tile is walked to, facing the way; a key drops the path") {
   updateCharacter(w, c, {}, 0, 1.0 / 60);
   CHECK(!c.running);
   // A key drops a sprinted path too.
-  REQUIRE(walkTo(w, c, {start->at[0], start->at[1], start->at[2]}, true));
+  REQUIRE(walkTo(w, c, spotOf({start->at[0], start->at[1], start->at[2]}), true));
   updateCharacter(w, c, {false, false, true, false}, 0, 1.0 / 60);
   CHECK((c.path.empty() && !c.pathRun));
 }
@@ -329,13 +329,13 @@ TEST_CASE("where clicks can reach agrees with the search, and a tile outside it 
   }
   Character d;
   spawnCharacter(island, d, {0, 0, 1}, 8);
-  CHECK(walkTo(island, d, {2, 0, 1}));
-  CHECK(!walkTo(island, d, {5, 0, 1}));
-  CHECK(d.path.back() == Cell{2, 0, 1});
-  CHECK(!d.reach.has({5, 0, 1}));
+  CHECK(walkTo(island, d, spotOf({2, 0, 1})));
+  CHECK(!walkTo(island, d, spotOf({5, 0, 1})));
+  CHECK(d.path.back() == spotOf({2, 0, 1}));
+  CHECK(!d.reach.has(spotOf({5, 0, 1})));
   // The wall gone: the flood is made again.
   for (int y = 1; y <= 2; ++y) {
     for (int z = 0; z < 3; ++z) island.eraseBlock(3, y, z);
   }
-  CHECK(walkTo(island, d, {5, 0, 1}));
+  CHECK(walkTo(island, d, spotOf({5, 0, 1})));
 }

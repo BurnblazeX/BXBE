@@ -8,13 +8,14 @@
 // last two tick positions: begin() before the ticks, end() after.
 //
 // Click to move (WebBXB game/input.js clickToMove): the left button walks
-// the player to the tile under the pointer; held, it paths again whenever the
-// pointer is over another tile; a double click sprints. A tile it found no
-// way to from here isn't searched again until one of them changes.
+// the player to the Grid cell under the pointer (explore walks the Grid,
+// gridwalk.h); held, it paths again whenever the pointer is over another; a
+// double click sprints. A cell it found no way to from here isn't searched
+// again until one of them changes.
 //
-// The hover border (WebBXB render/markers.js): blue on the tile under the
+// The hover border (WebBXB render/markers.js): blue round the tile under the
 // pointer while clicks walk the player; yellow with a short pop (a quarter
-// of a second) on a tile just clicked to walk to. `hover` points it for tests.
+// of a second) round one just clicked to walk to. `hover` points it for tests.
 #include <optional>
 #include <utility>
 
@@ -49,8 +50,8 @@ class Player {
   void end(double alpha);
 
   // A click at a point of the picture (0..1 from its top left); run, a
-  // double click's, sprints there. The tile, whether or not it walks.
-  std::optional<Cell> clickAt(double sx, double sy, bool run);
+  // double click's, sprints there. The Grid cell, whether or not it walks.
+  std::optional<GridSpot> clickAt(double sx, double sy, bool run);
 
   Character character;
   bool present = false;  // spawned on this zone
@@ -60,7 +61,7 @@ class Player {
   bool clickRun = false;  // the press is a double click: its paths are sprinted, held too
   std::optional<std::pair<double, double>> hoverPoint;  // `hover`'s, until the mouse moves
   double pop = 0;  // 1 on a click, down to 0
-  Cell popTile{};
+  GridSpot popSpot{};
 
  private:
   World& world_;
@@ -72,8 +73,8 @@ class Player {
   double tickHeading_ = 0;
   bool tickFollowing_ = false;
   TickSmoothing smoothing_;
-  std::optional<Cell> clickedTile_;
-  std::optional<std::pair<Cell, Cell>> failedClick_;
+  std::optional<GridSpot> clickedSpot_;
+  std::optional<std::pair<GridSpot, GridSpot>> failedClick_;
 };
 
 }  // namespace bxbe

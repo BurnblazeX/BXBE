@@ -62,7 +62,8 @@ class Game {
   void scene(double frameSeconds);
 
  private:
-  std::optional<Cell> pickAt(double sx, double sy) const;
+  std::optional<Cell> pickAt(double sx, double sy, Vec3* hit = nullptr) const;
+  std::optional<GridSpot> pickSpotAt(double sx, double sy) const;
   // The camera's pivot (and the player) on a column, on block y if given, else the top.
   void standRig(int x, int z, std::optional<int> level = std::nullopt);
   // The mouse as a point of the picture, while it's over the window.

@@ -79,8 +79,9 @@ std::optional<int> columnTop(const World& world, int x, int z);
 // past the sides of blocks, as WebBXB's does, and past blocks with no
 // headroom; nullopt when it meets none within maxMetres.
 // passes: cells the ray goes through as if empty (an interior's lifted roof).
+// hit: where the ray meets the surface, if given.
 std::optional<Cell> pickTile(const World& world, const Vec3& origin, const Vec3& dir, double maxMetres = 400,
-                             const std::function<bool(int, int, int)>& passes = {});
+                             const std::function<bool(int, int, int)>& passes = {}, Vec3* hit = nullptr);
 
 // The standing surface's height (world metres) round a square on the tile,
 // `half` of a block from its middle: the corners and the edges' middles,

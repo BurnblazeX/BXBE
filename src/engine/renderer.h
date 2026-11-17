@@ -65,6 +65,7 @@ class Renderer {
 
   void recordOffscreen(VkCommandBuffer cmd, uint32_t frame);
   void recordInPass(VkCommandBuffer cmd, uint32_t frame);
+  void recordAfterPass(VkCommandBuffer cmd, uint32_t frame);
 
   // Warm-up: false until every pipeline is built. Without a usable cache
   // they're built one per warmupStep(), behind the progress screen.

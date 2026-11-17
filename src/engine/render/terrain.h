@@ -202,6 +202,7 @@ class TerrainPass {
   uint64_t uploadedArt_ = UINT64_MAX, uploadedSprites_ = UINT64_MAX;
   ImageArray albedo_, sheets_;
   int spriteFeetRow_ = 32;
+  float spriteHalfWidth_ = 16;  // pixels
   // The box light: its texture, what the walks read, and their pipelines.
   VkDescriptorSetLayout drawSetLayout_ = VK_NULL_HANDLE, walkSetLayout_ = VK_NULL_HANDLE;
   VkDescriptorPool pool_ = VK_NULL_HANDLE;

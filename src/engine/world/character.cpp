@@ -12,7 +12,13 @@ void spawnCharacter(World& world, Character& c, const Cell& at, EntityId id) {
   c.walker = {};
   c.walker.id = id;
   c.walker.at = at;
-  c.walker.position = standPosition(world, at);
+  c.walker.onGrid = true;
+  c.walker.spot = spotOf(at);
+  for (int i = 0; i < kGrid * kGrid && !spotStandable(world, c.walker.spot, id); ++i) {
+    c.walker.spot = {at.x * kGrid + i % kGrid, at.z * kGrid + i / kGrid, at.y};
+  }
+  if (!spotStandable(world, c.walker.spot, id)) c.walker.spot = spotOf(at);
+  c.walker.position = {gridCentre(c.walker.spot.x), spotHeight(world, c.walker.spot), gridCentre(c.walker.spot.z)};
   occupy(world, c.walker);
   c.facing = kFaceS;
   c.moving = false;
@@ -23,12 +29,14 @@ void spawnCharacter(World& world, Character& c, const Cell& at, EntityId id) {
   c.pathRun = false;
 }
 
-bool walkTo(const World& world, Character& c, const Cell& target, bool run) {
-  // A tile outside where it can get to is turned down without a search.
-  if (!c.reach.covers(world, c.walker.at, true)) c.reach = Reach::flood(world, c.walker.at, true);
+bool walkTo(const World& world, Character& c, const GridSpot& target, bool run) {
+  // A spot outside where it can get to is turned down without a search.
+  const GridSpot from = c.walker.spot;
+  if (!c.reach.covers(world, from)) c.reach = GridReach::flood(world, from, c.walker.id);
   if (!c.reach.has(target)) return false;
-  std::vector<Cell> path = findPath(world, c.walker.at, target, {.diagonals = true});
+  std::vector<GridSpot> path = findGridPath(world, from, target, c.walker.id);
   if (path.empty()) return false;
+  pullPath(world, c.walker, path);
   c.path.assign(path.begin(), path.end());
   c.pathRun = run;
   return true;
@@ -58,9 +66,9 @@ void updateCharacter(World& world, Character& c, const WalkKeys& keys, double he
   if (keyed) {
     const double cosH = std::cos(heading), sinH = std::sin(heading);
     c.facing = facingToward(rawDx * cosH + rawDz * sinH, -rawDx * sinH + rawDz * cosH, c.facing);
-    walk(world, c.walker, keys, heading, dt, speed);
+    walkGrid(world, c.walker, keys, heading, dt, speed);
   } else if (!c.path.empty()) {
-    followPath(world, c.walker, c.path, speed, dt, heading, true);
+    followGridPath(world, c.walker, c.path, speed, dt, heading);
     if (c.path.empty()) c.pathRun = false;
     const double dx = c.walker.position.x - before.x, dz = c.walker.position.z - before.z;
     if (dx != 0 || dz != 0) c.facing = facingToward(dx, dz, c.facing);

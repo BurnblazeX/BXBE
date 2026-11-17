@@ -267,18 +267,31 @@ void FrameGraph::recordOffscreen(VkCommandBuffer cmd, uint32_t frame, double tim
     if (c.pass->stage != Stage::Swapchain) continue;
     for (const auto& [h, a] : *c.uses) transition(cmd, h, a);
   }
+  // The swapchain passes share one render pass, timed as one from outside it:
+  // a tiled GPU (every phone) runs a render pass's draws together, so a
+  // timestamp inside one only marks its start or end (on a Mali, output and
+  // devui both read the whole pass), and may cost a split of the pass.
+  if (q) {
+    vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, q->pool, q->written);
+    q->names.push_back("output+ui");
+    q->swapchainOpen = true;
+  }
 }
 
 void FrameGraph::recordSwapchain(VkCommandBuffer cmd, uint32_t frame, double time) {
-  FrameQueries* q = queries_.empty() ? nullptr : &queries_[frame];
   const PassContext ctx{target_, time, frame};
   for (const Chosen& c : chosen_) {
-    if (c.pass->stage == Stage::Swapchain) runPass(cmd, c, ctx, q);
+    if (c.pass->stage == Stage::Swapchain) runPass(cmd, c, ctx, nullptr);
   }
-  if (q) {
-    vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, q->pool, q->written);
-    ++q->written;
-  }
+}
+
+void FrameGraph::recordAfterSwapchain(VkCommandBuffer cmd, uint32_t frame) {
+  FrameQueries* q = queries_.empty() ? nullptr : &queries_[frame];
+  if (!q || !q->swapchainOpen) return;
+  q->swapchainOpen = false;
+  // The pass's end, which is also the frame's (readTimers: the last query).
+  vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, q->pool, q->written + 1);
+  q->written += 2;
 }
 
 }  // namespace bxbe

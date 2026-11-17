@@ -15,14 +15,13 @@
 // same curve over kSprintRampDown when it stops; standing still drops it at once.
 //
 // A click sets a path instead (walkTo, WebBXB game/input.js clickToMove):
-// A* to the tile, diagonals in explore as WebBXB's explore clicks took them,
-// walked at kWalkSpeed (kRunSpeed sprinting) with the cell following the
-// column it's over, the character facing the way it goes. A key pressed drops
-// the path. walkTo's run (a double click) sprints the whole path.
+// A* to a Grid cell (gridwalk.h: explore walks the Grid, battle will walk
+// tiles), walked at kWalkSpeed (kRunSpeed sprinting) with its spot following
+// the column it's over, the character facing the way it goes. A key pressed
+// drops the path. walkTo's run (a double click) sprints the whole path.
 #include <deque>
 
-#include "engine/world/movement.h"
-#include "engine/world/path.h"
+#include "engine/world/gridwalk.h"
 
 namespace bxbe {
 
@@ -38,16 +37,17 @@ struct Character {
   bool running = false;  // moving, sprinting
   double animTime = 0;  // seconds in the current animation, at its own rate
   double sprint = 0;    // 0..1 along the sprint ramp (sprintSpeed)
-  std::deque<Cell> path;  // tiles still to walk to, from a click
-  bool pathRun = false;   // the path is sprinted (a double click), whatever the keys
-  Reach reach;            // where clicks can take it from here (path.h)
+  std::deque<GridSpot> path;  // spots still to walk to, from a click
+  bool pathRun = false;       // the path is sprinted (a double click), whatever the keys
+  GridReach reach;            // where clicks can take it from here (gridwalk.h)
 };
 
-// Onto the cell (it stands on it, as its occupant).
+// Onto the tile (it stands on it, as its occupant), at its middle Grid
+// column, or the first of its columns it can stand on.
 void spawnCharacter(World& world, Character& c, const Cell& at, EntityId id);
 void updateCharacter(World& world, Character& c, const WalkKeys& keys, double heading, double dt);
-// A path to the tile, sprinted if run; false (and the old path kept) when there's none.
-bool walkTo(const World& world, Character& c, const Cell& target, bool run = false);
+// A path to the spot, sprinted if run; false (and the old path kept) when there's none.
+bool walkTo(const World& world, Character& c, const GridSpot& target, bool run = false);
 
 // The speed at a point of the sprint ramp: kWalkSpeed at 0, kRunSpeed at 1, eased out.
 double sprintSpeed(double ramp);

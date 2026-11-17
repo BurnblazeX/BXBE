@@ -131,7 +131,8 @@ void RenderTarget::destroy() {
   gpu_ = nullptr;
 }
 
-RenderTarget::Frame RenderTarget::draw(const std::array<float, 4>& clear, const PassFn& before, const PassFn& inPass) {
+RenderTarget::Frame RenderTarget::draw(const std::array<float, 4>& clear, const PassFn& before, const PassFn& inPass,
+                                       const PassFn& after) {
   if (images_.empty()) return Frame::Stale;  // minimised
   VkDevice dev = gpu_->device;
   const uint32_t f = frame_;
@@ -167,6 +168,7 @@ RenderTarget::Frame RenderTarget::draw(const std::array<float, 4>& clear, const 
   vkCmdBeginRenderPass(cmd, &pass, VK_SUBPASS_CONTENTS_INLINE);
   if (inPass) inPass(cmd, f);
   vkCmdEndRenderPass(cmd);
+  if (after) after(cmd, f);
   if (!captures_.empty() && !captures_.front().recorded) recordCapture(cmd, f, a.image);
   vkEndCommandBuffer(cmd);
 

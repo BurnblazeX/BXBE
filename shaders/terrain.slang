@@ -165,6 +165,7 @@ float4 shade(VertexOut in) {
   const float2 t = (float2(texel) + 0.5) / kTexels;
   const float open = lerp(lerp(c00, c10, t.x), lerp(c01, c11, t.x), t.y);
   const float ao = kAOMin + (1.0 - kAOMin) * open;
+  const float contact = cards[0].x > 0.5 ? spriteContact(texelCentre(in.world, n)) : 1.0;  // under a sprite
 
   BoxLit lit;
   lit.sun = float3(1.0, 1.0, 1.0);
@@ -176,7 +177,7 @@ float4 shade(VertexOut in) {
   if (any(lit.lamp > 0.0) && cards[0].x > 0.5 && (skip & (kSkipSpriteShadow | kSkipLampCards)) == 0) {
     lit.lamp *= lampCards(texelCentre(in.world, n), n);
   }
-  return float4(albedo.rgb * (ambient + sun + lit.lamp * ao) / kPi, albedo.a);
+  return float4(albedo.rgb * (ambient + sun + lit.lamp * ao) * contact / kPi, albedo.a);
 }
 
 [shader("fragment")]

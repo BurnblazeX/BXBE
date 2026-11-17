@@ -4,6 +4,8 @@
 #include <cmath>
 #include <format>
 
+#include "engine/world/character.h"
+#include "engine/world/gridwalk.h"
 #include "engine/world/movement.h"
 #include "golden.h"
 
@@ -272,4 +274,142 @@ TEST_CASE("stairs are climbed at their mean slope, not a step at a time") {
   CAPTURE(hi);
   CHECK(hi < 0.99);  // a climb
   CHECK(hi - lo < 1e-9);
+}
+
+// --- Explore walks the Grid (gridwalk.h) ---
+
+namespace {
+
+// The floor with a pane of stone on tile (2, 1, 2), standing in its first
+// Grid column of x (column 6), the tile's whole depth: a wall a column thick.
+World paneWorld() {
+  World w = floorWorld();
+  Part pane;
+  pane.material = materialId("stone");
+  pane.shape = Shape::Pane;
+  pane.facing = Facing::E;
+  pane.at = cellAt(0, 0, 0);
+  w.setBlock(2, 1, 2, Block(pane));
+  return w;
+}
+
+Walker gridWalker(World& world, EntityId id, const GridSpot& s) {
+  Walker c;
+  c.id = id;
+  c.onGrid = true;
+  setSpot(world, c, s);
+  c.position = {gridCentre(s.x), spotHeight(world, s), gridCentre(s.z)};
+  return c;
+}
+
+}  // namespace
+
+TEST_CASE("a Grid column is stood on where its tile's part covers it and the body fits") {
+  World w = paneWorld();
+  CHECK(gridColumn(0.0) == 1);  // tile 0's middle
+  CHECK(gridTile(-1) == -1);
+  CHECK(gridCentre(7) == doctest::Approx(3.0));
+  // Beside the pane, on the floor: the tile above holds the pane, yet these columns are open.
+  CHECK(spotStandable(w, {7, 7, 0}));
+  CHECK(spotStandable(w, {8, 6, 0}));
+  CHECK(spotHeight(w, {7, 7, 0}) == doctest::Approx(0.75));
+  // Under the pane: no room. On it: room, but a block up from the floor.
+  CHECK(!spotStandable(w, {6, 7, 0}));
+  CHECK(spotStandable(w, {6, 7, 1}));
+  CHECK(!stepSpot(w, {5, 7, 0}, 6, 7));
+  CHECK(stepSpot(w, {8, 7, 0}, 7, 7) == GridSpot{7, 7, 0});
+  // The click's point finds the column and the surface nearest its height.
+  CHECK(spotAt(w, {gridCentre(7), 0.75, gridCentre(7)}) == GridSpot{7, 7, 0});
+  CHECK(spotAt(w, {gridCentre(6), 2.25, gridCentre(7)}) == GridSpot{6, 7, 1});
+}
+
+TEST_CASE("a Grid path goes round a pane inside a tile, and the reach agrees") {
+  World w = paneWorld();
+  const GridSpot from{4, 7, 0}, to{7, 7, 0};
+  const std::vector<GridSpot> path = findGridPath(w, from, to);
+  REQUIRE(!path.empty());
+  CHECK(path.back() == to);
+  for (const GridSpot& s : path) CHECK(!(s.x == 6 && s.z >= 6 && s.z <= 8));
+  CHECK(path.size() <= 6);  // round the pane's end
+  const GridReach reach = GridReach::flood(w, from);
+  CHECK(reach.covers(w, from));
+  for (int x = 0; x < 18; ++x) {
+    for (int z = 0; z < 18; ++z) {
+      const GridSpot t{x, z, 0};
+      if (t == from) continue;
+      CHECK_MESSAGE(reach.has(t) == !findGridPath(w, from, t).empty(), x, " ", z);
+    }
+  }
+  CHECK(!reach.has({6, 7, 1}));  // the pane's top
+}
+
+TEST_CASE("a model's Grid cells are walked round, and no corner between two is cut") {
+  World w = floorWorld();
+  // Two posts on diagonal columns of tile 2's middle row.
+  w.solids.addBox({gridCentre(6) - 0.25, 0.75, gridCentre(6) - 0.25}, {gridCentre(6) + 0.25, 1.5, gridCentre(6) + 0.25});
+  w.solids.addBox({gridCentre(7) - 0.25, 0.75, gridCentre(7) - 0.25}, {gridCentre(7) + 0.25, 1.5, gridCentre(7) + 0.25});
+  CHECK(!spotStandable(w, {6, 6, 0}));
+  CHECK(spotStandable(w, {7, 6, 0}));
+  // From (6, 7) to (7, 6) is a diagonal between the two posts: not taken.
+  const std::vector<GridSpot> path = findGridPath(w, {6, 7, 0}, {7, 6, 0});
+  REQUIRE(!path.empty());
+  CHECK(path.size() > 1);
+}
+
+TEST_CASE("the keys walk the Grid: open columns beside a pane, stopped by it") {
+  World w = paneWorld();
+  // In tile 1, walking +x toward the pane: stopped short of column 6, within a frame's step.
+  Walker p = gridWalker(w, kP, {4, 7, 0});
+  for (int i = 0; i < 60; ++i) walkGrid(w, p, {.d = true}, 0, 1.0 / 60);
+  CHECK(p.position.x <= gridCentre(5) + 1e-9);
+  CHECK(p.position.x > gridCentre(5) - kWalkSpeed / 60);
+  CHECK(p.spot == GridSpot{5, 7, 0});
+  CHECK(p.at == Cell{1, 0, 2});
+  // Round the end and back in behind it: the columns the tile-based rules had shut.
+  Walker q = gridWalker(w, kQ, {8, 4, 0});
+  for (int i = 0; i < 30; ++i) walkGrid(w, q, {.s = true}, 0, 1.0 / 60);  // +z, 2 m: into tile 2 beside the pane
+  CHECK(q.spot.x == 8);
+  CHECK(q.spot.z == 8);
+  CHECK(q.at == Cell{2, 0, 2});
+  followGround(w, q, 1.0 / 60);
+  CHECK(q.position.y == doctest::Approx(0.75));
+}
+
+TEST_CASE("a Grid path is walked to its spot's middle, the walker's tile following") {
+  World w = paneWorld();
+  Walker p = gridWalker(w, kP, {4, 7, 0});
+  std::vector<GridSpot> found = findGridPath(w, p.spot, {8, 7, 0}, kP);
+  REQUIRE(!found.empty());
+  std::deque<GridSpot> path(found.begin(), found.end());
+  int frames = 0;
+  while (!path.empty() && frames < 600) {
+    followGridPath(w, p, path, kWalkSpeed, 1.0 / 60, 0);
+    followGround(w, p, 1.0 / 60);
+    ++frames;
+  }
+  CHECK(path.empty());
+  CHECK(p.spot == GridSpot{8, 7, 0});
+  CHECK(p.at == Cell{2, 0, 2});
+  CHECK(w.occupant(2, 0, 2) == kP);
+  CHECK(!w.occupant(1, 0, 2));
+  CHECK(p.position.x == doctest::Approx(gridCentre(8)));
+}
+
+TEST_CASE("a path made again every frame, the button held, goes straight on and never turns back") {
+  World w = floorWorld();
+  Character c;
+  spawnCharacter(w, c, {0, 0, 0}, kP);
+  // The pointer wobbles between two cells across the floor; the path is made again each frame.
+  const GridSpot a{16, 15, 0}, b{16, 16, 0};
+  double lastX = c.walker.position.x;
+  int turnedBack = 0;
+  for (int i = 0; i < 200 && c.walker.spot.x < 15; ++i) {  // ~10 m at 4 m/s
+    REQUIRE(walkTo(w, c, i % 2 ? a : b));
+    CHECK(c.path.size() <= 2);  // straight there across open ground
+    updateCharacter(w, c, {}, 0, 1.0 / 60);
+    if (c.walker.position.x < lastX - 1e-9) ++turnedBack;
+    lastX = c.walker.position.x;
+  }
+  CHECK(turnedBack == 0);
+  CHECK(c.walker.spot.x >= 15);
 }

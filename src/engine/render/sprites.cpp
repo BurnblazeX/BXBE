@@ -36,6 +36,22 @@ int framesIn(const Sheet& s) {
   return last + 1;
 }
 
+// Half the width of the solid pixels in the S row's (or a one-row sheet's)
+// first frame, in pixels: the body the contact disc goes under.
+float halfWidthOf(const Sheet& s) {
+  const int row = s.h >= 4 * kSpriteFrame ? 2 : 0;
+  int lo = kSpriteFrame, hi = -1;
+  for (int y = 0; y < kSpriteFrame && row * kSpriteFrame + y < s.h; ++y) {
+    for (int x = 0; x < std::min(s.w, kSpriteFrame); ++x) {
+      if (solid(s, x, row * kSpriteFrame + y)) {
+        lo = std::min(lo, x);
+        hi = std::max(hi, x);
+      }
+    }
+  }
+  return hi < lo ? kSpriteFrame / 2.0f : (hi - lo + 1) / 2.0f;
+}
+
 // The rows from a frame's top to under the lowest solid pixel of the S row
 // (the third), or the only row of a one-row sheet.
 int feetOf(const Sheet& s) {
@@ -136,6 +152,7 @@ SpriteSet loadSpriteSet(const std::filesystem::path& characterDir) {
   for (const char* feetFrom : {"idle", "walk"}) {
     if (const auto it = sheets.find(feetFrom); it != sheets.end()) {
       set.feetRow = feetOf(it->second);
+      set.halfWidth = halfWidthOf(it->second);
       break;
     }
   }

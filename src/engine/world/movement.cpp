@@ -2,6 +2,8 @@
 
 #include <cmath>
 
+#include "engine/world/gridwalk.h"
+
 namespace bxbe {
 namespace {
 
@@ -25,8 +27,11 @@ double climbScale(const World& world, const Walker& w, double dx, double dz) {
   const double l = std::sqrt(dx * dx + dz * dz);
   if (!w.alongGround || l < 1e-9) return 1;
   const double h = kGradeWindow / 2 / l;
-  const double ahead = groundHeightAt(world, w.at, w.position.x + dx * h, w.position.z + dz * h);
-  const double behind = groundHeightAt(world, w.at, w.position.x - dx * h, w.position.z - dz * h);
+  auto ground = [&](double wx, double wz) {
+    return w.onGrid ? gridGroundAt(world, w, wx, wz) : groundHeightAt(world, w.at, wx, wz);
+  };
+  const double ahead = ground(w.position.x + dx * h, w.position.z + dz * h);
+  const double behind = ground(w.position.x - dx * h, w.position.z - dz * h);
   const double grade = std::min(std::abs(ahead - behind) / kGradeWindow, kMaxGrade);
   return 1 / std::sqrt(1 + grade * grade);
 }
@@ -123,7 +128,8 @@ void walk(World& world, Walker& w, const WalkKeys& keys, double heading, double 
 }
 
 void followGround(const World& world, Walker& w, double dt) {
-  const double g = groundHeightAt(world, w.at, w.position.x, w.position.z);
+  const double g = w.onGrid ? gridGroundAt(world, w, w.position.x, w.position.z)
+                            : groundHeightAt(world, w.at, w.position.x, w.position.z);
   if (!w.grounded) {
     w.grounded = true;
     w.groundY = w.position.y;

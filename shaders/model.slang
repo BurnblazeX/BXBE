@@ -100,9 +100,10 @@ float4 fsMain(VertexOut in) : SV_Target {
   lit.sky = 1.0;
   lit.lamp = float3(0.0, 0.0, 0.0);
   if (params.light.z > 0.5 && (uint(params.debug.x) & 4u) == 0) lit = boxLitAt(texelCentre(in.world, n), n);
+  const float3 at = texelCentre(in.world, n);
+  const float contact = cards[0].x > 0.5 ? spriteContact(at) : 1.0;  // a sprite beside or on it
   const float ambient = params.light.x * kAmbientDiffuse * lerp(params.light.y, 1.0, lit.sky);
   float3 sun = params.sun.w * lit.sun * max(dot(n, params.sun.xyz), 0.0);
-  const float3 at = texelCentre(in.world, n);
   if (any(lit.lamp > 0.0) && cards[0].x > 0.5 && (uint(params.debug.x) & 1u) == 0) lit.lamp *= lampCards(at, n);
-  return float4(albedo.rgb * (ambient + sun + lit.lamp) / kPi * outside, 1.0);
+  return float4(albedo.rgb * (ambient + sun + lit.lamp) * contact / kPi * outside, 1.0);
 }

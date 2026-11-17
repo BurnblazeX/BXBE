@@ -847,12 +847,13 @@ int run(const Args& args, const Store& store) {
     lap(PerfGraph::Scene);
     const auto before = [&](VkCommandBuffer cmd, uint32_t f) { renderer.recordOffscreen(cmd, f); };
     const auto inPass = [&](VkCommandBuffer cmd, uint32_t f) { renderer.recordInPass(cmd, f); };
+    const auto after = [&](VkCommandBuffer cmd, uint32_t f) { renderer.recordAfterPass(cmd, f); };
     const bool capturing = pendingCapture && renderdoc.available() && renderer.ready();
     if (capturing) renderdoc.startFrame(gpu.instance, pendingCapture->pathTemplate);
     RenderTarget::Frame result;
     {
       ZoneScopedN("draw");
-      result = stack.target().draw(clear, before, inPass);
+      result = stack.target().draw(clear, before, inPass, after);
     }
     if (capturing) {
       const std::string file = renderdoc.endFrame(gpu.instance);

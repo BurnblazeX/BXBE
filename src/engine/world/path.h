@@ -23,6 +23,14 @@ inline constexpr double kGridMetres = kBlockMetres / kGrid;  // 0.5
 inline constexpr double kBodyHalf = kGridMetres / 2;
 inline constexpr double kBodyHeight = kBlockMetres;
 
+// A Grid column (0.5 m, global: tile t's are 3t .. 3t + 2) and the level of
+// the tile whose part it stands on: where explore walks (gridwalk.h).
+struct GridSpot {
+  int x = 0, z = 0;
+  int y = 0;
+  bool operator==(const GridSpot&) const = default;
+};
+
 // Manhattan distance, the vertical term included.
 int pathDistance(const Cell& a, const Cell& b);
 
