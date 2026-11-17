@@ -30,6 +30,9 @@
 //                     models: every cube and its travel (core/smoke.js)
 //   interior.json     the roof, walls and inside found from cells under a
 //                     roof in dev_level and test_b (core/interior.js)
+//   trees.json        oaks grown (core/treegen.js growTree, treeBoxes): the
+//                     nodes, leaves, boxes and shown cells, with the leaf
+//                     rules they were grown by
 import { readFileSync, writeFileSync, mkdirSync, copyFileSync, readdirSync, existsSync } from 'node:fs';
 import { pathToFileURL, fileURLToPath } from 'node:url';
 import { dirname, join } from 'node:path';
@@ -524,5 +527,26 @@ world.clearWorldModels();
 }
 world.World.clear();
 world.clearWorldModels();
+
+// --- Trees (core/treegen.js): oaks by seed and age, two grown round something ---
+{
+  const tg = await load('js/core/treegen.js');
+  const oak = tg.TREE_SPECIES.oak;
+  const blockers = { roof: (x, y, z) => y >= 14, wall: (x, y, z) => x === 3 && y < 8 };
+  const cases = [[4, 100, null], [838729, 500, null], [1, 20, null], [7, 160, null], [-3, 300, null], [42, 60, null],
+                 [9, 200, 'roof'], [11, 160, 'wall']];
+  const out = cases.map(([seed, age, blocked]) => {
+    const t = tg.growTree(oak, seed, age, blocked ? blockers[blocked] : null);
+    const keys = [...t.nodes.keys()];
+    const index = new Map(keys.map((k, i) => [k, i]));
+    const b = tg.treeBoxes(t);
+    return { seed, age, blocked, leafRules: oak.leafRules, fork: t.fork, clearance: t.clearance ?? 0, flare: t.flare,
+             nodes: [...t.nodes.values()].map(n => [...n.at, n.r, n.parent ? index.get(n.parent.join(',')) : -1]),
+             leaves: [...t.leaves].map(([k, h]) => [...k.split(',').map(Number), h]),
+             wood: b.wood, leafBoxes: b.leaves, all: b.all.length,
+             shown: b.cells.map(c => [c[0], c[1], c[2], c[3], c[4]]) };
+  });
+  json('trees.json', out);
+}
 
 console.log(`wrote ${golden}`);

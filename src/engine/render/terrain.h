@@ -122,6 +122,9 @@ struct TerrainFrame {
   double lampLight = 1.2; // bright light's irradiance (dim is kDimLevel of it)
   bool boxLight = true;   // off: the sun unshadowed, the sky open
   Vec3 sky{0.47, 0.66, 0.85};  // the clear colour, linear
+  Vec3 wind{1, 0, 0};          // the way the wind blows (xz, unit) ...
+  double windStrength = 1;     // ... and how hard (world.h World::Wind)
+  std::optional<Vec3> focus;   // the player, where the trees' crowns thin round the view of them
 };
 
 class TerrainPass {
@@ -264,6 +267,24 @@ class TerrainPass {
   std::vector<std::array<float, 3>> modelBlendCentres_;  // and their centres, metres
   Vec3 modelSortedFor_{0, 0, 0};
   VkPipeline modelPipeline_ = VK_NULL_HANDLE, modelBlendPipeline_ = VK_NULL_HANDLE;
+  // The trees' leaf cubes (shaders/windcommon.slang has the layout): the wind's head, then the cubes.
+  VkPipeline leafPipeline_ = VK_NULL_HANDLE;
+  VkBuffer leafBuffer_ = VK_NULL_HANDLE;
+  VmaAllocation leafMemory_ = VK_NULL_HANDLE;
+  uint32_t leafCount_ = 0;
+  bool writeLeaves(const std::vector<float>& cubes);
+  void recordLeafLight(VkCommandBuffer cmd);
+  // Their light (shaders/leaflight.slang), lit when what it reads changes.
+  VkPipeline leafLightPipeline_ = VK_NULL_HANDLE;
+  VkPipelineLayout leafLightLayout_ = VK_NULL_HANDLE;
+  VkBuffer leafLight_ = VK_NULL_HANDLE;
+  VmaAllocation leafLightMemory_ = VK_NULL_HANDLE;
+  uint32_t leafLightCursor_ = 0, leafLightLeft_ = 0, leafLitSkip_ = 0;
+  bool leafLightFull_ = true, leafLitWithBox_ = true;
+  // The cubes as written, and the view they're sorted for (nearest first:
+  // hidden layers fail the depth test before they're shaded).
+  std::vector<float> leafCubes_;
+  Vec3 leafSortedFor_{0, 0, 0};
   std::vector<ModelBox> modelBoxes_;
   // The last box light build, kept so an edit updates it rather than building
   // it all again (updateBoxLight): the world, revision and model boxes it was of.

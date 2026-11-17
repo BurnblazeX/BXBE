@@ -298,6 +298,10 @@ void Game::scene(double frameSeconds) {
   view.sunDir = sunForHour(worldClock_.hour(ticks_.alpha()));
   view.sun = 1.2 * sunAboveHorizon(view.sunDir);
   view.lampLight = torchLight_.getFloat();
+  const double windAngle = world_.wind.heading * std::numbers::pi / 180;
+  view.wind = {std::cos(windAngle), 0, std::sin(windAngle)};
+  view.windStrength = world_.wind.strength;
+  if (player_.present && !editor_.on()) view.focus = bob.walker.position + Vec3{0, 0.9, 0};
   // The quarter the sun looks from, as a camera turn: its shadow cards show that row.
   const int sunTurn = static_cast<int>(std::lround(std::atan2(view.sunDir.x, view.sunDir.z) / (std::numbers::pi / 2)));
   if (player_.present) {

@@ -227,11 +227,7 @@ class OverlayModule : public Module {
   std::string_view name() const override { return "overlay"; }
   std::string_view help() const override { return "the version label, bottom right"; }
   std::string_view fallback() const override { return "no label"; }
-#ifdef NDEBUG
-  bool onByDefault() const override { return false; }
-#else
-  bool onByDefault() const override { return true; }
-#endif
+  // On in every build (Release too: the phone and the .deb), for bug reports.
 };
 
 // The built shaders sit next to the program. Dev builds also know the source
@@ -350,9 +346,9 @@ int run(const Args& args, const Store& store) {
   Cvar& renderScale = cvars.addFloat("render_scale", kTouch ? 0.5 : 1.0, 0.25, 1.0,
                                      "the scene's resolution, a fraction of the screen's a side (0.5: a texel 2 x 2 pixels)");
   renderScale.onChange([&](Cvar& c) { renderer.setRenderScale(c.getFloat()); });
-  Cvar& terrainSkip = cvars.addInt("terrain_skip", 0, 0, 31,
+  Cvar& terrainSkip = cvars.addInt("terrain_skip", 0, 0, 255,
                                    "profiling: leave out parts of the terrain's shading (1 sprite shadows, 2 glass tint, "
-                                   "4 box light, 8 textures, 16 the cards against lights only; add them), then read gpuprofile",
+                                   "4 box light, 8 textures, 16 the cards against lights only, 32 shadow edge smoothing, 64 the leaves' faces (none drawn), 128 the leaves' noise and cut-outs; add them), then read gpuprofile",
                                    CvarSession);
   terrainSkip.onChange([&](Cvar& c) { renderer.setTerrainSkip(static_cast<uint32_t>(c.getInt())); });
 

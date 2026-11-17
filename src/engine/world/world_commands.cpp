@@ -9,6 +9,11 @@
 
 namespace bxbe {
 namespace {
+// A number as typed (no trailing text).
+bool readNumber(const std::string& s, double* v) {
+  const auto [end, ec] = std::from_chars(s.data(), s.data() + s.size(), *v);
+  return ec == std::errc{} && end == s.data() + s.size();
+}
 
 namespace fs = std::filesystem;
 
@@ -93,6 +98,22 @@ void addWorldCommands(Console& console, World& world, LevelPaths paths) {
                        f.write(reinterpret_cast<const char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
                        if (!f) return out.fail(std::format("can't write {}", pathText(file)));
                        out.print(std::format("saved {} ({} bytes)", pathText(file), bytes.size()));
+                     });
+  console.addCommand("wind", "wind [heading] [strength]",
+                     "the wind: heading in degrees round from +x toward +z, strength (1 a breeze, 0 still); leaves sway "
+                     "and smoke drifts with it",
+                     [&world](const CommandArgs& a, CommandOutput& out) {
+                       if (a.size() > 3) return out.fail("usage: wind [heading] [strength]");
+                       double v = 0;
+                       if (a.size() >= 2) {
+                         if (!readNumber(a[1], &v)) return out.fail("usage: wind [heading] [strength]");
+                         world.wind.heading = v;
+                       }
+                       if (a.size() == 3) {
+                         if (!readNumber(a[2], &v) || v < 0) return out.fail("usage: wind [heading] [strength]");
+                         world.wind.strength = v;
+                       }
+                       out.print(std::format("wind toward {:.0f} degrees, strength {:.2f}", world.wind.heading, world.wind.strength));
                      });
   console.addCommand("zone", "zone", "what the loaded zone holds", [&world](const CommandArgs&, CommandOutput& out) {
     out.print(zoneSummary(world));

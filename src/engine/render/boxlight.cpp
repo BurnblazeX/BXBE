@@ -257,6 +257,7 @@ void addModelCells(const BoxRegion& region, BoxMasks& masks, const std::vector<M
   struct Cover {
     uint64_t along[3] = {0, 0, 0};
     bool full = false;
+    double medium = 1;  // what leaves in it let through
     std::array<int, 3> lo{64, 64, 64}, hi{0, 0, 0};
   };
   std::unordered_map<uint32_t, Cover> cover;
@@ -278,6 +279,12 @@ void addModelCells(const BoxRegion& region, BoxMasks& masks, const std::vector<M
             a1[a] = std::min(m.max[a] - base, per);
           }
           Cover& cv = cover[packCell(x, y, z)];
+          if (m.medium > 0) {  // leaves: the whole cell, letting some through
+            cv.medium = std::min(cv.medium, m.medium);
+            cv.lo = {0, 0, 0};
+            cv.hi = {per, per, per};
+            continue;
+          }
           cv.full = cv.full || (a0[0] == 0 && a0[1] == 0 && a0[2] == 0 && a1[0] == per && a1[1] == per && a1[2] == per);
           for (int a = 0; a < 3; ++a) cv.lo[a] = std::min(cv.lo[a], a0[a]), cv.hi[a] = std::max(cv.hi[a], a1[a]);
           for (int a = 0; a < 3; ++a) {
@@ -306,8 +313,8 @@ void addModelCells(const BoxRegion& region, BoxMasks& masks, const std::vector<M
       masks.glassAt[blockAt] = static_cast<uint32_t>(masks.tints.size());
       masks.tints.resize(masks.tints.size() + n * n * n, 0);
     }
-    const Vec3 pass{1 - std::popcount(cv.along[0]) / area, 1 - std::popcount(cv.along[1]) / area,
-                    1 - std::popcount(cv.along[2]) / area};
+    const Vec3 pass = Vec3{1 - std::popcount(cv.along[0]) / area, 1 - std::popcount(cv.along[1]) / area,
+                           1 - std::popcount(cv.along[2]) / area} * cv.medium;
     std::array<int, 3> lo{}, hi{};  // in quarters, out to whole ones
     for (int a = 0; a < 3; ++a) {
       lo[a] = std::clamp(cv.lo[a] * 4 / per, 0, 3);

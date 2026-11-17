@@ -1,12 +1,14 @@
 #include "engine/models.h"
 
 #include <format>
+#include <random>
 
 #include "engine/console.h"
 #include "engine/log.h"
 #include "engine/renderer.h"
 #include "engine/world/ground.h"
 #include "engine/world/lights.h"
+#include "engine/world/trees.h"
 
 namespace bxbe {
 
@@ -25,6 +27,11 @@ ModelSet::ModelSet(const std::filesystem::path& assetsDir, World& world, Lights&
                                 m.lightTiles ? std::format(", a light of {} tiles", *m.lightTiles) : "",
                                 m.warnings.empty() ? "" : std::format(", {} warnings", m.warnings.size())));
           for (const auto& w : m.warnings) out.print("  " + w);
+        }
+        for (const PlacedModel& p : placements_.placed) {
+          if (p.model->leafSpecies < 0) continue;
+          out.print(std::format("{} on block {} {} {}: {} wood boxes, {} leaf cells ({} drawn)", p.name, p.block[0],
+                                p.block[1], p.block[2], p.cubes.size(), p.leafCells.size(), p.leaves.size()));
         }
         std::string missing;
         for (const auto& n : placements_.missing) missing += (missing.empty() ? "" : ", ") + n;
@@ -56,7 +63,10 @@ ModelSet::ModelSet(const std::filesystem::path& assetsDir, World& world, Lights&
         if (!parseInt(at ? a[2] : a[3], &u) || !parseInt(at ? a[3] : a[4], &v) || (a.size() == 6 && !parseInt(a[5], &yaw))) {
           return out.fail(usage);
         }
-        if (!library_.find(name)) return out.fail(std::format("no model {} (models lists them)", name));
+        const auto tree = parseTreeName(name);
+        if (!library_.find(name) && !(tree && library_.trees().contains("tree_" + tree->species))) {
+          return out.fail(std::format("no model {} (models lists them; a tree is tree_<species>#<seed>@<age>)", name));
+        }
         std::optional<Cell> tile;
         if (!at) {
           if (const auto y = columnTop(world_, u, v)) tile = Cell{u, *y, v};
@@ -67,6 +77,39 @@ ModelSet::ModelSet(const std::filesystem::path& assetsDir, World& world, Lights&
         world_.models.asArray().push_back(JsonValue::array({name, tile->x, tile->y, tile->z, ((yaw % 4) + 4) % 4}));
         place();
         out.print(std::format("{} on block {} {} {}, turned {}", name, tile->x, tile->y, tile->z, ((yaw % 4) + 4) % 4));
+      });
+  console.addCommand(
+      "tree", "tree <x> <z> [age] [seed] [species] | tree at <px> <py> [age] [seed] [species]",
+      "grows a tree on a column's ground or the tile at a pixel of the picture (a zone row, tree_<species>#<seed>@<age>: "
+      "it saves); age 1-500 (full size at 160), a random seed if none, an oak if no species",
+      [this, &pick](const CommandArgs& a, CommandOutput& out) {
+        const char* usage = "usage: tree <x> <z> [age] [seed] [species] | tree at <px> <py> [age] [seed] [species]";
+        const bool at = a.size() >= 2 && a[1] == "at";
+        const size_t first = at ? 2 : 1;
+        int u = 0, v = 0, age = 160;
+        if (a.size() < first + 2 || a.size() > first + 5 || !parseInt(a[first], &u) || !parseInt(a[first + 1], &v)) {
+          return out.fail(usage);
+        }
+        if (a.size() > first + 2 && (!parseInt(a[first + 2], &age) || age < 1 || age > 500)) return out.fail(usage);
+        int64_t seed = static_cast<int64_t>(std::random_device{}() % 1000000);
+        if (a.size() > first + 3) {
+          int s = 0;
+          if (!parseInt(a[first + 3], &s)) return out.fail(usage);
+          seed = s;
+        }
+        const std::string species = a.size() > first + 4 ? a[first + 4] : "oak";
+        if (!findTreeSpecies(species)) return out.fail(std::format("no species {}", species));
+        std::optional<Cell> tile;
+        if (!at) {
+          if (const auto y = columnTop(world_, u, v)) tile = Cell{u, *y, v};
+        } else {
+          tile = pick.atPixel(u, v);
+        }
+        if (!tile) return out.fail("nothing to grow it on there");
+        const std::string name = treeName(species, seed, age);
+        world_.models.asArray().push_back(JsonValue::array({name, tile->x, tile->y, tile->z, 0}));
+        place();
+        out.print(std::format("{} on block {} {} {}", name, tile->x, tile->y, tile->z));
       });
 }
 

@@ -17,6 +17,7 @@
 
 #include "smokecommon.slang"
 #include "interiorcommon.slang"
+#include "windcommon.slang"
 [[vk::binding(3, 1)]] StructuredBuffer<float4> smokeLight;
 // The room's mean light under a lifted roof (terrain.slang's, boxlight.slang's room meter).
 [[vk::binding(8, 0)]] StructuredBuffer<uint> roomMeter;
@@ -114,8 +115,10 @@ float valueNoise(float3 q) {
 
 [shader("fragment")]
 float4 fsMain(VertexOut in) : SV_Target {
+  // The noise drifts with the wind (windcommon.slang), rising a little.
   const float drift = kDrift * clouds.head.x;
-  const float3 q = (in.world + float3(drift, drift * 0.4, -drift * 0.7)) / 0.125;
+  const float2 w = windDir() * (drift * max(windStrength(), 0.25));
+  const float3 q = (in.world - float3(w.x, -drift * 0.4, w.y)) / 0.125;
   const float noise = valueNoise(q) * 0.4 + valueNoise(q / 4.0) * 0.6;
   const float thin = kNoise * (noise - 0.5) * 2.0;
   // The basic material's units: irradiance / pi.

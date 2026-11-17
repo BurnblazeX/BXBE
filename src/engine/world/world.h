@@ -114,6 +114,12 @@ class World {
 
   // The Grid cells placed models take; empty until models are placed (B3).
   GridSolids solids;
+  // The wind: where it blows toward (degrees round from +x toward +z) and how
+  // hard (1 a breeze). What sways and drifts reads it (leaves, smoke); the
+  // weather will drive it.
+  struct Wind {
+    double heading = 0, strength = 1;
+  } wind;
 
  private:
   static int64_t cellKey(int x, int y, int z) {

@@ -109,7 +109,7 @@ struct BoxLit {
   float sky;
   float3 lamp;
 };
-BoxLit boxLitAt(float3 p, float3 n, bool tint = true) {
+BoxLit boxLitAt(float3 p, float3 n, bool tint = true, bool sharpen = true) {
   BoxLit out;
   out.sun = float3(1.0, 1.0, 1.0);
   out.sky = 1.0;
@@ -127,7 +127,7 @@ BoxLit boxLitAt(float3 p, float3 n, bool tint = true) {
     a = has ? boxLight.SampleLevel(at, 0.0) : float4(0.0, 0.0, 0.0, 0.0);
   }
   const float k = min(a.b * 100.0, 1.0) / max(a.b, 1e-3);
-  const float sunV = has ? sharpenSun(a.r * k, u, at, n) : a.r * k;
+  const float sunV = has && sharpen ? sharpenSun(a.r * k, u, at, n) : a.r * k;
   out.sun = float3(sunV, sunV, sunV) / max(k, 1e-6);
   if (tint && grid.atlasInv.w > 0.5 && a.a > 0.0 && has) out.sun = boxTint.SampleLevel(at, 0.0).rgb;
   out.sun *= k;

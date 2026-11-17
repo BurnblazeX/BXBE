@@ -143,6 +143,7 @@ static const uint kSkipTint = 2;          // the sun's colour through glass
 static const uint kSkipBoxLight = 4;      // the box light's reads
 static const uint kSkipArt = 8;           // the texture read
 static const uint kSkipLampCards = 16;    // the cards' tests against the lights only (lampCards)
+static const uint kSkipEdges = 32;        // the sun's shadow edges sharpened (lightread.slang sharpenSun)
 
 float4 shade(VertexOut in) {
   const uint skip = uint(params.debug.x);
@@ -171,7 +172,7 @@ float4 shade(VertexOut in) {
   lit.sun = float3(1.0, 1.0, 1.0);
   lit.sky = 1.0;
   lit.lamp = float3(0.0, 0.0, 0.0);
-  if (params.light.z > 0.5 && (skip & kSkipBoxLight) == 0) lit = boxLitAt(texelCentre(in.world, n), n, (skip & kSkipTint) == 0);
+  if (params.light.z > 0.5 && (skip & kSkipBoxLight) == 0) lit = boxLitAt(texelCentre(in.world, n), n, (skip & kSkipTint) == 0, (skip & kSkipEdges) == 0);
   const float ambient = params.light.x * ao * kAmbientDiffuse * lerp(params.light.y, 1.0, lit.sky);
   float3 sun = params.sun.w * lit.sun * max(dot(n, params.sun.xyz), 0.0);
   if (any(lit.lamp > 0.0) && cards[0].x > 0.5 && (skip & (kSkipSpriteShadow | kSkipLampCards)) == 0) {

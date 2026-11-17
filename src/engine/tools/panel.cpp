@@ -67,7 +67,7 @@ void SidePanel::drawDebug() {
     if (header("Profiling", false)) {
       // terrain_skip's bits (shaders/terrain.slang).
       static constexpr std::pair<int, const char*> kSkips[] = {
-          {1, "sprite shadows"}, {2, "glass tint"}, {4, "box light"}, {8, "textures"}, {16, "sprite shadows from lights"}};
+          {1, "sprite shadows"}, {2, "glass tint"}, {4, "box light"}, {8, "textures"}, {16, "sprite shadows from lights"}, {32, "shadow edge smoothing"}};
       if (Cvar* skip = cvars.find("terrain_skip")) {
         ImGui::TextUnformatted("leave out of the terrain");
         const int64_t mask = skip->getInt();

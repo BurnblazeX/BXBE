@@ -25,3 +25,6 @@ boxlight.roomease boxlight.slang roomEase compute
 boxlight.lamp boxlight.slang lampMain compute
 smoke.vert   smoke.slang     vsMain  vertex
 smoke.frag   smoke.slang     fsMain  fragment
+leaves.vert  leaves.slang    vsMain  vertex
+leaves.frag  leaves.slang    fsMain  fragment
+leaves.light leaflight.slang lightMain compute

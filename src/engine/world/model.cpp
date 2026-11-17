@@ -5,10 +5,13 @@
 #include <format>
 #include <fstream>
 #include <regex>
+#include <unordered_map>
+#include <unordered_set>
 
 #include "engine/json.h"
 #include "engine/render/textures.h"
 #include "engine/world/ground.h"
+#include "engine/world/trees.h"
 #include "engine/world/world.h"
 
 namespace bxbe {
@@ -130,7 +133,7 @@ ModelCube transformCube(const ModelCube& cube, const CubeTransform& t) {
       const int p = t.p[tb];
       return s > 0 ? AxisMap{tb, m.o - m.d * p, m.d} : AxisMap{tb, m.o + m.d * (p - 1), -m.d};
     };
-    out.faces[wd] = ModelFace{conv(f->u), conv(f->v), f->baked};
+    out.faces[wd] = ModelFace{conv(f->u), conv(f->v), f->baked, f->wrap};
   }
   return out;
 }
@@ -427,8 +430,21 @@ std::optional<Model> loadBBModel(const std::filesystem::path& file, const std::s
 
 void ModelLibrary::load(const std::filesystem::path& dir) {
   models_.clear();
+  trees_.clear();
   errors_.clear();
   ++generation_;
+  // The tree species' bark, beside the terrain's textures.
+  for (const TreeSpecies& s : treeSpecies()) {
+    Model m;
+    m.name = "tree_" + s.name;
+    const std::filesystem::path file = dir.parent_path() / "textures" / "terrain" / (s.bark + ".png");
+    if (!readPng(file, &m.rgba, &m.width, &m.height)) {
+      errors_.push_back(std::format("{}: no bark ({})", m.name, utf8(file)));
+      continue;
+    }
+    m.frameHeight = m.height;
+    trees_.insert_or_assign(m.name, std::move(m));
+  }
   std::error_code ec;
   if (!std::filesystem::is_directory(dir, ec)) return;
   for (auto it = std::filesystem::recursive_directory_iterator(dir, ec); !ec && it != std::filesystem::recursive_directory_iterator();
@@ -487,6 +503,23 @@ PlacedModel placeModel(const Model& model, const std::array<int, 3>& origin, int
   p.yaw = yaw;
   for (const ModelCube& c : model.cubes) p.cubes.push_back(transformCube(c, t));
   for (const ModelBox& b : model.bounds) p.bounds.push_back(transformBox(b, t));
+  // A tree's leaves: each face's direction once turned (target axis b = s x source axis a).
+  int faceTo[6] = {};
+  for (int f = 0; f < 6; ++f) {
+    std::array<int, 3> w{};
+    for (int a = 0; a < 3; ++a) w[t.axisOf[a][0]] = t.axisOf[a][1] * kFaceDirs[f][a];
+    faceTo[f] = dirIndex(w);
+  }
+  for (const ModelLeaf& l : model.leaves) {
+    ModelLeaf out = l;
+    out.centre = transformBox({l.centre, l.centre}, t).min;
+    out.faces = 0;
+    for (int f = 0; f < 6; ++f) {
+      if (l.faces & (1 << f)) out.faces |= 1 << faceTo[f];
+    }
+    p.leaves.push_back(out);
+  }
+  for (const auto& c : model.leafCells) p.leafCells.push_back(transformBox({c, c}, t).min);
   return p;
 }
 
@@ -494,21 +527,52 @@ void ModelPlacements::rebuild(World& world, const ModelLibrary& library) {
   placed.clear();
   missing.clear();
   ++revision;
+  treesGrown_ = 0;
   world.solids.clear();
-  if (!world.models.isArray()) return;
+  if (!world.models.isArray()) {
+    grown_.clear();
+    return;
+  }
   static const std::map<char, int> kWallYaw{{'N', 0}, {'W', 1}, {'S', 2}, {'E', 3}};  // north turned to it
   const auto& rows = world.models.asArray();
+  struct TreeRow {
+    size_t row;
+    std::string name;
+    TreeName tree;
+    std::array<int, 3> block;
+    int yaw;
+  };
+  std::vector<TreeRow> trees;
+  auto addSolids = [&](const PlacedModel& p) {
+    for (const ModelBox& b : p.bounds) {
+      std::array<double, 3> lo{}, hi{};
+      for (int a = 0; a < 3; ++a) lo[a] = b.min[a] * kModelTexelMetres, hi[a] = b.max[a] * kModelTexelMetres;
+      world.solids.addBox(lo, hi);
+    }
+  };
+  auto noteMissing = [&](const std::string& name) {
+    if (std::find(missing.begin(), missing.end(), name) == missing.end()) missing.push_back(name);
+  };
   for (size_t ri = 0; ri < rows.size(); ++ri) {
     const JsonValue& row = rows[ri];
     if (!row.isArray() || row.asArray().size() < 5 || !row.asArray()[0].isString()) continue;
     const auto& r = row.asArray();
     const std::string& name = r[0].asString();
-    const Model* model = library.find(name);
-    if (!model) {
-      if (std::find(missing.begin(), missing.end(), name) == missing.end()) missing.push_back(name);
+    const int x = static_cast<int>(num(&r[1], 0)), y = static_cast<int>(num(&r[2], 0)), z = static_cast<int>(num(&r[3], 0));
+    // A tree, once the rest are placed: it grows round them.
+    if (const auto tree = parseTreeName(name)) {
+      if (findTreeSpecies(tree->species) && library.trees().contains("tree_" + tree->species)) {
+        trees.push_back({ri, name, *tree, {x, y, z}, static_cast<int>(num(&r[4], 0))});
+      } else {
+        noteMissing(name);
+      }
       continue;
     }
-    const int x = static_cast<int>(num(&r[1], 0)), y = static_cast<int>(num(&r[2], 0)), z = static_cast<int>(num(&r[3], 0));
+    const Model* model = library.find(name);
+    if (!model) {
+      noteMissing(name);
+      continue;
+    }
     const int n = r.size() >= 7 && r[6].isNumber() ? static_cast<int>(r[6].asNumber()) : kModelCentre;
     std::optional<char> wall;
     if (r.size() >= 6 && r[5].isString() && !r[5].asString().empty() && kWallYaw.contains(r[5].asString()[0])) {
@@ -520,13 +584,89 @@ void ModelPlacements::rebuild(World& world, const ModelLibrary& library) {
     p.wall = wall;
     p.n = n;
     p.row = ri;
-    for (const ModelBox& b : p.bounds) {
-      std::array<double, 3> lo{}, hi{};
-      for (int a = 0; a < 3; ++a) lo[a] = b.min[a] * kModelTexelMetres, hi[a] = b.max[a] * kModelTexelMetres;
-      world.solids.addBox(lo, hi);
-    }
+    addSolids(p);
     placed.push_back(std::move(p));
   }
+
+  // The Grid cells the models take (their cubes'), for the trees to grow round.
+  auto gridCode = [](int gx, int gy, int gz) {
+    return ((static_cast<int64_t>(gx) + (1 << 20)) << 42) | ((static_cast<int64_t>(gy) + (1 << 20)) << 21) |
+           (static_cast<int64_t>(gz) + (1 << 20));
+  };
+  // World texel t to its Grid cell: a block's centre at 24 x its index, 8 units a cell.
+  auto gridOf = [](int t) { return static_cast<int>(std::floor((t + kModelUnits / 2) / 8.0)); };
+  std::unordered_set<int64_t> taken;
+  for (const PlacedModel& p : placed) {
+    for (const ModelCube& c : p.cubes) {
+      if (c.light) continue;
+      std::array<int, 3> lo{}, hi{};
+      for (int a = 0; a < 3; ++a) lo[a] = gridOf(c.min[a]), hi[a] = gridOf(std::max(c.min[a], c.max[a] - 1));
+      for (int gx = lo[0]; gx <= hi[0]; ++gx) {
+        for (int gy = lo[1]; gy <= hi[1]; ++gy) {
+          for (int gz = lo[2]; gz <= hi[2]; ++gz) taken.insert(gridCode(gx, gy, gz));
+        }
+      }
+    }
+  }
+  std::vector<GrownEntry> kept;
+  for (const TreeRow& tr : trees) {
+    const TreeSpecies& species = *findTreeSpecies(tr.tree.species);
+    const Model& bark = library.trees().find("tree_" + tr.tree.species)->second;
+    const std::array<int, 3> origin = standOrigin(world, tr.block[0], tr.block[1], tr.block[2], kModelCentre);
+    const int yaw = ((tr.yaw % 4) + 4) % 4;
+    CubeTransform t = quarterTurn(1, yaw);
+    for (int b = 0; b < 3; ++b) t.p[b] += origin[b];
+    constexpr int kCell = kModelUnits / 3;
+    auto ask = [&](const std::array<int, 3>& cell) {
+      const std::array<int, 3> c{cell[0] * kCell, cell[1] * kCell + kCell / 2, cell[2] * kCell};
+      const std::array<int, 3> w = transformBox({c, c}, t).min;
+      if (isSolidAt(world, w[0] * kModelTexelMetres, w[1] * kModelTexelMetres, w[2] * kModelTexelMetres)) return true;
+      return taken.contains(gridCode(gridOf(w[0]), gridOf(w[1]), gridOf(w[2])));
+    };
+    // The tree grown here before, if nothing it asked about has changed.
+    std::unique_ptr<Model> model;
+    std::vector<std::pair<std::array<int, 3>, bool>> answers;
+    for (GrownEntry& e : grown_) {
+      if (!e.model || e.name != tr.name || e.origin != origin || e.yaw != yaw) continue;
+      bool same = true;
+      for (const auto& [cell, was] : e.answers) {
+        if (ask(cell) != was) {
+          same = false;
+          break;
+        }
+      }
+      if (same) {
+        model = std::move(e.model);
+        answers = std::move(e.answers);
+      }
+      break;
+    }
+    if (!model) {
+      std::unordered_map<int64_t, bool> memo;
+      const TreeBlocked blocked = [&](int x, int y, int z) {
+        const int64_t k = gridCode(x, y, z);
+        if (const auto it = memo.find(k); it != memo.end()) return it->second;
+        const bool v = ask({x, y, z});
+        memo[k] = v;
+        answers.push_back({{x, y, z}, v});
+        return v;
+      };
+      const GrownTree grownTree = growTree(species, tr.tree.seed, tr.tree.age, blocked);
+      model = std::make_unique<Model>(treeModel(species, tr.name, grownTree, bark.width));
+      model->width = bark.width;
+      model->height = bark.height;
+      model->frameHeight = bark.height;
+      ++treesGrown_;
+    }
+    PlacedModel p = placeModel(*model, origin, yaw);
+    p.block = tr.block;
+    p.n = kModelCentre;
+    p.row = tr.row;
+    addSolids(p);
+    placed.push_back(std::move(p));
+    kept.push_back({tr.name, origin, yaw, std::move(model), std::move(answers)});
+  }
+  grown_ = std::move(kept);
 }
 
 std::vector<Light> ModelPlacements::lights() const {
@@ -558,6 +698,10 @@ std::vector<ModelBox> ModelPlacements::boxes() const {
   for (const PlacedModel& p : placed) {
     for (const ModelCube& c : p.cubes) {
       if (!c.light) out.push_back({c.min, c.max});
+    }
+    constexpr int kHalf = kModelUnits / 6;  // half a Grid cell
+    for (const auto& c : p.leafCells) {
+      out.push_back({{c[0] - kHalf, c[1] - kHalf, c[2] - kHalf}, {c[0] + kHalf, c[1] + kHalf, c[2] + kHalf}, kLeafPass});
     }
   }
   return out;

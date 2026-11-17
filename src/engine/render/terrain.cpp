@@ -18,6 +18,7 @@
 #include "engine/world/lights.h"
 #include "engine/world/model.h"
 #include "engine/world/smoke.h"
+#include "engine/world/trees.h"
 #include "engine/world/world.h"
 
 namespace bxbe {
@@ -217,25 +218,27 @@ bool TerrainPass::create(Gpu& gpu) {
   rp.pDependencies = &dep;
   if (vkCreateRenderPass(dev, &rp, nullptr, &renderPass_) != VK_SUCCESS) return false;
 
-  // The box light: the fragment's texture, its bricks and their layout, and
+  // The box light (read by the fragments, and the leaves' corners): the texture, its bricks and their layout, and
   // what the walks read and write (masks, cells, sky, texture, bricks, the
   // tint texture and the glass's tints).
-  const VkDescriptorSetLayoutBinding drawBindings[13] = {
-      {0, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},
-      {1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},
-      {2, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},
+  constexpr VkShaderStageFlags kLightStages = VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT | VK_SHADER_STAGE_COMPUTE_BIT;
+  const VkDescriptorSetLayoutBinding drawBindings[14] = {
+      {0, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, kLightStages, nullptr},
+      {1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, kLightStages, nullptr},
+      {2, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1, kLightStages, nullptr},
       {3, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},   // the terrain art
       {4, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},   // the sprite sheets
       {5, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},   // the shadow cards
-      {6, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},   // the sun's tint
+      {6, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, kLightStages, nullptr},   // the sun's tint
       {7, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},  // the lift
       {8, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},   // the room meter
-      {9, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},   // the lights' list
-      {10, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},  // their light
+      {9, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, kLightStages, nullptr},   // the lights' list
+      {10, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, kLightStages, nullptr},  // their light
       {11, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},  // model quads
-      {12, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr}};  // the model atlas
+      {12, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},  // the model atlas
+      {13, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, kLightStages, nullptr}};  // wind, leaves
   VkDescriptorSetLayoutCreateInfo dsl{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
-  dsl.bindingCount = 13;
+  dsl.bindingCount = 14;
   dsl.pBindings = drawBindings;
   if (vkCreateDescriptorSetLayout(dev, &dsl, nullptr, &drawSetLayout_) != VK_SUCCESS) return false;
   VkDescriptorSetLayoutBinding walkBindings[kWalkBindings] = {};
@@ -249,15 +252,17 @@ bool TerrainPass::create(Gpu& gpu) {
   if (vkCreateDescriptorSetLayout(dev, &dsl, nullptr, &walkSetLayout_) != VK_SUCCESS) return false;
   // The smoke, set 1 of the draws and the walks: the atlas, the clouds, the cubes and their light.
   constexpr VkShaderStageFlags kAll = VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT | VK_SHADER_STAGE_COMPUTE_BIT;
-  const VkDescriptorSetLayoutBinding smokeBindings[4] = {{0, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, kAll, nullptr},
+  // ... and the leaves' light (shaders/leaflight.slang).
+  const VkDescriptorSetLayoutBinding smokeBindings[5] = {{0, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, kAll, nullptr},
                                                          {1, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1, kAll, nullptr},
                                                          {2, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, kAll, nullptr},
-                                                         {3, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, kAll, nullptr}};
-  dsl.bindingCount = 4;
+                                                         {3, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, kAll, nullptr},
+                                                         {4, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, kAll, nullptr}};
+  dsl.bindingCount = 5;
   dsl.pBindings = smokeBindings;
   if (vkCreateDescriptorSetLayout(dev, &dsl, nullptr, &smokeSetLayout_) != VK_SUCCESS) return false;
   const VkDescriptorPoolSize sizes[] = {{VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 3},
-                                        {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 23},
+                                        {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 25},
                                         {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 3},
                                         {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 2},
                                         {VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 4}};
@@ -296,7 +301,12 @@ bool TerrainPass::create(Gpu& gpu) {
   pl.pSetLayouts = walkLayouts;
   pl.pPushConstantRanges = &walkPush;
   if (vkCreatePipelineLayout(dev, &pl, nullptr, &walkLayout_) != VK_SUCCESS) return false;
-  if (!createSmoke() || !createLift()) return false;
+  // The leaves' light: the draws' sets, from compute.
+  const VkPushConstantRange leafPush{VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(Push)};
+  pl.pSetLayouts = drawLayouts;
+  pl.pPushConstantRanges = &leafPush;
+  if (vkCreatePipelineLayout(dev, &pl, nullptr, &leafLightLayout_) != VK_SUCCESS) return false;
+  if (!createSmoke() || !createLift() || !writeLeaves({})) return false;
   meshedWorld_ = nullptr;
   meshedRevision_ = UINT64_MAX;
   uploadedArt_ = uploadedSprites_ = UINT64_MAX;
@@ -448,7 +458,7 @@ bool TerrainPass::buildPipeline(const ShaderLibrary& shaders, const PipelineCach
       {1, 0, VK_FORMAT_R32G32_SFLOAT, offsetof(TerrainVertex, ab)},
       {2, 0, VK_FORMAT_R32_UINT, offsetof(TerrainVertex, packed)},
       {3, 0, VK_FORMAT_R32_UINT, offsetof(TerrainVertex, look)}};
-  enum class Kind { Solid, Blend, Sprite, Marker, Smoke, Model, ModelBlend };
+  enum class Kind { Solid, Blend, Sprite, Marker, Smoke, Model, ModelBlend, Leaves };
   // One of the four: the terrain's solid and cut-out faces, its translucent
   // ones (blended, not writing depth), the sprites (no vertex buffer, both
   // sides), the hover border (no vertex buffer, both sides, blended).
@@ -475,7 +485,7 @@ bool TerrainPass::buildPipeline(const ShaderLibrary& shaders, const PipelineCach
     viewport.scissorCount = 1;
     VkPipelineRasterizationStateCreateInfo raster{VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO};
     raster.polygonMode = VK_POLYGON_MODE_FILL;
-    raster.cullMode = kind == Kind::Sprite || kind == Kind::Marker ? VK_CULL_MODE_NONE : VK_CULL_MODE_BACK_BIT;
+    raster.cullMode = kind == Kind::Sprite || kind == Kind::Marker || kind == Kind::Leaves ? VK_CULL_MODE_NONE : VK_CULL_MODE_BACK_BIT;
     // Counter-clockwise outside in world space; the projection's flipped y keeps it so on screen.
     raster.frontFace = VK_FRONT_FACE_COUNTER_CLOCKWISE;
     raster.lineWidth = 1.0f;
@@ -533,9 +543,27 @@ bool TerrainPass::buildPipeline(const ShaderLibrary& shaders, const PipelineCach
   ok = build("sprite.vert", "sprite.frag", Kind::Sprite, &spritePipeline_) && ok;
   ok = build("marker.vert", "marker.frag", Kind::Marker, &markerPipeline_) && ok;
   ok = build("smoke.vert", "smoke.frag", Kind::Smoke, &smokePipeline_) && ok;
+  ok = build("leaves.vert", "leaves.frag", Kind::Leaves, &leafPipeline_) && ok;
   ok = build("model.vert", "model.frag", Kind::Model, &modelPipeline_) && ok;
   ok = build("model.vert", "model.blend", Kind::ModelBlend, &modelBlendPipeline_) && ok;
 
+  {
+    VkComputePipelineCreateInfo cp{VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO};
+    cp.stage = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO};
+    cp.stage.stage = VK_SHADER_STAGE_COMPUTE_BIT;
+    cp.stage.module = shaders.module("leaves.light");
+    cp.stage.pName = "main";
+    cp.layout = leafLightLayout_;
+    VkPipeline built = VK_NULL_HANDLE;
+    if (vkCreateComputePipelines(dev, cache.handle(), 1, &cp, nullptr, &built) != VK_SUCCESS) {
+      log::error("the leaves.light pipeline didn't build");
+      ok = ok && leafLightPipeline_ != VK_NULL_HANDLE;
+    } else {
+      if (leafLightPipeline_) vkDestroyPipeline(dev, leafLightPipeline_, nullptr);
+      leafLightPipeline_ = built;
+      leafLightLeft_ = leafCount_;
+    }
+  }
   // The box light's walks, and the smoke cubes' light.
   for (auto [name, slot] : {std::pair{"boxlight.sky", &skyPipeline_}, std::pair{"boxlight.sun", &sunPipeline_},
                             std::pair{"boxlight.compose", &composePipeline_},
@@ -1067,10 +1095,114 @@ void TerrainPass::recordSmokeLight(VkCommandBuffer cmd, bool full) {
                        0, nullptr);
 }
 
+// The leaves' light (shaders/leaflight.slang): the cubes left to light,
+// all of them when leafLightFull_, else a slice of kLeafSlice a frame round
+// the list. After the walks and the lights; before the draw reads it.
+void TerrainPass::recordLeafLight(VkCommandBuffer cmd) {
+  constexpr uint32_t kLeafSlice = 2048;  // faces
+  if (!leafLightPipeline_ || !leafCount_ || !leafLightLeft_) return;
+  const uint32_t n = leafLightFull_ ? leafLightLeft_ : std::min(leafLightLeft_, kLeafSlice);
+  Push push{};
+  push.light[2] = frame_.boxLight && light_ ? 1.0f : 0.0f;
+  push.debug[0] = static_cast<float>(skip_);
+  push.misc[0] = static_cast<float>(leafLightCursor_);
+  push.misc[1] = static_cast<float>(n);
+  push.misc[2] = static_cast<float>(leafCount_);
+  leafLightCursor_ = (leafLightCursor_ + n) % leafCount_;
+  leafLightLeft_ -= n;
+  if (!leafLightLeft_) leafLightFull_ = false;
+  // The walks' writes before the reads; last frame's draw before the writes.
+  VkMemoryBarrier m{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+  m.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
+  m.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
+  vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_VERTEX_SHADER_BIT,
+                       VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &m, 0, nullptr, 0, nullptr);
+  const VkDescriptorSet sets[2] = {drawSet_, smokeSet_};
+  vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, leafLightLayout_, 0, 2, sets, 0, nullptr);
+  vkCmdPushConstants(cmd, leafLightLayout_, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(push), &push);
+  vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, leafLightPipeline_);
+  vkCmdDispatch(cmd, (n * 4 + 63) / 64, 1, 1);
+  m.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+  m.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+  vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_VERTEX_SHADER_BIT, 0, 1, &m, 0, nullptr, 0,
+                       nullptr);
+}
+
+// The leaf buffer made again: the head (the wind's, written each frame, and
+// the species' ramps), then the cubes. Its binding written. The device is idle.
+bool TerrainPass::writeLeaves(const std::vector<float>& cubes) {
+  constexpr size_t kHead = 20;  // windcommon.slang kLeafHead
+  std::vector<float> data(kHead * 4, 0.0f);
+  data[0] = 1;  // the wind along +x, a breeze
+  data[1] = 1;
+  const auto species = treeSpecies();
+  for (size_t s = 0; s < std::min<size_t>(species.size(), 4); ++s) {
+    const auto& ramp = species[s].ramp;
+    if (ramp.empty()) continue;
+    for (size_t k = 0; k < 4; ++k) {
+      const auto& c = ramp[std::min(ramp.size() - 1, k * (ramp.size() - 1) / 3)];
+      for (int a = 0; a < 3; ++a) {
+        const double v = c[a] / 255.0;
+        data[(4 + s * 4 + k) * 4 + a] = static_cast<float>(v <= 0.04045 ? v / 12.92 : std::pow((v + 0.055) / 1.055, 2.4));
+      }
+    }
+  }
+  const uint32_t count = static_cast<uint32_t>(cubes.size() / 4);
+  data[3 * 4] = static_cast<float>(count);
+  data.insert(data.end(), cubes.begin(), cubes.end());
+  // The order, until the first sort: as listed.
+  const size_t orderAt = data.size();
+  data.resize(orderAt + (count + 3) / 4 * 4, 0.0f);
+  for (uint32_t i = 0; i < count; ++i) std::memcpy(&data[orderAt + i], &i, sizeof i);
+  leafCubes_ = cubes;
+  leafSortedFor_ = {0, 0, 0};  // sorted again on the next frame
+  if (leafBuffer_) vmaDestroyBuffer(gpu_->allocator, leafBuffer_, leafMemory_);
+  leafBuffer_ = VK_NULL_HANDLE;
+  leafCount_ = 0;
+  if (!makeBuffer(gpu_->allocator, data.size() * sizeof(float),
+                  VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT, data.data(), &leafBuffer_, &leafMemory_)) {
+    log::error("trees: can't allocate {} leaf cubes", cubes.size() / 4);
+    return false;
+  }
+  // The light: 8 float4 a face (leaflight.slang), lit in full on the next frame.
+  if (leafLight_) vmaDestroyBuffer(gpu_->allocator, leafLight_, leafLightMemory_);
+  leafLight_ = VK_NULL_HANDLE;
+  const std::vector<float> dark(std::max<size_t>(count, 1) * 8 * 4, 0.0f);
+  if (!makeBuffer(gpu_->allocator, dark.size() * sizeof(float), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, dark.data(), &leafLight_,
+                  &leafLightMemory_)) {
+    log::error("trees: can't allocate the light of {} leaf cubes", count);
+    return false;
+  }
+  {
+    const VkDescriptorBufferInfo lightInfo{leafLight_, 0, VK_WHOLE_SIZE};
+    VkWriteDescriptorSet lw{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
+    lw.dstSet = smokeSet_;
+    lw.dstBinding = 4;
+    lw.descriptorCount = 1;
+    lw.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+    lw.pBufferInfo = &lightInfo;
+    vkUpdateDescriptorSets(gpu_->device, 1, &lw, 0, nullptr);
+  }
+  leafCount_ = count;
+  leafLightCursor_ = 0;
+  leafLightLeft_ = count;
+  leafLightFull_ = true;
+  const VkDescriptorBufferInfo info{leafBuffer_, 0, VK_WHOLE_SIZE};
+  VkWriteDescriptorSet w{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
+  w.dstSet = drawSet_;
+  w.dstBinding = 13;
+  w.descriptorCount = 1;
+  w.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+  w.pBufferInfo = &info;
+  vkUpdateDescriptorSets(gpu_->device, 1, &w, 0, nullptr);
+  return true;
+}
+
 // Whether a model face shows any part-clear texel (alpha 16-239, as the
 // terrain's art sorts: textures.h), in any frame it shows: it's blended.
 static bool translucentFace(const Model& m, const ModelCube& c, const ModelFace& f, int frames) {
   const auto range = [&](const AxisMap& a) {
+    if (f.wrap > 0) return std::array<int, 2>{0, f.wrap - 1};  // tiled: every pixel of the tile
     const int p0 = a.o + a.d * c.min[a.axis], p1 = a.o + a.d * (c.max[a.axis] - 1);
     return std::array<int, 2>{std::min(p0, p1), std::max(p0, p1)};
   };
@@ -1097,19 +1229,24 @@ void TerrainPass::buildModels(bool atlas) {
     atlasAt_.clear();
     int width = 256, x = 0, y = 0, shelf = 0;
     if (library_) {
-      for (const auto& [name, m] : library_->all()) width = std::max(width, m.width);
-      for (const auto& [name, m] : library_->all()) {
-        if (x + m.width > width) x = 0, y += shelf, shelf = 0;
-        atlasAt_.push_back({name, {x, y}});
-        x += m.width;
-        shelf = std::max(shelf, m.height);
+      for (const auto* set : {&library_->all(), &library_->trees()}) {
+        for (const auto& [name, m] : *set) width = std::max(width, m.width);
+      }
+      for (const auto* set : {&library_->all(), &library_->trees()}) {
+        for (const auto& [name, m] : *set) {
+          if (x + m.width > width) x = 0, y += shelf, shelf = 0;
+          atlasAt_.push_back({name, {x, y}});
+          x += m.width;
+          shelf = std::max(shelf, m.height);
+        }
       }
     }
     const int height = std::max(y + shelf, 1);
     std::vector<uint8_t> pixels(static_cast<size_t>(width) * height * 4, 255);
     if (library_) {
       for (const auto& [name, at] : atlasAt_) {
-        const Model& m = *library_->find(name);
+        const Model* found = library_->find(name);
+        const Model& m = found ? *found : library_->trees().find(name)->second;
         for (int r = 0; r < m.height; ++r) {
           std::copy_n(&m.rgba[static_cast<size_t>(r) * m.width * 4], static_cast<size_t>(m.width) * 4,
                       &pixels[(static_cast<size_t>(at[1] + r) * width + at[0]) * 4]);
@@ -1127,10 +1264,18 @@ void TerrainPass::buildModels(bool atlas) {
     modelBoxes_ = models_->boxes();
     for (const PlacedModel& p : models_->placed) {
       std::array<int, 2> at{0, 0};
+      const std::string& textureName = p.model->texture.empty() ? p.name : p.model->texture;
       for (const auto& [name, a] : atlasAt_) {
-        if (name == p.name) at = a;
+        if (name == textureName) at = a;
       }
-      const Model& m = *p.model;
+      // The texture's owner: a grown tree draws with its species'.
+      const Model* owner = p.model;
+      if (!p.model->texture.empty() && library_) {
+        const auto it = library_->trees().find(p.model->texture);
+        if (it == library_->trees().end()) continue;
+        owner = &it->second;
+      }
+      const Model& m = *owner;
       const int frameMs = m.frames > 1 ? static_cast<int>(std::lround(m.frameSeconds * 1000)) : 0;
       for (const ModelCube& c : p.cubes) {
         for (int d = 0; d < 6; ++d) {
@@ -1138,7 +1283,7 @@ void TerrainPass::buildModels(bool atlas) {
           const ModelFace& f = *c.faces[d];
           const int frames = f.baked ? 1 : m.frames;  // a baked face is the first frame's
           const int32_t q[16] = {c.min[0], c.min[1], c.min[2], d | (c.light ? 8 : 0) | ((frames > 1 ? frameMs : 0) << 4),
-                                 c.max[0], c.max[1], c.max[2], (frames & 255) | (m.frameHeight << 8),
+                                 c.max[0], c.max[1], c.max[2], (frames & 255) | ((m.frameHeight & 0xFFFF) << 8) | (f.wrap << 24),
                                  f.u.axis, f.u.o, f.u.d, f.v.axis,
                                  f.v.o, f.v.d, at[0], at[1]};
           if (translucentFace(m, c, f, frames)) {
@@ -1153,6 +1298,21 @@ void TerrainPass::buildModels(bool atlas) {
       }
     }
   }
+  // The trees' leaf faces drawn, one each: its cube's centre (metres), face x 4 + species + height.
+  std::vector<float> leaves;
+  if (models_) {
+    for (const PlacedModel& p : models_->placed) {
+      for (const ModelLeaf& l : p.leaves) {
+        for (int f = 0; f < 6; ++f) {
+          if (!(l.faces & (1 << f))) continue;
+          leaves.insert(leaves.end(), {static_cast<float>(l.centre[0] * kModelTexelMetres), static_cast<float>(l.centre[1] * kModelTexelMetres),
+                                       static_cast<float>(l.centre[2] * kModelTexelMetres),
+                                       static_cast<float>(f * 4 + std::max(p.model->leafSpecies, 0)) + std::min(l.height, 0.999f)});
+        }
+      }
+    }
+  }
+  writeLeaves(leaves);
   modelSolidCount_ = static_cast<uint32_t>(quads.size() / 16);
   quads.insert(quads.end(), modelBlendQuads_.begin(), modelBlendQuads_.end());  // sorted into place below
   modelQuadCount_ = static_cast<uint32_t>(quads.size() / 16);
@@ -1392,11 +1552,70 @@ void TerrainPass::record(VkCommandBuffer cmd, VkExtent2D extent) {
     recordWalks(cmd);
     relight = true;
   }
+  const bool walked = relight;
   // The lights first: the cubes' light reads their list.
-  if (recordLamps(cmd)) relight = fullLight = true;
+  const bool lampsChanged = recordLamps(cmd);
+  if (lampsChanged) relight = fullLight = true;
+  // The leaves' light, when what it reads changed: all of it when the
+  // lights did, else (the sun rolling round) a slice a frame.
+  const uint32_t leafSkip = skip_ & 4u;
+  if (walked || lampsChanged || frame_.boxLight != leafLitWithBox_ || leafSkip != leafLitSkip_) {
+    if (lampsChanged || frame_.boxLight != leafLitWithBox_ || leafSkip != leafLitSkip_) leafLightFull_ = true;
+    leafLightLeft_ = leafCount_;
+    leafLitWithBox_ = frame_.boxLight;
+    leafLitSkip_ = leafSkip;
+  }
+  recordLeafLight(cmd);
   // The cubes' light changes only with the walks, the list, the lights, or a cloud rolling out.
   if (relight) recordSmokeLight(cmd, fullLight);
   recordRoom(cmd);
+  // The wind and the player, for the leaves and the smoke (windcommon.slang's head).
+  {
+    const double wl = std::hypot(frame_.wind.x, frame_.wind.z);
+    const float fx = frame_.focus ? static_cast<float>(frame_.focus->x) : 0.0f;
+    const float fy = frame_.focus ? static_cast<float>(frame_.focus->y) : 0.0f;
+    const float fz = frame_.focus ? static_cast<float>(frame_.focus->z) : 0.0f;
+    const float head[12] = {static_cast<float>(wl > 0 ? frame_.wind.x / wl : 1), static_cast<float>(frame_.windStrength),
+                            static_cast<float>(wl > 0 ? frame_.wind.z / wl : 0), 0,
+                            fx, fy, fz, frame_.focus ? 1.0f : 0.0f,
+                            static_cast<float>(frame_.forward.x), static_cast<float>(frame_.forward.y),
+                            static_cast<float>(frame_.forward.z), 0};
+    static_assert(sizeof head == 12 * sizeof(float));  // [3] (the count) stays as written
+    // The cubes nearest the camera first, when the view has turned.
+    std::vector<uint32_t> sorted;
+    const Vec3& f = frame_.forward;
+    if (leafCount_ && f.x * leafSortedFor_.x + f.y * leafSortedFor_.y + f.z * leafSortedFor_.z < 0.995) {
+      leafSortedFor_ = f;
+      std::vector<std::pair<float, uint32_t>> order(leafCount_);
+      for (uint32_t i = 0; i < leafCount_; ++i) {
+        const float* c = &leafCubes_[4 * i];
+        order[i] = {static_cast<float>(c[0] * f.x + c[1] * f.y + c[2] * f.z), i};
+      }
+      std::sort(order.begin(), order.end());
+      sorted.reserve(leafCount_);
+      for (const auto& [d, i] : order) sorted.push_back(i);
+    }
+    VkBufferMemoryBarrier b{VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER};
+    b.srcQueueFamilyIndex = b.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    b.buffer = leafBuffer_;
+    b.size = VK_WHOLE_SIZE;
+    b.srcAccessMask = VK_ACCESS_SHADER_READ_BIT;
+    b.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+    vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
+                         VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 1, &b, 0, nullptr);
+    vkCmdUpdateBuffer(cmd, leafBuffer_, 0, sizeof head, head);
+    constexpr VkDeviceSize kHeadBytes = 20 * 4 * sizeof(float);  // windcommon.slang kLeafHead
+    const size_t bytes = sorted.size() * sizeof(uint32_t), orderAt = kHeadBytes + leafCubes_.size() * sizeof(float);
+    for (size_t at = 0; at < bytes; at += 65536) {
+      vkCmdUpdateBuffer(cmd, leafBuffer_, orderAt + at, std::min<size_t>(65536, bytes - at),
+                        reinterpret_cast<const uint8_t*>(sorted.data()) + at);
+    }
+    b.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+    b.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+    vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                         VK_PIPELINE_STAGE_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, 0, 0, nullptr, 1, &b,
+                         0, nullptr);
+  }
   // This frame's shadow cards, after the last frames' reads of them.
   {
     const size_t count = std::min<size_t>(frame_.sprites.size(), kMaxSpriteCards);
@@ -1517,6 +1736,12 @@ void TerrainPass::record(VkCommandBuffer cmd, VkExtent2D extent) {
       vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, modelPipeline_);
       vkCmdPushConstants(cmd, layout_, kStages, 0, sizeof(push), &push);
       vkCmdDraw(cmd, 6 * modelSolidCount_, 1, 0, 0);
+    }
+    // ... and the trees' leaves.
+    if (leafPipeline_ && leafCount_) {
+      vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, leafPipeline_);
+      vkCmdPushConstants(cmd, layout_, kStages, 0, sizeof(push), &push);
+      vkCmdDraw(cmd, 6, leafCount_, 0, 0);
     }
     // 2. The sprites, each its own card.
     if (spritePipeline_ && !frame_.sprites.empty()) {
@@ -1644,6 +1869,10 @@ void TerrainPass::destroy() {
   albedo_.destroy();
   sheets_.destroy();
   modelAtlas_.destroy();
+  if (leafLight_) vmaDestroyBuffer(gpu_->allocator, leafLight_, leafLightMemory_);
+  leafLight_ = VK_NULL_HANDLE;
+  if (leafBuffer_) vmaDestroyBuffer(gpu_->allocator, leafBuffer_, leafMemory_);
+  leafBuffer_ = VK_NULL_HANDLE;
   if (modelQuads_) vmaDestroyBuffer(gpu_->allocator, modelQuads_, modelQuadsMemory_);
   modelQuads_ = VK_NULL_HANDLE;
   modelQuadsMemory_ = VK_NULL_HANDLE;
@@ -1657,11 +1886,11 @@ void TerrainPass::destroy() {
   destroyLift();
   for (VkPipeline* p : {&pipeline_, &opaquePipeline_, &blendPipeline_, &spritePipeline_, &markerPipeline_, &smokePipeline_, &skyPipeline_,
                         &sunPipeline_, &composePipeline_, &smokeLightPipeline_, &roomPipeline_, &roomEasePipeline_,
-                        &lampPipeline_, &cardPipeline_, &modelPipeline_, &modelBlendPipeline_}) {
+                        &lampPipeline_, &cardPipeline_, &modelPipeline_, &modelBlendPipeline_, &leafPipeline_, &leafLightPipeline_}) {
     if (*p) vkDestroyPipeline(dev, *p, nullptr);
     *p = VK_NULL_HANDLE;
   }
-  for (VkPipelineLayout* l : {&layout_, &walkLayout_}) {
+  for (VkPipelineLayout* l : {&layout_, &walkLayout_, &leafLightLayout_}) {
     if (*l) vkDestroyPipelineLayout(dev, *l, nullptr);
     *l = VK_NULL_HANDLE;
   }

@@ -22,7 +22,7 @@ struct Params {
 };
 [[vk::push_constant]] ConstantBuffer<Params> params;
 
-// Per quad: (box min xyz, dir | unlit << 3 | frame ms << 4), (box max xyz, frames | frame height << 8),
+// Per quad: (box min xyz, dir | unlit << 3 | frame ms << 4), (box max xyz, frames | frame height << 8 | wrap << 24),
 // (u axis, u o, u d, v axis), (v o, v d, atlas x, atlas y).
 [[vk::binding(11, 0)]] StructuredBuffer<int4> quads;
 [[vk::binding(12, 0)]] Texture2DArray<float4> atlas;
@@ -90,7 +90,10 @@ float4 shadeModel(VertexOut in) {
   const float3 n = normalOf(dir);
   const int3 m = int3(floor(in.world / kTexelMetres - n * 0.01));
   int2 px = int2(in.q2.y + in.q2.z * m[in.q2.x], in.q3.x + in.q3.y * m[in.q2.w]);
-  const int frames = in.q1.w & 255, frameH = in.q1.w >> 8, frameMs = in.q0.w >> 4;
+  // A tiling texture (a tree's bark): the pixel taken round the tile.
+  const int wrap = (in.q1.w >> 24) & 255;
+  if (wrap > 0) px = ((px % wrap) + wrap) % wrap;
+  const int frames = in.q1.w & 255, frameH = (in.q1.w >> 8) & 0xFFFF, frameMs = in.q0.w >> 4;
   if (frames > 1 && frameMs > 0) px.y += (int(params.misc.x * 1000.0 / float(frameMs)) % frames) * frameH;
   const float4 albedo = atlas.Load(int4(in.q3.zw + px, 0, 0));
   if (albedo.a < 1.0 / 255.0) discard;

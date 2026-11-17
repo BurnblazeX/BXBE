@@ -31,6 +31,7 @@
 #include <cstdint>
 #include <filesystem>
 #include <map>
+#include <memory>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -57,6 +58,7 @@ struct AxisMap {
 struct ModelFace {
   AxisMap u, v;
   bool baked = false;  // resampled below the texture: shows the first frame only
+  int wrap = 0;        // >0: the pixel taken mod this along both axes (a tiling texture: a tree's bark)
 };
 struct ModelCube {
   std::string name;
@@ -67,6 +69,19 @@ struct ModelCube {
 };
 struct ModelBox {
   std::array<int, 3> min{}, max{};
+  // 0: solid cubes. Above 0, a medium (a tree's leaf cell): what it lets
+  // through along a box light cell, any way (render/boxlight.h addModelCells).
+  double medium = 0;
+};
+// What a leaf cell lets through a quarter-metre box light cell: 0.7 through
+// its half metre (WebBXB's leaf strength, 0.36 optical depth a box).
+inline constexpr double kLeafPass = 0.8367;
+// A generated tree's leaf cell drawn (world/trees.h ShownLeaf): its centre in
+// units, the faces that show (+x -x +y -y +z -z bits), its height in the crown.
+struct ModelLeaf {
+  std::array<int, 3> centre{};
+  int faces = 0;
+  float height = 0;
 };
 
 struct Model {
@@ -85,6 +100,14 @@ struct Model {
   std::optional<int> lightTiles;
   Vec3 lightColour{1, 1, 1};
   Vec3 lightAt;
+  // Whose texture it draws with, when not its own (a grown tree: its
+  // species', "tree_oak", ModelLibrary::trees()).
+  std::string texture;
+  // A generated tree's leaves (world/trees.h): the cells drawn, and every leaf
+  // cell's centre (what shades), in units; the species' index (treeSpecies()).
+  std::vector<ModelLeaf> leaves;
+  std::vector<std::array<int, 3>> leafCells;
+  int leafSpecies = -1;
 };
 
 // Reads a .bbmodel's text. dir: where its textures' relative paths start.
@@ -114,12 +137,15 @@ class ModelLibrary {
   void load(const std::filesystem::path& dir);
   const Model* find(std::string_view name) const;
   const std::map<std::string, Model, std::less<>>& all() const { return models_; }
+  // The tree species' textures (their bark, textures/terrain/<bark>.png), as
+  // models with no cubes named tree_<species>: grown trees draw with them.
+  const std::map<std::string, Model, std::less<>>& trees() const { return trees_; }
   const std::vector<std::string>& errors() const { return errors_; }
   // Changes with every load.
   uint64_t generation() const { return generation_; }
 
  private:
-  std::map<std::string, Model, std::less<>> models_;
+  std::map<std::string, Model, std::less<>> models_, trees_;
   std::vector<std::string> errors_;
   uint64_t generation_ = 0;
 };
@@ -141,6 +167,9 @@ struct PlacedModel {
   std::array<int, 3> origin{};
   std::vector<ModelCube> cubes;
   std::vector<ModelBox> bounds;
+  // A tree's leaf cells drawn and all of them, turned and placed: centres in world texels.
+  std::vector<ModelLeaf> leaves;
+  std::vector<std::array<int, 3>> leafCells;
 };
 inline constexpr int kModelCentre = 10;  // the middle Grid column, at the floor
 
@@ -150,16 +179,34 @@ PlacedModel placeModel(const Model& model, const std::array<int, 3>& origin, int
 
 // The world's model rows ([name, x, y, z, yaw], [name, x, y, z, 0, wall],
 // Grid cell n last when not the middle) placed with the library's models.
+// A tree row (tree_<species>#<seed>@<age>, world/trees.h) is grown there,
+// in its block's middle column, round what is there: a block's solid at a
+// cell's centre, or another model's cube in the cell (not another tree's:
+// crowns mingle). Its answers are kept; a rebuild grows a tree again only
+// when one of them changed (an edit beside it).
 struct ModelPlacements {
   std::vector<PlacedModel> placed;
   std::vector<std::string> missing;  // names the library hasn't (yet): skipped
   uint64_t revision = 0;             // changes with every rebuild
 
   void rebuild(World& world, const ModelLibrary& library);
+  // How many trees the last rebuild grew (the rest were kept).
+  int treesGrown() const { return treesGrown_; }
   // The lights the placed models give (their lightSource cubes).
   std::vector<Light> lights() const;
   // Every placed cube but the lights, in world texels: what the box light sees.
   std::vector<ModelBox> boxes() const;
+
+ private:
+  struct GrownEntry {
+    std::string name;
+    std::array<int, 3> origin{};
+    int yaw = 0;
+    std::unique_ptr<Model> model;
+    std::vector<std::pair<std::array<int, 3>, bool>> answers;  // every cell the growth asked about
+  };
+  std::vector<GrownEntry> grown_;
+  int treesGrown_ = 0;
 };
 
 }  // namespace bxbe
