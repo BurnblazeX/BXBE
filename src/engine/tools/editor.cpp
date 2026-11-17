@@ -8,6 +8,7 @@
 #include "engine/console.h"
 #include "engine/devui.h"
 #include "engine/log.h"
+#include "engine/tools/overlay.h"
 #include "engine/world/ground.h"
 #include "engine/world/grid.h"
 #include "engine/world/materials.h"
@@ -711,22 +712,7 @@ void Editor::drawUi() {
   SDL_GetWindowSize(host_.window, &ww, &wh);
   const auto [w, h] = host_.targetSize();
   const Mat4 vp = fly.viewProjection(h ? static_cast<double>(w) / h : 1.0);
-  constexpr float kNear = 0.05f;
-  std::vector<std::array<float, 4>> lines;
-  for (const auto& [p, q] : segs) {
-    auto a = vp.apply(p.x, p.y, p.z), b = vp.apply(q.x, q.y, q.z);
-    if (a[3] < kNear && b[3] < kNear) continue;  // behind the camera
-    // Cut at the near plane.
-    if (a[3] < kNear || b[3] < kNear) {
-      const float t = (kNear - a[3]) / (b[3] - a[3]);
-      std::array<float, 4> m{};
-      for (int i = 0; i < 4; ++i) m[i] = a[i] + (b[i] - a[i]) * t;
-      (a[3] < kNear ? a : b) = m;
-    }
-    lines.push_back({(a[0] / a[3] * 0.5f + 0.5f) * ww, (a[1] / a[3] * 0.5f + 0.5f) * wh, (b[0] / b[3] * 0.5f + 0.5f) * ww,
-                     (b[1] / b[3] * 0.5f + 0.5f) * wh});
-  }
-  devui.drawOverlayLines(lines, colour);
+  devui.drawOverlayLines(projectLines(vp, segs, static_cast<float>(ww), static_cast<float>(wh)), colour);
   if (!label.empty()) {
     devui.drawOverlayText(static_cast<float>(pointer_.first * ww) + 18, static_cast<float>(pointer_.second * wh) + 18, label);
   }

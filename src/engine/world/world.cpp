@@ -105,6 +105,18 @@ bool World::eraseBlock(int x, int y, int z) {
   return blocks_.erase(x, y, z);
 }
 
+std::vector<std::pair<Cell, EntityId>> World::occupants() const {
+  std::vector<std::pair<Cell, EntityId>> out;
+  out.reserve(occupants_.size());
+  constexpr int64_t kMask = (int64_t{1} << 21) - 1, kBias = 1 << 20;
+  for (const auto& [key, id] : occupants_) {
+    out.push_back({Cell{static_cast<int>((key >> 42) - kBias), static_cast<int>((key & kMask) - kBias),
+                        static_cast<int>(((key >> 21) & kMask) - kBias)},
+                   id});
+  }
+  return out;
+}
+
 EntityId World::occupant(int x, int y, int z) const {
   auto it = occupants_.find(cellKey(x, y, z));
   return it == occupants_.end() ? 0 : it->second;

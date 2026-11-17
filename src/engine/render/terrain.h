@@ -168,6 +168,7 @@ class TerrainPass {
   void uploadArt();
   void uploadSprites();
   void sortBlend();
+  void sortModelBlend();  // the translucent model faces, farthest first, into their buffer
   void writeImages();
   // terrain_smoke.cpp
   bool createSmoke();
@@ -227,6 +228,7 @@ class TerrainPass {
   std::array<uint64_t, 8> smokeSlotRevision_{};
   std::array<std::array<float, 6>, 8> smokeBounds_{};  // each slot's tight bounds, min then max
   uint64_t smokeListRevision_ = 0, smokeWalkedRevision_ = 0;
+  bool smokeListLifted_ = false;  // the list drew the pressed cubes: a roof was lifted
   // Interiors: the lift mask (set 0, binding 7) and the faces lifted blocks hide.
   InteriorFrame interior_;
   VkBuffer liftBuffer_ = VK_NULL_HANDLE;
@@ -256,8 +258,12 @@ class TerrainPass {
   ImageArray modelAtlas_;
   VkBuffer modelQuads_ = VK_NULL_HANDLE;
   VmaAllocation modelQuadsMemory_ = VK_NULL_HANDLE;
-  uint32_t modelQuadCount_ = 0;
-  VkPipeline modelPipeline_ = VK_NULL_HANDLE;
+  uint32_t modelQuadCount_ = 0;  // all faces: the solid ones, then the translucent
+  uint32_t modelSolidCount_ = 0;
+  std::vector<int32_t> modelBlendQuads_;  // the translucent faces (16 ints each), as built
+  std::vector<std::array<float, 3>> modelBlendCentres_;  // and their centres, metres
+  Vec3 modelSortedFor_{0, 0, 0};
+  VkPipeline modelPipeline_ = VK_NULL_HANDLE, modelBlendPipeline_ = VK_NULL_HANDLE;
   std::vector<ModelBox> modelBoxes_;
   // The last box light build, kept so an edit updates it rather than building
   // it all again (updateBoxLight): the world, revision and model boxes it was of.

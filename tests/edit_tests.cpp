@@ -3,6 +3,7 @@
 
 #include <filesystem>
 
+#include "engine/tools/debug_views.h"
 #include "engine/world/edit.h"
 #include "engine/world/materials.h"
 
@@ -153,4 +154,23 @@ TEST_CASE("a model's states are its category_name_state files") {
   CHECK(nextModelState(lib, "decor_torch") == "decor_torch_lit");
   CHECK(nextModelState(lib, "decor_torch_lit") == "decor_torch");
   CHECK(nextModelState(lib, "decor_chair") == "decor_chair");
+}
+
+TEST_CASE("the debug views merge cells and boxes that touch") {
+  // A 3 x 2 x 1 block of cells and one apart: two boxes.
+  std::vector<std::array<int, 3>> cells;
+  for (int x = 0; x < 3; ++x) {
+    for (int z = 0; z < 2; ++z) cells.push_back({x, 0, z});
+  }
+  cells.push_back({10, 5, 10});
+  const auto boxes = DebugViews::mergeCells(cells);
+  REQUIRE(boxes.size() == 2);
+  CHECK(boxes[0] == std::array<int, 6>{0, 0, 0, 3, 1, 2});
+  CHECK(boxes[1] == std::array<int, 6>{10, 5, 10, 11, 6, 11});
+
+  // Two boxes face to face become one; a third, offset, stays.
+  const auto merged = DebugViews::mergeBoxes({{Vec3{0, 0, 0}, Vec3{1, 1, 1}}, {Vec3{1, 0, 0}, Vec3{2, 1, 1}},
+                                              {Vec3{0, 1, 0.5}, Vec3{1, 2, 1}}});
+  REQUIRE(merged.size() == 2);
+  CHECK(merged[0].second.x == doctest::Approx(2));
 }

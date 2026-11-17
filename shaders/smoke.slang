@@ -18,6 +18,8 @@
 #include "smokecommon.slang"
 #include "interiorcommon.slang"
 [[vk::binding(3, 1)]] StructuredBuffer<float4> smokeLight;
+// The room's mean light under a lifted roof (terrain.slang's, boxlight.slang's room meter).
+[[vk::binding(8, 0)]] StructuredBuffer<uint> roomMeter;
 
 struct Params {
   float4 row0, row1, row2, row3;  // the view-projection, by row
@@ -122,5 +124,12 @@ float4 fsMain(VertexOut in) : SV_Target {
                    in.scattered * sunL * (1.0 + thin) +
                    in.iso * skyL * (0.8 + 0.2 * in.normal.y) * (1.0 + thin * 0.25) +
                    in.lamp / kPi * (1.0 + thin * 0.25);
-  return float4(c * in.colour * outsideShade(in.world, params.debug.yzw, params.light.w), 1.0);
+  // Inside a room whose roof is lifted, the room's light as well: the walks
+  // see no sky in there, and a cloud filling the room would show black.
+  float3 room = float3(0.0, 0.0, 0.0);
+  if (params.light.w > 0.0) {
+    room = float3(asfloat(roomMeter[4]), asfloat(roomMeter[5]), asfloat(roomMeter[6])) / kPi *
+           insideAt(in.world, params.debug.yzw) * (1.0 + thin * 0.25);
+  }
+  return float4((c + room) * in.colour * outsideShade(in.world, params.debug.yzw, params.light.w), 1.0);
 }

@@ -95,8 +95,9 @@ inline int cellBit(int n, int i, int j, int k) { return i + n * (j + n * k); }
 // beside them: a slope's (packed local cells). A block with glass has n^3
 // entries in tints from glassAt[block] (0: none): a glass cell's tint, linear
 // rgb a byte each, with kGlassFlag set; 0 for any other cell. tints[0] is
-// unused. A model cell is in the glass mask too, its entry what it lets
-// through along x, y and z a byte each, with kModelFlag set.
+// unused. A model cell is in the glass mask too, its entry (packModelCell)
+// what it lets through along x, y and z and the box its cubes take in it,
+// with kModelFlag set.
 inline constexpr uint32_t kGlassFlag = 1u << 24;
 inline constexpr uint32_t kModelFlag = 1u << 25;
 struct BoxMasks {
@@ -118,7 +119,15 @@ Vec3 boxTint(const BoxRegion& region, const BoxMasks& masks, int x, int y, int z
 // Local cell (x, y, z): 0 air, 1 solid, 2 glass, 3 a model cell. Off the region is air.
 int boxKind(const BoxRegion& region, const BoxMasks& masks, int x, int y, int z);
 // What model cell (x, y, z) lets through along dir (unit).
-double boxModelPass(const BoxRegion& region, const BoxMasks& masks, int x, int y, int z, const Vec3& dir);
+// A model cell's entry: what it lets through along x, y, z (6 bits each, of
+// 63, bits 0-17), and the box its cubes take in it in quarters of the cell,
+// the low corner 0-3 (bits 18-23) and the high one less one (bits 26-31).
+uint32_t packModelCell(const Vec3& pass, const std::array<int, 3>& lo, const std::array<int, 3>& hi);
+// What a ray along dir lets through model cell (x, y, z): its pass along dir,
+// or all of it (1) when the ray's way through the cell, from `in` to `out`
+// (0..1 across the cell), misses the box its cubes take. No way given: the pass.
+double boxModelPass(const BoxRegion& region, const BoxMasks& masks, int x, int y, int z, const Vec3& dir,
+                    const Vec3* in = nullptr, const Vec3* out = nullptr);
 // The model cells of these cubes (world texels) put into the masks.
 // only: if given, only cells in the blocks it accepts (local block coordinates) are written.
 void addModelCells(const BoxRegion& region, BoxMasks& masks, const std::vector<ModelBox>& models,

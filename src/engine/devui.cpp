@@ -597,8 +597,8 @@ void DevUi::dropIconTexture() {
   icons_ = nullptr;
 }
 
-void DevUi::drawOverlayLines(const std::vector<std::array<float, 4>>& segments, uint32_t rgb) {
-  ImDrawList* dl = ImGui::GetForegroundDrawList();
+void DevUi::drawOverlayLines(const std::vector<std::array<float, 4>>& segments, uint32_t rgb, bool behindUi) {
+  ImDrawList* dl = behindUi ? ImGui::GetBackgroundDrawList() : ImGui::GetForegroundDrawList();
   const ImU32 colour = IM_COL32((rgb >> 16) & 0xFF, (rgb >> 8) & 0xFF, rgb & 0xFF, 230);
   const float width = 1.5f * ImGui::GetStyle().FontScaleDpi;
   for (const auto& s : segments) dl->AddLine(ImVec2(s[0], s[1]), ImVec2(s[2], s[3]), colour, width);

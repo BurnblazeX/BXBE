@@ -67,6 +67,9 @@ for (const f of readdirSync(join(web, 'levels')).filter(f => f.endsWith('.bxz'))
   const name = f.replace('.bxz', '');
   // levels/ is BXBE's own now (its editor builds them): only missing zones are copied.
   if (!existsSync(join(levels, f))) copyFileSync(join(web, 'levels', f), join(levels, f));
+  // The tests' copy, as WebBXB saved it.
+  mkdirSync(join(golden, 'levels'), { recursive: true });
+  copyFileSync(join(web, 'levels', f), join(golden, 'levels', f));
   const level = await zone.decodeZone(new Uint8Array(readFileSync(join(web, 'levels', f))));
   const raw = zone.packZone(level);
   writeFileSync(join(golden, `${name}.raw`), raw);

@@ -16,13 +16,19 @@
 namespace bxbe {
 namespace {
 
-constexpr float kWidth = 240;  // the panel's, at a display scale of 1
+constexpr float kSwatch = 56;  // a material swatch's side near this, at a display scale of 1
+constexpr int kSwatches = 3;   // across
 
 }  // namespace
 
 SidePanel::SidePanel(Host& host, Editor& editor, const Cvar& phone) : host_(host), editor_(editor), phone_(phone) {
   addCommands(host.console);
   CvarRegistry& cvars = host.cvars;
+  addDebugSection("Views", [&cvars] {
+    cvarControl(cvars, "debug_path", "path");
+    cvarControl(cvars, "debug_hitboxes", "hitboxes");
+    cvarControl(cvars, "debug_occupancy", "occupancy");
+  });
   addDebugSection("View", [&cvars] {
     cvarControl(cvars, "tier");
     cvarControl(cvars, "render_scale", "render scale", true);
@@ -88,7 +94,7 @@ void SidePanel::show(Tab tab) {
   open_ = true;
   tab_ = tab;
   selectTab_ = true;
-  if (tab == Tab::Editor && !editor_.on()) editor_.set(true);
+  if (editor_.on() != (tab == Tab::Editor)) editor_.set(tab == Tab::Editor);
   editorWasOn_ = editor_.on();
 }
 
@@ -137,7 +143,7 @@ void SidePanel::draw(const std::function<void()>& editorTab) {
   if (phone && open_ && tab_ == Tab::Editor) close();  // the editor isn't a phone's
   const ImGuiViewport* vp = ImGui::GetMainViewport();
   const float scale = ImGui::GetStyle().FontScaleDpi;
-  const float width = std::round(kWidth * scale);
+  const float width = panelWidth();
 
   if (open_) {
     ImGui::SetNextWindowPos(vp->WorkPos);
@@ -156,7 +162,7 @@ void SidePanel::draw(const std::function<void()>& editorTab) {
           if (!ImGui::BeginTabItem(label, nullptr, f)) return;
           if (!selectTab_ && tab_ != tab) {  // the user chose it
             tab_ = tab;
-            if (tab == Tab::Editor && !editor_.on()) editor_.set(true);
+            if (editor_.on() != (tab == Tab::Editor)) editor_.set(tab == Tab::Editor);
             editorWasOn_ = editor_.on();
           }
           body();
@@ -215,6 +221,18 @@ void SidePanel::addCommands(Console& console) {
                        }
                        out.print(!open_ ? "closed" : tab_ == Tab::Editor ? "editor" : "debug");
                      });
+}
+
+float materialSwatch() {
+  const float art = 24;  // kTextureTexels
+  return art * std::max(1.0f, std::round(kSwatch * ImGui::GetStyle().FontScaleDpi / art));
+}
+
+float panelWidth() {
+  // The window's padding, the grid's border and padding, the swatches and the gaps between, its scrollbar.
+  const ImGuiStyle& st = ImGui::GetStyle();
+  return std::ceil(kSwatches * materialSwatch() + (kSwatches - 1) * st.ItemSpacing.x + st.ScrollbarSize +
+                   4 * st.WindowPadding.x + 2 * st.ChildBorderSize);
 }
 
 // --- Cvars as controls ---

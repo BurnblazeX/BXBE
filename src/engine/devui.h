@@ -62,7 +62,8 @@ class DevUi {
   ImTextureData* iconSheet() const { return icons_; }
   // Over everything, in the window's coordinates: line segments (x0, y0, x1,
   // y1) in a colour (0xRRGGBB), and a label (the editor's cursor and drag size).
-  void drawOverlayLines(const std::vector<std::array<float, 4>>& segments, uint32_t rgb);
+  // behindUi: under ImGui's windows (the debug views), else over everything.
+  void drawOverlayLines(const std::vector<std::array<float, 4>>& segments, uint32_t rgb, bool behindUi = false);
   void drawOverlayText(float x, float y, const std::string& text);
   // Phones: Q, E, Cast and the console key as buttons, bottom left.
   // Returns the one tapped ('q', 'e', 'c' or '`'), else 0. casting lights Cast.

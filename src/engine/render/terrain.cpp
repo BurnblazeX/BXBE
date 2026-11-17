@@ -394,6 +394,26 @@ void TerrainPass::uploadSprites() {
   writeImages();
 }
 
+void TerrainPass::sortModelBlend() {
+  modelSortedFor_ = frame_.forward;
+  const size_t n = modelBlendCentres_.size();
+  if (!n || !modelQuads_ || modelQuadCount_ != modelSolidCount_ + n) return;
+  const float f[3] = {static_cast<float>(modelSortedFor_.x), static_cast<float>(modelSortedFor_.y),
+                      static_cast<float>(modelSortedFor_.z)};
+  std::vector<uint32_t> order(n);
+  for (uint32_t i = 0; i < n; ++i) order[i] = i;
+  const auto depth = [&](uint32_t i) {
+    const auto& c = modelBlendCentres_[i];
+    return c[0] * f[0] + c[1] * f[1] + c[2] * f[2];
+  };
+  std::sort(order.begin(), order.end(), [&](uint32_t a, uint32_t b) { return depth(a) > depth(b); });
+  VmaAllocationInfo info{};
+  vmaGetAllocationInfo(gpu_->allocator, modelQuadsMemory_, &info);
+  auto* out = static_cast<int32_t*>(info.pMappedData) + static_cast<size_t>(modelSolidCount_) * 16;
+  for (uint32_t i = 0; i < n; ++i) std::memcpy(out + i * 16, &modelBlendQuads_[order[i] * 16], 16 * sizeof(int32_t));
+  vmaFlushAllocation(gpu_->allocator, modelQuadsMemory_, 0, VK_WHOLE_SIZE);
+}
+
 void TerrainPass::sortBlend() {
   if (blendBuffer_) vmaDestroyBuffer(gpu_->allocator, blendBuffer_, blendMemory_);
   blendBuffer_ = VK_NULL_HANDLE;
@@ -428,7 +448,7 @@ bool TerrainPass::buildPipeline(const ShaderLibrary& shaders, const PipelineCach
       {1, 0, VK_FORMAT_R32G32_SFLOAT, offsetof(TerrainVertex, ab)},
       {2, 0, VK_FORMAT_R32_UINT, offsetof(TerrainVertex, packed)},
       {3, 0, VK_FORMAT_R32_UINT, offsetof(TerrainVertex, look)}};
-  enum class Kind { Solid, Blend, Sprite, Marker, Smoke, Model };
+  enum class Kind { Solid, Blend, Sprite, Marker, Smoke, Model, ModelBlend };
   // One of the four: the terrain's solid and cut-out faces, its translucent
   // ones (blended, not writing depth), the sprites (no vertex buffer, both
   // sides), the hover border (no vertex buffer, both sides, blended).
@@ -463,12 +483,13 @@ bool TerrainPass::buildPipeline(const ShaderLibrary& shaders, const PipelineCach
     multisample.rasterizationSamples = VK_SAMPLE_COUNT_1_BIT;
     VkPipelineDepthStencilStateCreateInfo depth{VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO};
     depth.depthTestEnable = VK_TRUE;
-    depth.depthWriteEnable = kind == Kind::Blend || kind == Kind::Marker ? VK_FALSE : VK_TRUE;
+    const bool blended = kind == Kind::Blend || kind == Kind::Marker || kind == Kind::ModelBlend;
+    depth.depthWriteEnable = blended ? VK_FALSE : VK_TRUE;
     depth.depthCompareOp = VK_COMPARE_OP_GREATER_OR_EQUAL;  // reversed Z
     VkPipelineColorBlendAttachmentState attachment{};
     attachment.colorWriteMask =
         VK_COLOR_COMPONENT_R_BIT | VK_COLOR_COMPONENT_G_BIT | VK_COLOR_COMPONENT_B_BIT | VK_COLOR_COMPONENT_A_BIT;
-    if (kind == Kind::Blend || kind == Kind::Marker) {
+    if (blended) {
       attachment.blendEnable = VK_TRUE;
       attachment.srcColorBlendFactor = VK_BLEND_FACTOR_SRC_ALPHA;
       attachment.dstColorBlendFactor = VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA;
@@ -513,6 +534,7 @@ bool TerrainPass::buildPipeline(const ShaderLibrary& shaders, const PipelineCach
   ok = build("marker.vert", "marker.frag", Kind::Marker, &markerPipeline_) && ok;
   ok = build("smoke.vert", "smoke.frag", Kind::Smoke, &smokePipeline_) && ok;
   ok = build("model.vert", "model.frag", Kind::Model, &modelPipeline_) && ok;
+  ok = build("model.vert", "model.blend", Kind::ModelBlend, &modelBlendPipeline_) && ok;
 
   // The box light's walks, and the smoke cubes' light.
   for (auto [name, slot] : {std::pair{"boxlight.sky", &skyPipeline_}, std::pair{"boxlight.sun", &sunPipeline_},
@@ -638,9 +660,13 @@ void TerrainPass::update() {
   if (interior_.liftableRevision != revealedFor_) buildRevealed();
   // The translucent faces again, farthest first, once the camera has turned.
   const Vec3& f = frame_.forward;
-  if (!blendIndices_.empty() && f.x * sortedFor_.x + f.y * sortedFor_.y + f.z * sortedFor_.z < 0.9999) {
+  const bool terrainTurned = !blendIndices_.empty() && f.x * sortedFor_.x + f.y * sortedFor_.y + f.z * sortedFor_.z < 0.9999;
+  const bool modelsTurned =
+      !modelBlendQuads_.empty() && f.x * modelSortedFor_.x + f.y * modelSortedFor_.y + f.z * modelSortedFor_.z < 0.9999;
+  if (terrainTurned || modelsTurned) {
     vkDeviceWaitIdle(gpu_->device);
-    sortBlend();
+    if (terrainTurned) sortBlend();
+    if (modelsTurned) sortModelBlend();
   }
   // The lights' texture, full size once there's a light (then kept till the world changes).
   if (light_ && lights_ && !lights_->empty() && !lampFull_ && !lampGrowFailed_ && cellCount_) {
@@ -1041,6 +1067,28 @@ void TerrainPass::recordSmokeLight(VkCommandBuffer cmd, bool full) {
                        0, nullptr);
 }
 
+// Whether a model face shows any part-clear texel (alpha 16-239, as the
+// terrain's art sorts: textures.h), in any frame it shows: it's blended.
+static bool translucentFace(const Model& m, const ModelCube& c, const ModelFace& f, int frames) {
+  const auto range = [&](const AxisMap& a) {
+    const int p0 = a.o + a.d * c.min[a.axis], p1 = a.o + a.d * (c.max[a.axis] - 1);
+    return std::array<int, 2>{std::min(p0, p1), std::max(p0, p1)};
+  };
+  const auto [x0, x1] = range(f.u);
+  const auto [y0, y1] = range(f.v);
+  for (int k = 0; k < std::max(frames, 1); ++k) {
+    for (int y = y0; y <= y1; ++y) {
+      const int row = y + k * m.frameHeight;
+      if (row < 0 || row >= m.height) continue;
+      for (int x = std::max(x0, 0); x <= std::min(x1, m.width - 1); ++x) {
+        const uint8_t a = m.rgba[(static_cast<size_t>(row) * m.width + x) * 4 + 3];
+        if (a >= 16 && a <= 239) return true;
+      }
+    }
+  }
+  return false;
+}
+
 // The placed models' faces as quads (shaders/model.slang has the layout),
 // and with `atlas` every library model's texture shelf-packed into one
 // image. The device is idle. With no faces, one quad's room so the binding holds.
@@ -1072,6 +1120,8 @@ void TerrainPass::buildModels(bool atlas) {
     writeImages();
   }
   std::vector<int32_t> quads;
+  modelBlendQuads_.clear();
+  modelBlendCentres_.clear();
   modelBoxes_.clear();
   if (models_) {
     modelBoxes_ = models_->boxes();
@@ -1091,11 +1141,20 @@ void TerrainPass::buildModels(bool atlas) {
                                  c.max[0], c.max[1], c.max[2], (frames & 255) | (m.frameHeight << 8),
                                  f.u.axis, f.u.o, f.u.d, f.v.axis,
                                  f.v.o, f.v.d, at[0], at[1]};
-          quads.insert(quads.end(), q, q + 16);
+          if (translucentFace(m, c, f, frames)) {
+            modelBlendQuads_.insert(modelBlendQuads_.end(), q, q + 16);
+            modelBlendCentres_.push_back({static_cast<float>((c.min[0] + c.max[0]) * 0.5 * kModelTexelMetres),
+                                          static_cast<float>((c.min[1] + c.max[1]) * 0.5 * kModelTexelMetres),
+                                          static_cast<float>((c.min[2] + c.max[2]) * 0.5 * kModelTexelMetres)});
+          } else {
+            quads.insert(quads.end(), q, q + 16);
+          }
         }
       }
     }
   }
+  modelSolidCount_ = static_cast<uint32_t>(quads.size() / 16);
+  quads.insert(quads.end(), modelBlendQuads_.begin(), modelBlendQuads_.end());  // sorted into place below
   modelQuadCount_ = static_cast<uint32_t>(quads.size() / 16);
   if (quads.empty()) quads.assign(16, 0);
   if (modelQuads_) vmaDestroyBuffer(gpu_->allocator, modelQuads_, modelQuadsMemory_);
@@ -1114,6 +1173,7 @@ void TerrainPass::buildModels(bool atlas) {
   w.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
   w.pBufferInfo = &info;
   vkUpdateDescriptorSets(gpu_->device, 1, &w, 0, nullptr);
+  sortModelBlend();
 }
 
 // The lights' texture, laid out as light_ (full) or a texel (until there's a
@@ -1453,10 +1513,10 @@ void TerrainPass::record(VkCommandBuffer cmd, VkExtent2D extent) {
       vkCmdBindVertexBuffers(cmd, 0, 1, &vertices_, &offset);
     }
     // ... and the placed models.
-    if (modelPipeline_ && modelQuadCount_) {
+    if (modelPipeline_ && modelSolidCount_) {
       vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, modelPipeline_);
       vkCmdPushConstants(cmd, layout_, kStages, 0, sizeof(push), &push);
-      vkCmdDraw(cmd, 6 * modelQuadCount_, 1, 0, 0);
+      vkCmdDraw(cmd, 6 * modelSolidCount_, 1, 0, 0);
     }
     // 2. The sprites, each its own card.
     if (spritePipeline_ && !frame_.sprites.empty()) {
@@ -1507,6 +1567,12 @@ void TerrainPass::record(VkCommandBuffer cmd, VkExtent2D extent) {
       vkCmdPushConstants(cmd, layout_, kStages, 0, sizeof(push), &push);
       vkCmdBindIndexBuffer(cmd, blendBuffer_, 0, VK_INDEX_TYPE_UINT32);
       vkCmdDrawIndexed(cmd, blendCount_, 1, 0, 0, 0);
+    }
+    // ... and the models' translucent faces, farthest first (after the solid quads in their buffer).
+    if (modelBlendPipeline_ && modelQuadCount_ > modelSolidCount_) {
+      vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, modelBlendPipeline_);
+      vkCmdPushConstants(cmd, layout_, kStages, 0, sizeof(push), &push);
+      vkCmdDraw(cmd, 6 * (modelQuadCount_ - modelSolidCount_), 1, 6 * modelSolidCount_, 0);
     }
   }
   vkCmdEndRenderPass(cmd);
@@ -1591,7 +1657,7 @@ void TerrainPass::destroy() {
   destroyLift();
   for (VkPipeline* p : {&pipeline_, &opaquePipeline_, &blendPipeline_, &spritePipeline_, &markerPipeline_, &smokePipeline_, &skyPipeline_,
                         &sunPipeline_, &composePipeline_, &smokeLightPipeline_, &roomPipeline_, &roomEasePipeline_,
-                        &lampPipeline_, &cardPipeline_, &modelPipeline_}) {
+                        &lampPipeline_, &cardPipeline_, &modelPipeline_, &modelBlendPipeline_}) {
     if (*p) vkDestroyPipeline(dev, *p, nullptr);
     *p = VK_NULL_HANDLE;
   }

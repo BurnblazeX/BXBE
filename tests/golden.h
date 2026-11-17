@@ -15,7 +15,9 @@
 namespace golden {
 
 inline std::filesystem::path dir() { return std::filesystem::path(BXBE_SOURCE_DIR) / "tests" / "golden"; }
-inline std::filesystem::path levels() { return std::filesystem::path(BXBE_SOURCE_DIR) / "levels"; }
+// WebBXB's zones as it saved them (make_golden copies them): the shipped
+// levels/ are BXBE's own and get edited.
+inline std::filesystem::path levels() { return dir() / "levels"; }
 
 inline std::vector<uint8_t> bytes(const std::filesystem::path& file) {
   std::ifstream in(file, std::ios::binary);

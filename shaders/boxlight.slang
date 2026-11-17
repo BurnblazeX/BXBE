@@ -110,6 +110,31 @@ uint glassOf(int3 c) {
   return (v & (kGlassFlag | kModelFlag)) != 0u ? v : 0u;
 }
 
+// What a ray along dir lets through model cell p (boxlight.cpp boxModelPass):
+// its pass along dir, or all of it where its way through the cell, entering
+// at t0 and leaving at t1 (from c's centre), misses the box its cubes take.
+float modelPass(uint v, int3 c, int3 p, float3 dir, float t0, float t1) {
+  const float3 a = float3(c) + dir * t0 - float3(p) + 0.5, b = float3(c) + dir * t1 - float3(p) + 0.5;
+  const float3 lo = float3(uint3(v >> 18, v >> 20, v >> 22) & 3u) / 4.0;
+  const float3 hi = float3((uint3(v >> 26, v >> 28, v >> 30) & 3u) + 1u) / 4.0;
+  float s0 = 0.0, s1 = 1.0;
+  for (int k = 0; k < 3; ++k) {
+    const float d = b[k] - a[k];
+    if (abs(d) < 1e-6) {
+      if (a[k] <= lo[k] || a[k] >= hi[k]) return 1.0;
+      continue;
+    }
+    float e0 = (lo[k] - a[k]) / d, e1 = (hi[k] - a[k]) / d;
+    if (e0 > e1) { const float m = e0; e0 = e1; e1 = m; }
+    s0 = max(s0, e0);
+    s1 = min(s1, e1);
+  }
+  if (s0 >= s1) return 1.0;  // past the cubes
+  const float3 pass = float3(uint3(v, v >> 6, v >> 12) & 63u) / 63.0;
+  const float3 ad = abs(dir);
+  return dot(ad, pass) / max(ad.x + ad.y + ad.z, 1e-9);
+}
+
 float3 unpackTint(uint v) { return float3(float(v & 255u), float((v >> 8) & 255u), float((v >> 16) & 255u)) / 255.0; }
 
 // Cell c's texel, in every brick that holds it: its block's, and the
@@ -159,8 +184,6 @@ float3 walk(int3 c, float3 dir, float maxT) {
   uint g = glassy ? glassOf(c) : 0u;
   if ((g & kModelFlag) != 0u) g = 0u;
   bool inGlass = g != 0u;
-  const float3 ad = abs(dir);
-  const float adSum = max(ad.x + ad.y + ad.z, 1e-9);
   float3 light = inGlass ? unpackTint(g) : float3(1.0, 1.0, 1.0);
   const int3 s = int3(stepOf(dir.x), stepOf(dir.y), stepOf(dir.z));
   const float3 td = float3(deltaOf(dir.x), deltaOf(dir.y), deltaOf(dir.z));
@@ -202,7 +225,7 @@ float3 walk(int3 c, float3 dir, float maxT) {
     if (glassy) {
       g = glassOf(p);
       if ((g & kModelFlag) != 0u) {
-        light *= dot(ad, unpackTint(g)) / adSum;
+        light *= modelPass(g, c, p, dir, t, min(tm.x, min(tm.y, tm.z)));
         g = 0u;
       } else if (g != 0u && !inGlass) {
         light *= unpackTint(g);

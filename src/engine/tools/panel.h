@@ -2,10 +2,10 @@
 
 // --- The side panel: the Editor and Debug tabs, down the left edge ---
 //
-// F1 opens it on the Editor tab (the editor on), F2 on the Debug tab; the
-// key of the tab showing closes it. With it open, the tabs at its top switch:
-// the Editor tab turns the editor on, the Debug tab leaves it as it is, and
-// closing the panel turns it off. `panel [editor|debug|off]` does the same
+// F1 opens it on the Editor tab (the editor on), F2 on the Debug tab (the
+// game's own controls); the key of the tab showing closes it. With it open,
+// the tabs at its top switch, the editor on with its tab and off with the
+// other; closing the panel turns it off. `panel [editor|debug|off]` does the same
 // from the console.
 //
 // The Debug tab's sections: the engine's (view, light, profiling, assets)
@@ -78,6 +78,12 @@ class SidePanel {
 // its choices, under its name; its help on hover. True when changed.
 // onRelease: a slider sets it when let go, not while dragged (render_scale
 // rebuilds the targets).
+// The Editor tab's material swatch, a side: a whole multiple of the art's
+// 24 texels (crisp), near 56 pixels a display scale.
+float materialSwatch();
+// The panel's width: three swatches across its bordered, scrolling grid, exactly.
+float panelWidth();
+
 bool cvarControl(CvarRegistry& cvars, const char* name, const char* label = nullptr, bool onRelease = false);
 
 }  // namespace bxbe

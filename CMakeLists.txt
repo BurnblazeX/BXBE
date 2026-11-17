@@ -100,6 +100,8 @@ add_library(bxbe_engine STATIC
   src/engine/render/icons.cpp
   src/engine/models.cpp
   src/engine/tools/editor.cpp
+  src/engine/tools/overlay.cpp
+  src/engine/tools/debug_views.cpp
   src/engine/tools/editor_panel.cpp
   src/engine/tools/panel.cpp
   src/engine/tools/panel_icons.cpp

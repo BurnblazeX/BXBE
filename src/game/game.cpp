@@ -40,7 +40,8 @@ Game::Game(Host& host)
       models_(host.assetsDir, world_, torches_.lights, host.renderer, host.console, pick_),
       editor_(host, world_, models_, rig_),
       icons_(host.assetsDir),
-      panel_(host, editor_, touchButtons_) {
+      panel_(host, editor_, touchButtons_),
+      views_(host.cvars, world_, models_.placements()) {
   Console& console = host.console;
   addDebugSections();
   // The world: empty until a zone loads (load dev_level).
@@ -178,6 +179,16 @@ void Game::handleEvent(const SDL_Event& e) {
 
 void Game::drawUi() {
   DevUi& devui = host_.devui;
+  if (views_.any()) {  // under the panel and the editor's cursor
+    int ww = 0, wh = 0;
+    SDL_GetWindowSize(host_.window, &ww, &wh);
+    const auto [w, h] = host_.targetSize();
+    const double aspect = h ? static_cast<double>(w) / h : 1.0;
+    const Mat4 vp = editor_.on() ? editor_.fly.viewProjection(aspect) : rig_.viewProjection(aspect);
+    const Character* shown[] = {&player_.character};
+    views_.draw(devui, vp, static_cast<float>(ww), static_cast<float>(wh),
+                std::span<const Character* const>(shown, player_.present ? 1 : 0));
+  }
   panel_.draw([this] { editor_.drawPanel(icons_, art_.terrain(), art_.terrainGeneration()); });
   editor_.drawUi();
   if (touchButtons_.getBool()) {

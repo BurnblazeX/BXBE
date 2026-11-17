@@ -247,10 +247,21 @@ TEST_CASE("model cubes shade the light by the share of each cell they cover") {
   CHECK(boxModelPass(b.region, b.masks, seat[0], seat[1], seat[2], Vec3{1, 0, 0}) == doctest::Approx(0.5).epsilon(0.01));
   CHECK(sun(local(0, 3, 0), down) == Vec3{});
   CHECK(sun(local(-2, 3, 0), down) == Vec3{1, 1, 1});
-  // A low sun crosses two seat cells, each passing half along x and none along y, weighted.
+  // A low sun crosses two seat cells: through the first at the seat's height,
+  // passing half along x and none along y, weighted; over the seat (texels
+  // 17..19) in the second, which lets it all through.
   const Vec3 low = Vec3{-1, 0.2, 0}.normalized();
   const double each = std::abs(low.x) * 0.5 / (std::abs(low.x) + low.y);
-  CHECK(sun(local(1, 4, 0), low).x == doctest::Approx(each * each).epsilon(0.02));
+  CHECK(sun(local(1, 4, 0), low).x == doctest::Approx(each).epsilon(0.02));
+  // A ray low along the floor beside a thin cube (a carpet, texel 12..13 in
+  // its cell) passes over it: no dimming from the cells it crosses.
+  {
+    const std::vector<ModelBox> carpet{{{-36, 12, -12}, {36, 13, 12}}};
+    const BoxLightBuild c = buildBoxLight(w, 6, nullptr, &carpet);
+    const auto at = std::array<int, 3>{6 - c.region.box0[0], 3 - c.region.box0[1], 0 - c.region.box0[2]};
+    const Vec3 flat = Vec3{-1, 0.05, 0}.normalized();
+    CHECK(boxSun(c.region, c.masks, c.cells.top, at, flat).x == doctest::Approx(1));
+  }
   // A cell filled whole is solid; a plane casts nothing.
   CHECK(kind(local(2, 3, 2)) == 1);
   CHECK(kind(local(-2, 3, 0)) == 0);

@@ -1,4 +1,5 @@
 // --- The chunk store, exits, the grids and zones in the world (chunks, exits, region, zone tests) ---
+#include <algorithm>
 #include <doctest/doctest.h>
 
 #include "engine/world/world.h"
@@ -152,4 +153,16 @@ TEST_CASE("zones are found by name: saved first, then shipped") {
   CHECK(findLevel(paths, "dev_level") == dir / "dev_level.bxz");
   CHECK(readLevelFile(findLevel(paths, "dev_level")).name == "test_b");
   std::filesystem::remove_all(dir);
+}
+
+TEST_CASE("the world lists who holds which cell") {
+  World world;
+  world.setOccupant(3, -2, -7, 5);
+  world.setOccupant(-4, 0, 9, 6);
+  auto held = world.occupants();
+  std::sort(held.begin(), held.end(), [](const auto& a, const auto& b) { return a.second < b.second; });
+  REQUIRE(held.size() == 2);
+  CHECK(held[0].first == Cell{3, -2, -7});
+  CHECK(held[0].second == 5u);
+  CHECK(held[1].first == Cell{-4, 0, 9});
 }

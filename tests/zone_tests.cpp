@@ -67,8 +67,9 @@ TEST_CASE("a zone loaded into the world saves back as WebBXB saves it") {
     CAPTURE(name);
     const std::string resave = std::string(name) + ".resave.raw";
     const auto expected = golden::bytes(golden::dir() / (golden::exists(resave) ? resave : std::string(name) + ".raw"));
+    // WebBXB's own copy: the shipped levels/ are edited in BXBE.
     World world;
-    world.load(decodeZone(golden::bytes(golden::levels() / (std::string(name) + ".bxz"))));
+    world.load(unpackZone(golden::bytes(golden::dir() / (std::string(name) + ".raw"))));
     const auto saved = packZone(world.save());
     CHECK(saved == expected);
     // Saved again, nothing moves.

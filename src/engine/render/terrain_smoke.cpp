@@ -162,17 +162,21 @@ void TerrainPass::recordSmokeUploads(VkCommandBuffer cmd) {
   }
   // The cubes to draw: each cloud's open to air, then (while it rolls out)
   // the pressed and the inside, shown until enclosed, and any kept seen
-  // while covered; then those shrinking out.
+  // while covered; then those shrinking out. Under a lifted roof the pressed
+  // ones stay: a cloud filling the room meets the roof, and with it lifted
+  // they're the cloud's top.
   const uint64_t listRevision = smoke_ ? smoke_->revision() : 0;
-  if (listRevision != smokeListRevision_) {
+  const bool lifted = interior_.active;
+  if (listRevision != smokeListRevision_ || lifted != smokeListLifted_) {
     smokeListRevision_ = listRevision;
+    smokeListLifted_ = lifted;
     std::vector<float> list;
-    const auto put = [&](const SmokeCube& q, const SmokeCloud& c, uint32_t k, double died) {
+    const auto put = [&](const SmokeCube& q, const SmokeCloud& c, uint32_t k, double died, bool open = false) {
       const double far = std::max(c.gMax, 1e-6);
       const float row[kCubeFloats] = {static_cast<float>(q.centre.x), static_cast<float>(q.centre.y),
                                       static_cast<float>(q.centre.z), static_cast<float>(k),
                                       static_cast<float>(std::min(q.travel / far, 1.0)),
-                                      q.enclosed == kNever ? 1e9f : static_cast<float>(q.enclosed / far),
+                                      q.enclosed == kNever || open ? 1e9f : static_cast<float>(q.enclosed / far),
                                       static_cast<float>(q.born), static_cast<float>(died),
                                       static_cast<float>(q.coveredUntil), 0, 0, 0};
       list.insert(list.end(), row, row + kCubeFloats);
@@ -182,8 +186,9 @@ void TerrainPass::recordSmokeUploads(VkCommandBuffer cmd) {
         if (!slots[k].cloud) continue;
         for (const SmokeCube& q : slots[k].cloud->cubes) {
           const int kind = q.air ? 0 : q.against ? 1 : 2;
-          if (kind != pass || (pass > 0 && slots[k].compact && q.coveredUntil == 0)) continue;
-          put(q, *slots[k].cloud, k, 1e6);
+          const bool hidden = slots[k].compact && q.coveredUntil == 0 && !(pass == 1 && lifted);
+          if (kind != pass || (pass > 0 && hidden)) continue;
+          put(q, *slots[k].cloud, k, 1e6, pass == 1 && lifted);  // never enclosed: the roof's gone
         }
       }
     }

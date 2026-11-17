@@ -109,6 +109,8 @@ class World {
   void setOccupant(int x, int y, int z, EntityId id);  // 0 clears it
   // Off a cell, only if it's the occupant there.
   void vacate(int x, int y, int z, EntityId id);
+  // Every held cell and who holds it (the occupancy view).
+  std::vector<std::pair<Cell, EntityId>> occupants() const;
 
   // The Grid cells placed models take; empty until models are placed (B3).
   GridSolids solids;

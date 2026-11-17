@@ -38,6 +38,7 @@
 #include "engine/models.h"
 #include "engine/tools/panel.h"
 #include "engine/tools/panel_icons.h"
+#include "engine/tools/debug_views.h"
 #include "game/player.h"
 #include "game/spells.h"
 #include "game/torches.h"
@@ -96,6 +97,7 @@ class Game {
   Editor editor_;
   PanelIcons icons_;
   SidePanel panel_;
+  DebugViews views_;
 };
 
 }  // namespace bxbe

@@ -82,8 +82,10 @@ float3 texelCentre(float3 p, float3 n) {
   return lerp(across, onPlane, a);
 }
 
-[shader("fragment")]
-float4 fsMain(VertexOut in) : SV_Target {
+// The face lit, its texel's alpha in a. Faces with translucent texels are
+// drawn by fsBlend (alpha blended, farthest first), the rest by fsMain
+// (a texel under half alpha discarded).
+float4 shadeModel(VertexOut in) {
   const int dir = in.q0.w & 7;
   const float3 n = normalOf(dir);
   const int3 m = int3(floor(in.world / kTexelMetres - n * 0.01));
@@ -91,9 +93,9 @@ float4 fsMain(VertexOut in) : SV_Target {
   const int frames = in.q1.w & 255, frameH = in.q1.w >> 8, frameMs = in.q0.w >> 4;
   if (frames > 1 && frameMs > 0) px.y += (int(params.misc.x * 1000.0 / float(frameMs)) % frames) * frameH;
   const float4 albedo = atlas.Load(int4(in.q3.zw + px, 0, 0));
-  if (albedo.a < 0.5) discard;
+  if (albedo.a < 1.0 / 255.0) discard;
   const float outside = outsideShade(in.world, params.debug.yzw, params.light.w);
-  if (((in.q0.w >> 3) & 1) != 0) return float4(albedo.rgb * outside, 1.0);  // a light: unlit
+  if (((in.q0.w >> 3) & 1) != 0) return float4(albedo.rgb * outside, albedo.a);  // a light: unlit
 
   BoxLit lit;
   lit.sun = float3(1.0, 1.0, 1.0);
@@ -105,5 +107,17 @@ float4 fsMain(VertexOut in) : SV_Target {
   const float ambient = params.light.x * kAmbientDiffuse * lerp(params.light.y, 1.0, lit.sky);
   float3 sun = params.sun.w * lit.sun * max(dot(n, params.sun.xyz), 0.0);
   if (any(lit.lamp > 0.0) && cards[0].x > 0.5 && (uint(params.debug.x) & 1u) == 0) lit.lamp *= lampCards(at, n);
-  return float4(albedo.rgb * (ambient + sun + lit.lamp) * contact / kPi * outside, 1.0);
+  return float4(albedo.rgb * (ambient + sun + lit.lamp) * contact / kPi * outside, albedo.a);
+}
+
+[shader("fragment")]
+float4 fsMain(VertexOut in) : SV_Target {
+  const float4 c = shadeModel(in);
+  if (c.a < 0.5) discard;
+  return float4(c.rgb, 1.0);
+}
+
+[shader("fragment")]
+float4 fsBlend(VertexOut in) : SV_Target {
+  return shadeModel(in);
 }

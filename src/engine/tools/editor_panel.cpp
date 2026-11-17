@@ -15,6 +15,7 @@
 #include "engine/tools/editor.h"
 #include "engine/host.h"
 #include "engine/models.h"
+#include "engine/tools/panel.h"
 #include "engine/tools/panel_icons.h"
 
 namespace bxbe {
@@ -89,9 +90,8 @@ void Editor::drawPanel(PanelIcons& icons, const TerrainArt& art, uint64_t artGen
   const float avail = ImGui::GetContentRegionAvail().x;
   const float inner = avail - 2 * st.WindowPadding.x;  // inside a bordered child
 
-  // Materials two across at whole multiples of the art; four tiles across, the fifth scrolled to.
-  float materialSlot = std::floor((inner - st.ScrollbarSize - st.ItemSpacing.x) / 2);
-  if (materialSlot >= kTextureTexels) materialSlot = std::floor(materialSlot / kTextureTexels) * kTextureTexels;
+  // Materials three across at whole multiples of the art (the panel is as wide as they need); four tiles across, the fifth scrolled to.
+  const float materialSlot = materialSwatch();
   const float tileSlot = std::floor((inner - 3 * st.ItemSpacing.x) / 4);
   const float rowSlot = std::round(32 * scale);
 
@@ -111,7 +111,8 @@ void Editor::drawPanel(PanelIcons& icons, const TerrainArt& art, uint64_t artGen
 
   // --- Material ---
   ImGui::TextUnformatted("Material");
-  if (ImGui::BeginChild("##materials", ImVec2(0, materialsH), ImGuiChildFlags_Borders)) {
+  if (ImGui::BeginChild("##materials", ImVec2(0, materialsH), ImGuiChildFlags_Borders,
+                        ImGuiWindowFlags_AlwaysVerticalScrollbar)) {
     const float width = ImGui::GetContentRegionAvail().x;
     const int columns = std::max(1, static_cast<int>((width + st.ItemSpacing.x) / (materialSlot + st.ItemSpacing.x)));
     int n = 0;
