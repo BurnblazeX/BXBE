@@ -53,6 +53,10 @@ class ChunkWorld {
   size_t size() const { return count_; }  // blocks
   // Changes whenever a block does: what's drawn from the blocks rebuilds when it moves.
   uint64_t revision() const { return revision_; }
+  // The cells set or erased since a revision, in order (repeats and all);
+  // false when the log doesn't reach back that far (a clear, a chunk loaded
+  // whole, or too many since): then everything may have changed.
+  bool changesSince(uint64_t revision, std::vector<std::array<int, 3>>& out) const;
 
   using BlockFn = std::function<void(int x, int y, int z, const Block& block)>;
   void forEachBlock(const BlockFn& fn) const;
@@ -101,6 +105,11 @@ class ChunkWorld {
   std::unordered_map<Block, uint16_t, BlockHash> types_;
   size_t count_ = 0;
   uint64_t revision_ = 0;
+  // changes_[i] is the cell changed at revision changesFrom_ + i + 1.
+  std::vector<std::array<int, 3>> changes_;
+  uint64_t changesFrom_ = 0;
+  void logChange(int x, int y, int z);
+  void resetChanges();
 };
 
 }  // namespace bxbe

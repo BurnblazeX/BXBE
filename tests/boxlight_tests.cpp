@@ -363,3 +363,61 @@ TEST_CASE("a carried torch follows its holder, a texel at a time, after the plac
   lights.setCarried(std::nullopt);
   CHECK(lights.empty());
 }
+
+TEST_CASE("an edit updates the box light to what a whole build gives") {
+  World w;
+  w.load(unpackZone(golden::bytes(golden::dir() / "dev_level.raw")), "dev_level");
+  std::vector<ModelBox> models;
+  BoxLightBuild b = buildBoxLight(w, kLightCells, nullptr, &models);
+  const uint64_t from = w.blocks().revision();
+  // A block put on the ground, one taken away, a slab beside glass, and a model box.
+  Part slab;
+  slab.material = materialId("marble");
+  slab.shape = Shape::Slab;
+  const auto top = [&](int x, int z) { return *columnTop(w, x, z); };
+  w.setBlock(8, top(8, 8) + 1, 8, Block(Part{materialId("marble")}));
+  w.eraseBlock(12, top(12, 12), 12);
+  w.setBlock(14, top(14, 6) + 1, 6, Block(slab));
+  ModelBox chair;
+  chair.min = {10 * 24 - 6, top(10, 10) * 24 + 12, 10 * 24 - 6};
+  chair.max = {10 * 24 + 6, top(10, 10) * 24 + 24, 10 * 24 + 6};
+  models.push_back(chair);
+  std::vector<std::array<int, 3>> changed;
+  REQUIRE(w.blocks().changesSince(from, changed));
+  CHECK(changed.size() == 3);
+  for (int y = top(10, 10) - 1; y <= top(10, 10) + 2; ++y) {
+    for (int z = 9; z <= 11; ++z) {
+      for (int x = 9; x <= 11; ++x) changed.push_back({x, y, z});
+    }
+  }
+  REQUIRE(updateBoxLight(b, w, changed, nullptr, &models));
+  const BoxLightBuild whole = buildBoxLight(w, kLightCells, nullptr, &models);
+  REQUIRE(b.region.lo == whole.region.lo);
+  REQUIRE(b.region.size == whole.region.size);
+  const auto mismatches = [](const std::vector<uint32_t>& x, const std::vector<uint32_t>& y) {
+    if (x.size() != y.size()) return static_cast<long long>(-1 - static_cast<long long>(x.size()) + static_cast<long long>(y.size()));
+    long long n = 0;
+    for (size_t i = 0; i < x.size(); ++i) n += x[i] != y[i];
+    return n;
+  };
+  CHECK(mismatches(b.masks.solid, whole.masks.solid) == 0);
+  CHECK(mismatches(b.masks.glass, whole.masks.glass) == 0);
+  CHECK(mismatches(b.cells.cells, whole.cells.cells) == 0);
+  CHECK(mismatches(b.bricks.of, whole.bricks.of) == 0);
+  CHECK(b.cells.top >= whole.cells.top);
+  int differ = 0;  // the tints, cell by cell (their slots are laid out differently)
+  const auto& r = whole.region;
+  for (int z = 0; z < r.dims[2]; z += 1) {
+    for (int y = 0; y < r.dims[1]; ++y) {
+      for (int x = 0; x < r.dims[0]; ++x) {
+        if (boxKind(r, whole.masks, x, y, z) < 2) continue;
+        const int n = r.n, blk = r.block(x / n, y / n, z / n), bit = cellBit(n, x % n, y % n, z % n);
+        differ += whole.masks.tints[whole.masks.glassAt[blk] + bit] != b.masks.tints[b.masks.glassAt[blk] + bit];
+      }
+    }
+  }
+  CHECK(differ == 0);
+  // A block put past the region's edge needs the whole build.
+  w.setBlock(r.lo[0] + r.size[0] + 3, 0, 0, Block(Part{materialId("marble")}));
+  CHECK_FALSE(updateBoxLight(b, w, {{r.lo[0] + r.size[0] + 3, 0, 0}}, nullptr, &models));
+}

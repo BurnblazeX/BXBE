@@ -85,10 +85,11 @@ std::string GameModels::filesStamp() const {
 }
 
 void GameModels::place() {
+  const std::vector<std::string> missingBefore = placements_.missing;
   placements_.rebuild(world_, library_);
   lights_.setModelLights(placements_.lights());
   loads_ = world_.loads();
-  if (!placements_.missing.empty()) {
+  if (!placements_.missing.empty() && placements_.missing != missingBefore) {
     std::string names;
     for (const auto& n : placements_.missing) names += (names.empty() ? "" : ", ") + n;
     log::info("models: {} placed; not in assets/objects (skipped): {}", placements_.placed.size(), names);

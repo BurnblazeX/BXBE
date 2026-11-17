@@ -495,7 +495,9 @@ void ModelPlacements::rebuild(World& world, const ModelLibrary& library) {
   world.solids.clear();
   if (!world.models.isArray()) return;
   static const std::map<char, int> kWallYaw{{'N', 0}, {'W', 1}, {'S', 2}, {'E', 3}};  // north turned to it
-  for (const JsonValue& row : world.models.asArray()) {
+  const auto& rows = world.models.asArray();
+  for (size_t ri = 0; ri < rows.size(); ++ri) {
+    const JsonValue& row = rows[ri];
     if (!row.isArray() || row.asArray().size() < 5 || !row.asArray()[0].isString()) continue;
     const auto& r = row.asArray();
     const std::string& name = r[0].asString();
@@ -515,6 +517,7 @@ void ModelPlacements::rebuild(World& world, const ModelLibrary& library) {
     p.block = {x, y, z};
     p.wall = wall;
     p.n = n;
+    p.row = ri;
     for (const ModelBox& b : p.bounds) {
       std::array<double, 3> lo{}, hi{};
       for (int a = 0; a < 3; ++a) lo[a] = b.min[a] * kModelTexelMetres, hi[a] = b.max[a] * kModelTexelMetres;

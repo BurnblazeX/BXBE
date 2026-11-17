@@ -334,7 +334,16 @@ int run(const Args& args, const Store& store) {
   }();
 
   // The game (game/game.h): its cvars and commands, the art and the models.
-  GameHost host{cvars, console, renderer, devui, store, g_programDir, assetsDir, windowed};
+  // Zones save to the source tree's levels/ in dev builds (BXBE is where levels
+  // are built), else to the store's.
+  const std::filesystem::path levelsDir = [&] {
+#ifdef BXBE_LEVELS_SOURCE_DIR
+    std::error_code ec;
+    if (std::filesystem::exists(BXBE_LEVELS_SOURCE_DIR, ec)) return std::filesystem::path(BXBE_LEVELS_SOURCE_DIR);
+#endif
+    return store.dir() / "levels";
+  }();
+  GameHost host{cvars, console, renderer, devui, store, g_programDir, assetsDir, levelsDir, windowed};
   host.targetSize = [] { return std::pair<uint32_t, uint32_t>{0, 0}; };  // until there's a picture
   Game game(host);
 

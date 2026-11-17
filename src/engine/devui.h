@@ -54,6 +54,10 @@ class DevUi {
   void drawVersion(const std::string& version);  // bottom right
   // The editor's panel, top left: its lines (an empty one a separator).
   void drawEditor(const std::vector<std::string>& lines);
+  // Over everything, in the window's coordinates: line segments (x0, y0, x1,
+  // y1) in a colour (0xRRGGBB), and a label (the editor's cursor and drag size).
+  void drawOverlayLines(const std::vector<std::array<float, 4>>& segments, uint32_t rgb);
+  void drawOverlayText(float x, float y, const std::string& text);
   // Phones: Q, E, Cast and the console key as buttons, bottom left.
   // Returns the one tapped ('q', 'e', 'c' or '`'), else 0. casting lights Cast.
   char drawTouchButtons(bool casting, bool torching = false);

@@ -33,6 +33,7 @@
 #include "game/art.h"
 #include "game/common.h"
 #include "game/editor.h"
+#include "game/host.h"
 #include "game/interior_lift.h"
 #include "game/models.h"
 #include "game/player.h"
@@ -41,27 +42,7 @@
 
 namespace bxbe {
 
-class Console;
 class Cvar;
-class CvarRegistry;
-class DevUi;
-class Renderer;
-class Store;
-
-// What the program lends the game. window and targetSize are filled in once
-// the window exists; the game reads them only from its frame calls and commands.
-struct GameHost {
-  CvarRegistry& cvars;
-  Console& console;
-  Renderer& renderer;
-  DevUi& devui;  // drawn and asked only windowed
-  const Store& store;
-  std::filesystem::path programDir;  // the shipped levels/ beside the program
-  std::filesystem::path assetsDir;   // the art
-  bool windowed = false;
-  SDL_Window* window = nullptr;                              // null headless
-  std::function<std::pair<uint32_t, uint32_t>()> targetSize;  // the picture's pixels
-};
 
 class Game {
  public:
@@ -103,12 +84,12 @@ class Game {
   Cvar& touchButtons_;
   TilePicker pick_;
   GameArt art_;
-  Editor editor_;
   InteriorLift lift_;
   Torches torches_;
   SmokeSpells smoke_;
   Player player_;
   GameModels models_;
+  Editor editor_;
 };
 
 }  // namespace bxbe

@@ -66,6 +66,7 @@ bool ChunkWorld::set(int x, int y, int z, const Block& block) {
   }
   cell = t;
   ++revision_;
+  logChange(x, y, z);
   return true;
 }
 
@@ -79,6 +80,7 @@ bool ChunkWorld::erase(int x, int y, int z) {
   --c->count;
   --count_;
   ++revision_;
+  logChange(x, y, z);
   if (c->count == 0 && !c->hasLayers()) drop(*c);
   return true;
 }
@@ -88,6 +90,24 @@ void ChunkWorld::clear() {
   byKey_.clear();
   count_ = 0;
   ++revision_;
+  resetChanges();
+}
+
+void ChunkWorld::logChange(int x, int y, int z) {
+  constexpr size_t kMaxChanges = 1 << 16;
+  if (changes_.size() >= kMaxChanges) return resetChanges();
+  changes_.push_back({x, y, z});
+}
+
+void ChunkWorld::resetChanges() {
+  changes_.clear();
+  changesFrom_ = revision_;
+}
+
+bool ChunkWorld::changesSince(uint64_t revision, std::vector<std::array<int, 3>>& out) const {
+  if (revision < changesFrom_ || revision > revision_) return false;
+  out.insert(out.end(), changes_.begin() + static_cast<std::ptrdiff_t>(revision - changesFrom_), changes_.end());
+  return true;
 }
 
 void ChunkWorld::eachIn(const Chunk& c, const BlockFn& fn, const int* box) const {
@@ -152,6 +172,7 @@ bool ChunkWorld::putChunk(int cx, int cz, std::span<const uint16_t> cells, std::
     if (c.cells[i]) ++n;
   }
   ++revision_;
+  resetChanges();
   count_ += n;
   count_ -= c.count;
   c.count = n;

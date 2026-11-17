@@ -1,0 +1,156 @@
+// --- Editing the world: parts on the Grid, ray hits, model room, undo (world/edit.h) ---
+#include <doctest/doctest.h>
+
+#include <filesystem>
+
+#include "engine/world/edit.h"
+#include "engine/world/materials.h"
+
+using namespace bxbe;
+
+namespace {
+
+Part slab(int y, const char* material = "stone") {
+  Part p;
+  p.material = materialId(material);
+  p.shape = Shape::Slab;
+  p.at = static_cast<uint8_t>(cellAt(0, y, 0));
+  return p;
+}
+Part full(const char* material = "stone") {
+  Part p;
+  p.material = materialId(material);
+  return p;
+}
+
+}  // namespace
+
+TEST_CASE("parts stack on the Grid until the tile is full") {
+  auto b = withPart(nullptr, slab(0));
+  REQUIRE(b);
+  CHECK(b->count == 1);
+  b = withPart(&*b, slab(2, "dirt"));
+  REQUIRE(b);
+  CHECK(b->count == 2);
+  CHECK_FALSE(withPart(&*b, slab(0)));  // that layer's taken
+  CHECK_FALSE(withPart(&*b, slab(1), true));  // a model in the tile keeps a part's room
+  b = withPart(&*b, slab(1));
+  REQUIRE(b);
+  CHECK(b->count == 3);
+  CHECK_FALSE(withPart(&*b, slab(1)));
+  const Block whole = *withPart(nullptr, full());
+  CHECK_FALSE(withPart(&whole, slab(0)));
+
+  const auto less = withoutPart(*b, 1);
+  REQUIRE(less);
+  CHECK(less->count == 2);
+  CHECK_FALSE(withoutPart(*withPart(nullptr, full()), 0));
+}
+
+TEST_CASE("a click's Grid cell is as near as the part goes") {
+  CHECK(gridAt(slab(0), {2, 2, 1}) == cellAt(0, 2, 0));  // a slab takes the click's height, the whole layer
+  CHECK(gridAt(full(), {2, 1, 2}) == 0);
+  Part pane = full();
+  pane.shape = Shape::Pane;
+  pane.facing = Facing::E;
+  const auto [x, y, z] = atCell(gridAt(pane, {2, 1, 1}));
+  CHECK(y == 0);
+  CHECK((x == 2 || z == 1));  // the clicked column, on the axis the pane spans
+}
+
+TEST_CASE("a ray meets the part it enters, through the face it enters") {
+  World w;
+  w.setBlock(0, 0, 0, *withPart(nullptr, slab(0)));
+  w.setBlock(3, 0, 0, *withPart(nullptr, full()));
+  // Straight down onto the slab's top (a third of the tile up).
+  auto hit = raycastWorld(w, nullptr, {0.2, 5, 0.1}, {0, -1, 0});
+  REQUIRE(hit);
+  CHECK(hit->block == Cell{0, 0, 0});
+  CHECK(hit->part == 0);
+  CHECK(hit->normal == std::array<int, 3>{0, 1, 0});
+  CHECK(hit->point.y == doctest::Approx(-0.75 + 0.5));
+  // Level, above the slab: over it, into the full block's west face.
+  hit = raycastWorld(w, nullptr, {-3, 0.3, 0}, {1, 0, 0});
+  REQUIRE(hit);
+  CHECK(hit->block == Cell{3, 0, 0});
+  CHECK(hit->normal == std::array<int, 3>{-1, 0, 0});
+  CHECK(hit->point.x == doctest::Approx(3 * 1.5 - 0.75));
+  CHECK_FALSE(raycastWorld(w, nullptr, {-3, 5, 0}, {0, 1, 0}));
+}
+
+TEST_CASE("a model's cubes take the Grid cells they reach into") {
+  ModelCube c;
+  c.min = {-12, -12, -12};
+  c.max = {12, -4, 12};  // a tile across, a Grid cell high
+  const auto cells = ModelOccupancy::cellsOf({c});
+  CHECK(cells.size() == 9);
+  ModelPlacements placements;
+  PlacedModel p;
+  p.cubes = {c};
+  placements.placed.push_back(p);
+  ModelOccupancy occupancy;
+  occupancy.build(placements);
+  CHECK(occupancy.tileHas(0, 0, 0));
+  CHECK_FALSE(occupancy.tileHas(1, 0, 0));
+  World w;
+  CHECK_FALSE(occupancy.fits(w, {c}));
+  CHECK(occupancy.fits(w, {c}, 0));  // itself, swapped for another state
+  ModelCube above = c;
+  above.min[1] = -4, above.max[1] = 4;
+  CHECK(occupancy.fits(w, {above}));
+  Block stack = *withPart(nullptr, slab(0));
+  stack = *withPart(&stack, slab(1));
+  stack = *withPart(&stack, slab(2));
+  w.setBlock(0, 0, 0, stack);
+  CHECK_FALSE(occupancy.fits(w, {above}));  // a full tile of parts has no room
+}
+
+TEST_CASE("edits undo and redo whole") {
+  World w;
+  EditHistory h;
+  h.begin("placed");
+  CHECK(h.set(w, 1, 0, 1, withPart(nullptr, full())));
+  CHECK(h.set(w, 2, 0, 1, withPart(nullptr, full())));
+  CHECK_FALSE(h.set(w, 2, 0, 1, withPart(nullptr, full())));
+  CHECK(h.commit() == 2);
+  h.begin("model");
+  JsonValue::Array rows = w.models.asArray();
+  rows.push_back(JsonValue::array({"decor_chair", 1, 0, 1, 0}));
+  h.setModels(w, rows);
+  h.set(w, 1, 0, 1, std::nullopt);
+  CHECK(h.commit() == 2);
+  h.begin("nothing");
+  h.set(w, 5, 0, 5, withPart(nullptr, full()));
+  h.set(w, 5, 0, 5, std::nullopt);
+  CHECK(h.commit() == 0);  // set back as it was
+  CHECK(h.undoCount() == 2);
+
+  CHECK(h.undo(w) == "model");
+  CHECK(w.block(1, 0, 1));
+  CHECK(w.models.asArray().empty());
+  CHECK(h.undo(w) == "placed");
+  CHECK_FALSE(w.block(1, 0, 1));
+  CHECK_FALSE(w.block(2, 0, 1));
+  CHECK_FALSE(h.undo(w));
+  CHECK(h.redo(w) == "placed");
+  CHECK(w.block(2, 0, 1));
+  CHECK(h.redoCount() == 1);
+  h.begin("another");
+  h.set(w, 7, 0, 7, withPart(nullptr, full()));
+  h.commit();
+  CHECK(h.redoCount() == 0);  // a new edit drops what could be redone
+}
+
+TEST_CASE("a model's states are its category_name_state files") {
+  CHECK(modelBase("decor_torch_lit") == "decor_torch");
+  CHECK(modelBase("decor_fence_bare") == "decor_fence");
+  CHECK(modelBase("decor_chair") == "decor_chair");
+  CHECK(modelBase("chair") == "chair");
+  ModelLibrary lib;
+  lib.load(std::filesystem::path(BXBE_SOURCE_DIR) / "assets" / "objects");
+  REQUIRE(lib.find("decor_torch"));
+  REQUIRE(lib.find("decor_torch_lit"));
+  CHECK(nextModelState(lib, "decor_torch") == "decor_torch_lit");
+  CHECK(nextModelState(lib, "decor_torch_lit") == "decor_torch");
+  CHECK(nextModelState(lib, "decor_chair") == "decor_chair");
+}

@@ -577,6 +577,7 @@ void TerrainPass::update() {
     uploadedArt_ = artGeneration_;
     uploadArt();
     meshedRevision_ = UINT64_MAX;
+    lightFull_ = true;  // glass tints and see-through looks may differ
   }
   if (spriteGeneration_ != uploadedSprites_) {
     vkDeviceWaitIdle(gpu_->device);
@@ -660,10 +661,65 @@ void TerrainPass::update() {
   }
 }
 
+namespace {
+
+// The blocks model boxes in one list and not the other reach (a block out
+// all round, for the cells round their faces): where a model change needs
+// the box light again.
+void modelBlocksChanged(std::vector<ModelBox> before, std::vector<ModelBox> after,
+                        std::vector<std::array<int, 3>>& out) {
+  const auto less = [](const ModelBox& a, const ModelBox& b) {
+    return std::tie(a.min, a.max) < std::tie(b.min, b.max);
+  };
+  std::sort(before.begin(), before.end(), less);
+  std::sort(after.begin(), after.end(), less);
+  std::vector<ModelBox> diff;
+  std::set_symmetric_difference(before.begin(), before.end(), after.begin(), after.end(), std::back_inserter(diff), less);
+  const auto block = [](int t) {  // the block a texel is in (block b spans 24 b - 12 .. 24 b + 12)
+    t += kModelUnits / 2;
+    return t >= 0 ? t / kModelUnits : -((-t + kModelUnits - 1) / kModelUnits);
+  };
+  for (const ModelBox& m : diff) {
+    std::array<int, 3> lo{}, hi{};
+    for (int a = 0; a < 3; ++a) {
+      lo[a] = block(m.min[a]) - 1;
+      hi[a] = block(std::max(m.max[a] - 1, m.min[a])) + 1;
+    }
+    for (int z = lo[2]; z <= hi[2]; ++z) {
+      for (int y = lo[1]; y <= hi[1]; ++y) {
+        for (int x = lo[0]; x <= hi[0]; ++x) out.push_back({x, y, z});
+      }
+    }
+  }
+}
+
+}  // namespace
+
 bool TerrainPass::buildLight() {
   freeLight();
-  if (!world_) return true;
-  BoxLightBuild b = buildBoxLight(*world_, kLightCells, art_, &modelBoxes_);
+  if (!world_) {
+    lightBuilt_ = false;
+    return true;
+  }
+  // After an edit, the last build brought up to date; else built whole.
+  const uint64_t revision = world_->blocks().revision();
+  BoxLightBuild b;
+  bool updated = false;
+  std::vector<std::array<int, 3>> changed;
+  if (lightBuilt_ && !lightFull_ && lightWorld_ == world_ && world_->blocks().changesSince(lightRevision_, changed)) {
+    modelBlocksChanged(lightModels_, modelBoxes_, changed);
+    std::sort(changed.begin(), changed.end());
+    changed.erase(std::unique(changed.begin(), changed.end()), changed.end());
+    b = lightBuild_;
+    updated = updateBoxLight(b, *world_, changed, art_, &modelBoxes_);
+  }
+  if (!updated) b = buildBoxLight(*world_, kLightCells, art_, &modelBoxes_);
+  lightBuild_ = b;
+  lightBuilt_ = true;
+  lightFull_ = false;
+  lightWorld_ = world_;
+  lightRevision_ = revision;
+  lightModels_ = modelBoxes_;
   // The bricks: n cells a side and one of the neighbours' all round, laid out
   // up to 32 along x and y (256 texels at 6 cells, what every GPU takes),
   // then in layers along z.

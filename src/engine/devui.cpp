@@ -570,6 +570,21 @@ void DevUi::drawEditor(const std::vector<std::string>& lines) {
   ImGui::End();
 }
 
+void DevUi::drawOverlayLines(const std::vector<std::array<float, 4>>& segments, uint32_t rgb) {
+  ImDrawList* dl = ImGui::GetForegroundDrawList();
+  const ImU32 colour = IM_COL32((rgb >> 16) & 0xFF, (rgb >> 8) & 0xFF, rgb & 0xFF, 230);
+  const float width = 1.5f * ImGui::GetStyle().FontScaleDpi;
+  for (const auto& s : segments) dl->AddLine(ImVec2(s[0], s[1]), ImVec2(s[2], s[3]), colour, width);
+}
+
+void DevUi::drawOverlayText(float x, float y, const std::string& text) {
+  ImDrawList* dl = ImGui::GetForegroundDrawList();
+  const ImVec2 size = ImGui::CalcTextSize(text.c_str());
+  const float pad = 3.0f * ImGui::GetStyle().FontScaleDpi;
+  dl->AddRectFilled(ImVec2(x - pad, y - pad), ImVec2(x + size.x + pad, y + size.y + pad), IM_COL32(20, 24, 32, 200), pad);
+  dl->AddText(ImVec2(x, y), IM_COL32(235, 240, 248, 255), text.c_str());
+}
+
 bool DevUi::overTouchButtons(float x, float y) const {
   return x >= touchRect_[0] && x < touchRect_[2] && y >= touchRect_[1] && y < touchRect_[3];
 }

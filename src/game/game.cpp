@@ -32,14 +32,14 @@ Game::Game(GameHost& host)
       touchButtons_(host.cvars.addBool("touch_buttons", kTouch, "Q, E, Cast and the console key as buttons, bottom left (phones)")),
       pick_{[this](double sx, double sy) { return pickAt(sx, sy); }, [this] { return host_.targetSize(); }},
       art_(host.assetsDir, host.renderer, host.cvars, host.console),
-      editor_(host.console, rig_),
       torches_(world_, host.console, pick_),
       smoke_(world_, host.renderer, host.console, ticks_, pick_),
       player_(world_, art_, ticks_, host.console, pick_),
-      models_(host.assetsDir, world_, torches_.lights, host.renderer, host.console, pick_) {
+      models_(host.assetsDir, world_, torches_.lights, host.renderer, host.console, pick_),
+      editor_(host, world_, models_, rig_) {
   Console& console = host.console;
   // The world: empty until a zone loads (load dev_level).
-  addWorldCommands(console, world_, {host.store.dir() / "levels", host.programDir / "levels"});
+  addWorldCommands(console, world_, {host.levelsDir, host.programDir / "levels"});
 
   ticks_.every(1, [this](double, int64_t) { worldClock_.tick(); });
   worldClock_.running = dayCycle_.getBool();
@@ -107,16 +107,17 @@ std::optional<std::pair<double, double>> Game::mousePoint() const {
 void Game::handleEvent(const SDL_Event& e) {
   DevUi& devui = host_.devui;
   SDL_Window* window = host_.window;
+  // F1 goes in and out of the editor; while it's on, it takes the mouse and keys.
+  if (e.type == SDL_EVENT_KEY_DOWN && !e.key.repeat && e.key.scancode == SDL_SCANCODE_F1) {
+    editor_.set(!editor_.on());
+    return;
+  }
+  if (editor_.on()) {
+    editor_.handleEvent(e);
+    return;
+  }
   switch (e.type) {
     case SDL_EVENT_MOUSE_BUTTON_DOWN: {
-      // The editor: the right button held looks round; the left is for editing (to come).
-      if (editor_.on()) {
-        if (e.button.button == SDL_BUTTON_RIGHT && !devui.wantsMouse()) {
-          editor_.looking = true;
-          SDL_SetWindowRelativeMouseMode(window, true);
-        }
-        break;
-      }
       // A finger leaves no hover, so ImGui's "wants the mouse" is still last tap's
       // (on a button): a touch is the UI's only on the buttons, or with the console open.
       if (e.button.button != SDL_BUTTON_LEFT ||
@@ -141,26 +142,15 @@ void Game::handleEvent(const SDL_Event& e) {
     }
     case SDL_EVENT_MOUSE_BUTTON_UP:
       if (e.button.button == SDL_BUTTON_LEFT) player_.mouseHeld = false;
-      if (e.button.button == SDL_BUTTON_RIGHT && editor_.looking) {
-        editor_.looking = false;
-        SDL_SetWindowRelativeMouseMode(window, false);
-      }
       break;
     case SDL_EVENT_MOUSE_MOTION:
       player_.hoverPoint.reset();
-      if (editor_.looking) editor_.fly.look(-e.motion.xrel * kFlyLookPerPixel, -e.motion.yrel * kFlyLookPerPixel);
-      break;
-    case SDL_EVENT_MOUSE_WHEEL:
-      if (editor_.on() && !devui.wantsMouse()) {
-        editor_.fly.speed = std::clamp(editor_.fly.speed * std::pow(1.25, e.wheel.y), 1.0, 200.0);
-      }
       break;
     case SDL_EVENT_KEY_DOWN:
       if (e.key.repeat) break;
       // Q/E turn the camera a quarter (as WebBXB's do).
-      if (!editor_.on() && e.key.scancode == SDL_SCANCODE_Q) rig_.turn(1);
-      if (!editor_.on() && e.key.scancode == SDL_SCANCODE_E) rig_.turn(-1);
-      if (e.key.scancode == SDL_SCANCODE_F1) editor_.set(!editor_.on());
+      if (e.key.scancode == SDL_SCANCODE_Q) rig_.turn(1);
+      if (e.key.scancode == SDL_SCANCODE_E) rig_.turn(-1);
       // T lights or puts out the player's torch.
       if (e.key.scancode == SDL_SCANCODE_T) torches_.holding = !torches_.holding;
       // F casts the chosen cloud spell on the tile under the pointer; Shift+F clears.
@@ -178,9 +168,7 @@ void Game::handleEvent(const SDL_Event& e) {
 
 void Game::drawUi() {
   DevUi& devui = host_.devui;
-  if (editor_.on()) {
-    devui.drawEditor(editor_.panel(models_.library(), models_.placements(), host_.renderer.modelFaces()));
-  }
+  editor_.drawUi();
   if (touchButtons_.getBool()) {
     const char tapped = devui.drawTouchButtons(smoke_.armed(), torches_.holding);
     if (tapped == 't') torches_.holding = !torches_.holding;
@@ -203,6 +191,7 @@ void Game::reload(long long frame) {
   if (world_.loads() != rigLoads_) {
     rigLoads_ = world_.loads();
     smoke_.clear();  // its cells were the last zone's
+    editor_.zoneLoaded();
     player_.remove();
     if (const Spawn* start = world_.spawn()) {
       const Cell at{start->at[0], start->at[1], start->at[2]};
@@ -238,11 +227,11 @@ void Game::update(double frameSeconds) {
     SDL_SetWindowRelativeMouseMode(host_.window, false);
   }
   if (editor_.on()) {
-    if (windowed && !devui.consoleOpen()) editor_.flyByKeys(dt);
+    editor_.update(dt);
     keys = WalkKeys{};
   }
   const bool follow = following();
-  player_.begin(keys, rig_.settledHeading(), follow);
+  player_.begin(keys, rig_.settledHeading(), follow && !editor_.on());  // the editor holds the player still
   ticks_.advance(frameSeconds * timeScale_.getFloat());
   player_.end(ticks_.alpha());
   // Following, the pivot eases after the player as WebBXB's does; free cam, WASD flies it.

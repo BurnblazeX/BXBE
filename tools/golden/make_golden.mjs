@@ -3,7 +3,7 @@
 //   node tools/golden/make_golden.mjs <WebBXB checkout>
 //
 // Runs WebBXB's own code (js/core) and writes what BXBE's tests compare
-// against into tests/golden/, and copies its levels into levels/. Rerun it
+// against into tests/golden/, and copies levels/ has not got yet into it. Rerun it
 // when WebBXB changes; the tests then say what BXBE has to catch up on.
 //
 //   <zone>.raw        a level's file unpacked (the bytes inside the gzip)
@@ -30,7 +30,7 @@
 //                     models: every cube and its travel (core/smoke.js)
 //   interior.json     the roof, walls and inside found from cells under a
 //                     roof in dev_level and test_b (core/interior.js)
-import { readFileSync, writeFileSync, mkdirSync, copyFileSync, readdirSync } from 'node:fs';
+import { readFileSync, writeFileSync, mkdirSync, copyFileSync, readdirSync, existsSync } from 'node:fs';
 import { pathToFileURL, fileURLToPath } from 'node:url';
 import { dirname, join } from 'node:path';
 
@@ -65,7 +65,8 @@ const files = new Map(readdirSync(objects).filter(f => f.endsWith('.bbmodel')).m
 const models = { get: n => files.get(n) || treeModel(n) };
 for (const f of readdirSync(join(web, 'levels')).filter(f => f.endsWith('.bxz'))) {
   const name = f.replace('.bxz', '');
-  copyFileSync(join(web, 'levels', f), join(levels, f));
+  // levels/ is BXBE's own now (its editor builds them): only missing zones are copied.
+  if (!existsSync(join(levels, f))) copyFileSync(join(web, 'levels', f), join(levels, f));
   const level = await zone.decodeZone(new Uint8Array(readFileSync(join(web, 'levels', f))));
   const raw = zone.packZone(level);
   writeFileSync(join(golden, `${name}.raw`), raw);

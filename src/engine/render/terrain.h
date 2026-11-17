@@ -258,6 +258,13 @@ class TerrainPass {
   uint32_t modelQuadCount_ = 0;
   VkPipeline modelPipeline_ = VK_NULL_HANDLE;
   std::vector<ModelBox> modelBoxes_;
+  // The last box light build, kept so an edit updates it rather than building
+  // it all again (updateBoxLight): the world, revision and model boxes it was of.
+  BoxLightBuild lightBuild_;
+  bool lightBuilt_ = false, lightFull_ = true;  // full: the next build is whole (new art)
+  const World* lightWorld_ = nullptr;
+  uint64_t lightRevision_ = 0;
+  std::vector<ModelBox> lightModels_;
   std::vector<std::pair<std::string, std::array<int, 2>>> atlasAt_;  // each model's texture in the atlas
   // The lights: their list (set 0 binding 9 of the draws, 13 of the walks),
   // their walk, and its texture and per-cell buffer (for the room meter).

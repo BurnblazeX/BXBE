@@ -4,6 +4,8 @@
 #include <bit>
 #include <unordered_map>
 #include <chrono>
+#include <iterator>
+#include <unordered_set>
 #include <cmath>
 #include <limits>
 #include <numbers>
@@ -111,21 +113,18 @@ BoxRegion boxLightRegion(const World& world, int n) {
   return r;
 }
 
-BoxMasks buildBoxMasks(const BoxRegion& region, const World& world, const TerrainArt* art) {
-  const int nx = region.size[0], ny = region.size[1], n = region.n, w = region.words();
-  BoxMasks m;
-  m.solid.assign(static_cast<size_t>(region.blocks()) * w, 0);
-  m.glass.assign(m.solid.size(), 0);
-  m.glassAt.assign(region.blocks(), 0);
-  m.tints.assign(1, 0);
+namespace {
+
+// One block's cells into the masks: the block at world x, y, z, inside the region.
+void maskBlock(const BoxRegion& region, const World& world, const TerrainArt* art, BoxMasks& m, int x, int y, int z,
+               const Block& block) {
+  const int n = region.n, w = region.words();
   // Cell centres sit at (2i + 1 - n) / 2n of a block from the block's.
-  std::vector<double> at(n);
+  double at[16];
   for (int i = 0; i < n; ++i) at[i] = static_cast<double>(2 * i + 1 - n) / (2 * n);
-  world.blocks().forEachBlockIn(
-      region.lo[0], region.lo[0] + nx - 1, region.lo[2], region.lo[2] + region.size[2] - 1,
-      [&](int x, int y, int z, const Block& block) {
+  {
+    {
         const int l[3] = {x - region.lo[0], y - region.lo[1], z - region.lo[2]};
-        if (l[1] < 0 || l[1] >= ny) return;
         uint32_t* solid = &m.solid[static_cast<size_t>(region.block(l[0], l[1], l[2])) * w];
         uint32_t* glass = &m.glass[static_cast<size_t>(region.block(l[0], l[1], l[2])) * w];
         // Most blocks are whole and opaque: every cell solid.
@@ -177,7 +176,25 @@ BoxMasks buildBoxMasks(const BoxRegion& region, const World& world, const Terrai
             m.touch.push_back(packCell(l[0] * n + b % n, l[1] * n + (b / n) % n, l[2] * n + b / (n * n)));
           }
         }
-      });
+    }
+  }
+}
+
+}  // namespace
+
+BoxMasks buildBoxMasks(const BoxRegion& region, const World& world, const TerrainArt* art) {
+  const int nx = region.size[0], ny = region.size[1], w = region.words();
+  BoxMasks m;
+  m.solid.assign(static_cast<size_t>(region.blocks()) * w, 0);
+  m.glass.assign(m.solid.size(), 0);
+  m.glassAt.assign(region.blocks(), 0);
+  m.tints.assign(1, 0);
+  world.blocks().forEachBlockIn(region.lo[0], region.lo[0] + nx - 1, region.lo[2], region.lo[2] + region.size[2] - 1,
+                                [&](int x, int y, int z, const Block& block) {
+                                  const int ly = y - region.lo[1];
+                                  if (ly < 0 || ly >= ny) return;
+                                  maskBlock(region, world, art, m, x, y, z, block);
+                                });
   return m;
 }
 
@@ -200,7 +217,8 @@ double boxModelPass(const BoxRegion& region, const BoxMasks& masks, int x, int y
   return (ax * t.x + ay * t.y + az * t.z) / std::max(ax + ay + az, 1e-9);
 }
 
-void addModelCells(const BoxRegion& region, BoxMasks& masks, const std::vector<ModelBox>& models) {
+void addModelCells(const BoxRegion& region, BoxMasks& masks, const std::vector<ModelBox>& models,
+                   const std::function<bool(int, int, int)>& only) {
   const int n = region.n, per = kModelUnits / n, w = region.words();
   // Global cell g spans texels g per + off .. (block b's first cell starts at 24 b - 12).
   const int off = (n / 2) * per - kModelUnits / 2;
@@ -242,6 +260,7 @@ void addModelCells(const BoxRegion& region, BoxMasks& masks, const std::vector<M
     const auto [x, y, z] = unpackCell(key);
     if (boxKind(region, masks, x, y, z)) continue;  // solid or glass already
     const int bx = x / n, by = y / n, bz = z / n, blockAt = region.block(bx, by, bz);
+    if (only && !only(bx, by, bz)) continue;
     const int bit = cellBit(n, x - bx * n, y - by * n, z - bz * n);
     if (cv.full) {
       setBit(&masks.solid[static_cast<size_t>(blockAt) * w], bit);
@@ -461,6 +480,144 @@ double boxSky(const BoxRegion& region, const BoxMasks& masks, int top, const std
   return sum / kSkyRays;
 }
 
+namespace {
+
+// The local cells round a model box, a cell out (those its faces read),
+// into touch; only: if given, just those in the blocks it accepts.
+void touchRound(const BoxRegion& r, const ModelBox& m, std::vector<uint32_t>& touch,
+                const std::function<bool(int, int, int)>& only = {}) {
+  const int per = kModelUnits / r.n;  // texels a cell
+  const int off = (r.n / 2) * per - kModelUnits / 2;
+  const auto cellOf = [&](int t) { t -= off; return t >= 0 ? t / per : -((-t + per - 1) / per); };
+  std::array<int, 3> lo{}, hi{};
+  for (int a = 0; a < 3; ++a) {
+    lo[a] = std::max(cellOf(m.min[a]) - 1 - r.box0[a], 0);
+    hi[a] = std::min(cellOf(std::max(m.max[a] - 1, m.min[a])) + 1 - r.box0[a], r.dims[a] - 1);
+  }
+  for (int z = lo[2]; z <= hi[2]; ++z) {
+    for (int y = lo[1]; y <= hi[1]; ++y) {
+      for (int x = lo[0]; x <= hi[0]; ++x) {
+        if (!only || only(x / r.n, y / r.n, z / r.n)) touch.push_back(packCell(x, y, z));
+      }
+    }
+  }
+}
+
+}  // namespace
+
+bool updateBoxLight(BoxLightBuild& b, const World& world, const std::vector<std::array<int, 3>>& blocks,
+                    const TerrainArt* art, const std::vector<ModelBox>* models) {
+  const auto t0 = std::chrono::steady_clock::now();
+  const BoxRegion& r = b.region;
+  const int n = r.n, w = r.words();
+  const auto key = [&](int x, int y, int z) { return static_cast<int64_t>(r.block(x, y, z)); };
+  const auto unkey = [&](int64_t k) {
+    return std::array<int, 3>{static_cast<int>(k % r.size[0]), static_cast<int>((k / r.size[0]) % r.size[1]),
+                              static_cast<int>(k / (static_cast<int64_t>(r.size[0]) * r.size[1]))};
+  };
+  // The edited blocks, local. A block must stay inside the region's border
+  // of air (on it or past it the region moves: the whole build); the floor
+  // has no border at the world's bottom.
+  // Flags a block, local block order: 1 edited, 2 near one (the blocks round it),
+  // 4 next to a near one (whose touched cells a near cell can see).
+  std::vector<uint8_t> flag(static_cast<size_t>(r.blocks()), 0);
+  std::vector<int64_t> edited;
+  for (const auto& c : blocks) {
+    const int l[3] = {c[0] - r.lo[0], c[1] - r.lo[1], c[2] - r.lo[2]};
+    const bool inside = l[0] >= 1 && l[2] >= 1 && l[0] < r.size[0] - 1 && l[2] < r.size[2] - 1 &&
+                        l[1] < r.size[1] - 1 && (l[1] >= 1 || (l[1] == 0 && r.lo[1] == kYMin));
+    if (!inside) {
+      if (world.block(c[0], c[1], c[2])) return false;
+      continue;  // emptied outside the region: nothing there was in the masks
+    }
+    const int64_t k = key(l[0], l[1], l[2]);
+    if (!(flag[k] & 1)) flag[k] |= 1, edited.push_back(k);
+  }
+  if (edited.empty()) return true;
+  const auto isEdited = [&](int x, int y, int z) { return (flag[key(x, y, z)] & 1) != 0; };
+  const auto blockOfCell = [&](uint32_t v) {
+    const auto [x, y, z] = unpackCell(v);
+    return key(x / n, y / n, z / n);
+  };
+  // Masked again: cleared, then the parts, then the model cubes in them.
+  std::erase_if(b.masks.touch, [&](uint32_t v) { return (flag[blockOfCell(v)] & 1) != 0; });
+  for (const int64_t k : edited) {
+    uint32_t* solid = &b.masks.solid[static_cast<size_t>(k) * w];
+    uint32_t* glass = &b.masks.glass[static_cast<size_t>(k) * w];
+    std::fill_n(solid, w, 0u);
+    std::fill_n(glass, w, 0u);
+    if (const uint32_t g = b.masks.glassAt[k]) std::fill_n(&b.masks.tints[g], n * n * n, 0u);
+    const auto [x, y, z] = unkey(k);
+    if (const Block* block = world.block(x + r.lo[0], y + r.lo[1], z + r.lo[2])) {
+      maskBlock(r, world, art, b.masks, x + r.lo[0], y + r.lo[1], z + r.lo[2], *block);
+    }
+  }
+  if (models) {
+    addModelCells(r, b.masks, *models, isEdited);
+    for (const ModelBox& m : *models) touchRound(r, m, b.masks.touch, isEdited);
+  }
+  for (const int64_t k : edited) {
+    const int y = unkey(k)[1];
+    for (int c = 0; c < n * n * n; ++c) {
+      if (getBit(&b.masks.solid[static_cast<size_t>(k) * w], c) || getBit(&b.masks.glass[static_cast<size_t>(k) * w], c)) {
+        b.cells.top = std::max(b.cells.top, y * n + (c / n) % n + 1);
+      }
+    }
+  }
+  // The surface cells again in the edited blocks and the blocks round them.
+  std::vector<int64_t> near;
+  const auto around = [&](int64_t k, int radius, uint8_t bit, std::vector<int64_t>* list) {
+    const auto [x, y, z] = unkey(k);
+    for (int dz = -radius; dz <= radius; ++dz) {
+      for (int dy = -radius; dy <= radius; ++dy) {
+        for (int dx = -radius; dx <= radius; ++dx) {
+          const int bx = x + dx, by = y + dy, bz = z + dz;
+          if (bx < 0 || by < 0 || bz < 0 || bx >= r.size[0] || by >= r.size[1] || bz >= r.size[2]) continue;
+          const int64_t j = key(bx, by, bz);
+          if (flag[j] & bit) continue;
+          flag[j] |= bit;
+          if (list) list->push_back(j);
+        }
+      }
+    }
+  };
+  for (const int64_t k : edited) around(k, 1, 2, &near);
+  for (const int64_t k : edited) around(k, 2, 4, nullptr);
+  // As buildBoxCells: a cell is taken (solid, glass, or open but touched),
+  // and a surface cell is one not solid that's touched open or beside a taken one.
+  std::unordered_set<uint32_t> touched;
+  for (uint32_t v : b.masks.touch) {
+    if (flag[blockOfCell(v)] & 4) touched.insert(v);
+  }
+  const auto taken = [&](int x, int y, int z) {
+    if (x < 0 || y < 0 || z < 0 || x >= r.dims[0] || y >= r.dims[1] || z >= r.dims[2]) return false;
+    return boxKind(r, b.masks, x, y, z) != 0 || touched.contains(packCell(x, y, z));
+  };
+  std::vector<uint32_t> found;
+  for (const int64_t k : near) {
+    const auto [bx, by, bz] = unkey(k);
+    for (int c = 0; c < n * n * n; ++c) {
+      const int x = bx * n + c % n, y = by * n + (c / n) % n, z = bz * n + c / (n * n);
+      const int kind = boxKind(r, b.masks, x, y, z);
+      if (kind == 1) continue;
+      const uint32_t v = packCell(x, y, z);
+      if ((kind == 0 && touched.contains(v)) || taken(x + 1, y, z) || taken(x - 1, y, z) || taken(x, y + 1, z) ||
+          taken(x, y - 1, z) || taken(x, y, z + 1) || taken(x, y, z - 1)) {
+        found.push_back(v);
+      }
+    }
+  }
+  std::sort(found.begin(), found.end());
+  std::erase_if(b.cells.cells, [&](uint32_t v) { return (flag[blockOfCell(v)] & 2) != 0; });
+  std::vector<uint32_t> merged;
+  merged.reserve(b.cells.cells.size() + found.size());
+  std::merge(b.cells.cells.begin(), b.cells.cells.end(), found.begin(), found.end(), std::back_inserter(merged));
+  b.cells.cells = std::move(merged);
+  b.bricks = buildBoxBricks(r, b.cells);
+  b.ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+  return true;
+}
+
 BoxLightBuild buildBoxLight(const World& world, int n, const TerrainArt* art, const std::vector<ModelBox>* models) {
   const auto t0 = std::chrono::steady_clock::now();
   BoxLightBuild b;
@@ -469,21 +626,7 @@ BoxLightBuild buildBoxLight(const World& world, int n, const TerrainArt* art, co
   // The cells a model's faces read: those round each cube, a cell out.
   if (models) {
     addModelCells(b.region, b.masks, *models);
-    const int per = kModelUnits / n;  // texels a cell
-    const int off = (n / 2) * per - kModelUnits / 2;
-    const auto cellOf = [&](int t) { t -= off; return t >= 0 ? t / per : -((-t + per - 1) / per); };
-    for (const ModelBox& m : *models) {
-      std::array<int, 3> lo{}, hi{};
-      for (int a = 0; a < 3; ++a) {
-        lo[a] = std::max(cellOf(m.min[a]) - 1 - b.region.box0[a], 0);
-        hi[a] = std::min(cellOf(std::max(m.max[a] - 1, m.min[a])) + 1 - b.region.box0[a], b.region.dims[a] - 1);
-      }
-      for (int z = lo[2]; z <= hi[2]; ++z) {
-        for (int y = lo[1]; y <= hi[1]; ++y) {
-          for (int x = lo[0]; x <= hi[0]; ++x) b.masks.touch.push_back(packCell(x, y, z));
-        }
-      }
-    }
+    for (const ModelBox& m : *models) touchRound(b.region, m, b.masks.touch);
   }
   b.cells = buildBoxCells(b.region, b.masks);
   b.bricks = buildBoxBricks(b.region, b.cells);

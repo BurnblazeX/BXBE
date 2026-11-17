@@ -136,6 +136,7 @@ struct PlacedModel {
   int yaw = 0;
   std::optional<char> wall;  // N, E, S, W
   int n = 10;
+  size_t row = 0;  // its row in the world's model rows
   std::array<int, 3> origin{};
   std::vector<ModelCube> cubes;
   std::vector<ModelBox> bounds;

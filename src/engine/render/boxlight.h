@@ -44,6 +44,7 @@
 // doesn't add lights up).
 #include <array>
 #include <cstdint>
+#include <functional>
 #include <vector>
 
 #include "engine/vec.h"
@@ -119,7 +120,9 @@ int boxKind(const BoxRegion& region, const BoxMasks& masks, int x, int y, int z)
 // What model cell (x, y, z) lets through along dir (unit).
 double boxModelPass(const BoxRegion& region, const BoxMasks& masks, int x, int y, int z, const Vec3& dir);
 // The model cells of these cubes (world texels) put into the masks.
-void addModelCells(const BoxRegion& region, BoxMasks& masks, const std::vector<ModelBox>& models);
+// only: if given, only cells in the blocks it accepts (local block coordinates) are written.
+void addModelCells(const BoxRegion& region, BoxMasks& masks, const std::vector<ModelBox>& models,
+                   const std::function<bool(int, int, int)>& only = {});
 
 inline uint32_t packCell(int x, int y, int z) {
   return static_cast<uint32_t>(x) | (static_cast<uint32_t>(y) << 10) | (static_cast<uint32_t>(z) << 20);
@@ -193,5 +196,12 @@ struct BoxLightBuild {
 // cells round them walked too, so their faces have light.
 BoxLightBuild buildBoxLight(const World& world, int n = kLightCells, const TerrainArt* art = nullptr,
                             const std::vector<ModelBox>* models = nullptr);
+// The build brought up to date after an edit: the blocks (world coordinates)
+// whose parts or model cubes changed are masked again, and the surface cells
+// found again in them and the blocks round them - the same as a whole build
+// of the world as it is now. false, and b untouched, when the edit needs the
+// whole build: a block put outside the region's inside.
+bool updateBoxLight(BoxLightBuild& b, const World& world, const std::vector<std::array<int, 3>>& blocks,
+                    const TerrainArt* art = nullptr, const std::vector<ModelBox>* models = nullptr);
 
 }  // namespace bxbe

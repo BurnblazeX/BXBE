@@ -99,6 +99,7 @@ add_library(bxbe_engine STATIC
   src/engine/render/sprites.cpp
   src/engine/render/image_array.cpp
   src/engine/world/character.cpp
+  src/engine/world/edit.cpp
   src/engine/world/world_commands.cpp)
 target_include_directories(bxbe_engine PUBLIC src)
 target_include_directories(bxbe_engine PRIVATE ${Stb_INCLUDE_DIR} third_party/renderdoc)
@@ -187,8 +188,8 @@ add_dependencies(bxbe bxbe_shaders)
 
 # --- Levels: levels/*.bxz next to the program (`load <zone>` looks there) ---
 #
-# levels/ holds the zones made in WebBXB (tools/golden/make_golden.mjs copies
-# them across); saves go to the store's levels folder instead.
+# levels/ holds the zones, built in BXBE's editor (first copied from WebBXB);
+# dev builds save to it, other builds to the store's levels folder.
 file(GLOB LEVEL_FILES CONFIGURE_DEPENDS "${CMAKE_SOURCE_DIR}/levels/*.bxz")
 set(LEVEL_OUTPUTS)
 foreach(level IN LISTS LEVEL_FILES)
@@ -211,7 +212,8 @@ add_custom_target(bxbe_assets
 add_dependencies(bxbe bxbe_assets)
 if(BXBE_DEV)
   target_compile_definitions(bxbe PRIVATE BXBE_DEV BXBE_SHADER_SOURCE_DIR="${SHADER_DIR}" BXBE_SLANGC="${SLANGC}"
-                                           BXBE_ASSETS_SOURCE_DIR="${CMAKE_SOURCE_DIR}/assets")
+                                           BXBE_ASSETS_SOURCE_DIR="${CMAKE_SOURCE_DIR}/assets"
+                                           BXBE_LEVELS_SOURCE_DIR="${CMAKE_SOURCE_DIR}/levels")
   # Tracy's capture tool, from vcpkg's tracy[cli-tools]: `trace` runs it.
   find_program(TRACY_CAPTURE tracy-capture HINTS "${VCPKG_INSTALLED_DIR}/${VCPKG_TARGET_TRIPLET}/tools/tracy" NO_DEFAULT_PATH)
   if(TRACY_CAPTURE)
@@ -231,7 +233,7 @@ add_executable(bxbe_tests tests/main.cpp tests/tier_tests.cpp tests/store_tests.
                           tests/clock_tests.cpp tests/rng_tests.cpp tests/movement_tests.cpp
                           tests/terrain_tests.cpp tests/boxlight_tests.cpp tests/art_tests.cpp
                           tests/perf_tests.cpp tests/smoke_tests.cpp tests/model_tests.cpp
-                          tests/interior_tests.cpp)
+                          tests/interior_tests.cpp tests/edit_tests.cpp)
 target_link_libraries(bxbe_tests PRIVATE bxbe_engine doctest::doctest)
 target_compile_definitions(bxbe_tests PRIVATE BXBE_SOURCE_DIR="${CMAKE_SOURCE_DIR}")
 add_test(NAME bxbe_tests COMMAND bxbe_tests)
