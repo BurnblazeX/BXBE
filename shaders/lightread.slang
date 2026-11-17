@@ -65,6 +65,39 @@ float4 lightAt(float3 u) {
   return brickAt(u, at) ? boxLight.SampleLevel(at, 0.0) : float4(0.0, 0.0, 0.0, 0.0);
 }
 
+// Shadow edges: the cells' sun is a 25 cm grid, and the filtered read draws
+// a shadow edge across it as stairs, blurred. Where the four cells the read
+// blends at a flat face differ, its blend is sharpened about the middle of
+// their range: the blend's middle runs straight across a staircase (a step a
+// cell is a diagonal), so the edge is a line, crisp over kEdgeSoft of a cell
+// each side. Read at texel centres, it stays texel-locked. Even reads (lit,
+// shadowed, or evenly part lit through glass or smoke) are left as they are.
+static const float kEdgeSoft = 0.25;
+float sharpenSun(float v, float3 u, float3 at, float3 n) {
+  if (v <= 0.002 || v >= 0.998) return v;  // even: no edge to find
+  const float3 an = abs(n);
+  if (max(an.x, max(an.y, an.z)) < 0.99) return v;  // a slope's plane: as it is
+  const int axis = an.x >= an.y && an.x >= an.z ? 0 : (an.y >= an.z ? 1 : 2);
+  const int t1 = axis == 0 ? 1 : 0, t2 = axis == 2 ? 1 : 2;
+  float3 f = u - floor(u);
+  f[axis] = 0.0;
+  const float3 base = at - f * grid.atlasInv.xyz;  // the first of the four cells' centres
+  float lo = 2.0, hi = -1.0;
+  for (int k = 0; k < 4; ++k) {
+    float3 o = float3(0.0, 0.0, 0.0);
+    o[t1] = float(k & 1);
+    o[t2] = float(k >> 1);
+    const float4 c = boxLight.SampleLevel(base + o * grid.atlasInv.xyz, 0.0);
+    if (c.b < 0.5) continue;  // not a surface cell: not in the blend
+    const float r = c.r / c.b;
+    lo = min(lo, r);
+    hi = max(hi, r);
+  }
+  if (hi - lo < 0.05) return v;
+  const float t = smoothstep(0.5 - kEdgeSoft, 0.5 + kEdgeSoft, saturate((v - lo) / (hi - lo)));
+  return lo + (hi - lo) * t;
+}
+
 // The sun, sky and lights at a face at p, normal n (WebBXB gpu/boxlight.js
 // boxLightAtTSL): read in the layer of cells in front of it, at their centres
 // along n, and divided by how much of the blend was surface cells. Where none
@@ -94,7 +127,8 @@ BoxLit boxLitAt(float3 p, float3 n, bool tint = true) {
     a = has ? boxLight.SampleLevel(at, 0.0) : float4(0.0, 0.0, 0.0, 0.0);
   }
   const float k = min(a.b * 100.0, 1.0) / max(a.b, 1e-3);
-  out.sun = float3(a.r, a.r, a.r);
+  const float sunV = has ? sharpenSun(a.r * k, u, at, n) : a.r * k;
+  out.sun = float3(sunV, sunV, sunV) / max(k, 1e-6);
   if (tint && grid.atlasInv.w > 0.5 && a.a > 0.0 && has) out.sun = boxTint.SampleLevel(at, 0.0).rgb;
   out.sun *= k;
   out.sky = a.g * k;
