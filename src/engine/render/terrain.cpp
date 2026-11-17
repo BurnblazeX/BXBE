@@ -81,6 +81,9 @@ constexpr VkFormat kLightFormat = VK_FORMAT_R8G8B8A8_UNORM;
 // How far the sun turns before its walks run again: a hundredth of a radian
 // moves a shadow's edge a box only 50 boxes from its caster (WebBXB SUN_STEP).
 const double kSunStep = std::cos(0.01);
+// A turn's walks spread over this many frames, so no frame walks every cell.
+// A pass ends long before the sun turns another step (every ~5 s of a 48 minute day).
+constexpr uint32_t kRollFrames = 30;
 constexpr uint32_t kWalkGroup = 64;  // the kernels' numthreads
 constexpr uint32_t kWalkBindings = 18;  // shaders/boxlight.slang's
 constexpr bool walkImage(uint32_t i) { return i == 3 || i == 6 || i == 12; }  // its storage images
@@ -145,6 +148,7 @@ WalkPush walkPushFor(const BoxRegion& region, int top, uint32_t cells, const Vec
   push.grid[3] = region.words();
   push.glass[0] = (tints ? 1 : 0) | (glassy ? 2 : 0);
   push.glass[1] = static_cast<int32_t>(smokeCubes);
+  push.glass[3] = static_cast<int32_t>(cells);  // the cells a sun or card pass goes over, from glass[2]
   push.world[3] = static_cast<float>(region.cellMetres());
   return push;
 }
@@ -646,11 +650,18 @@ void TerrainPass::update() {
       makeLampImage(false);
     }
   }
-  // The sun's walks again once it has turned a hundredth of a radian.
+  // The sun's walks again once it has turned a hundredth of a radian: rolled
+  // over frames, unless everything is walked anyway (a new or changed world).
   const Vec3& s = frame_.sunDir;
-  if (walkSun_ || s.x * walkedSun_.x + s.y * walkedSun_.y + s.z * walkedSun_.z < kSunStep) {
+  const bool turned = s.x * walkedSun_.x + s.y * walkedSun_.y + s.z * walkedSun_.z < kSunStep;
+  if (walkSun_ || !lightReady_) {
     walkedSun_ = s;
     walkSun_ = true;
+    rolling_ = false;
+  } else if (turned && !rolling_) {
+    walkedSun_ = s;
+    rolling_ = true;
+    rollCursor_ = 0;
   }
   // ... and when the smoke changes, and every frame while a cloud rolls out (its shadow growing).
   // A change (a cast, a clear, a reshape) is laid over every cell at once; only growth is spread over frames.
@@ -950,8 +961,33 @@ void TerrainPass::recordWalks(VkCommandBuffer cmd) {
     vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &mb, 0,
                          nullptr, 0, nullptr);
   }
+  // A turning sun's share of the cells: walked and laid with this frame's sun.
+  rollCount_ = 0;
+  if (rolling_ && !walkSun_ && cellCount_) {
+    const uint32_t n = std::min(cellCount_ - std::min(rollCursor_, cellCount_),
+                                std::max(kWalkGroup, (cellCount_ + kRollFrames - 1) / kRollFrames));
+    WalkPush p = walkPushFor(region_, top_, cellCount_, frame_.sunDir, atlasBricks_, glassy_, walkTints_, smokeCount_);
+    p.glass[2] = static_cast<int32_t>(rollCursor_);
+    p.glass[3] = static_cast<int32_t>(n);
+    vkCmdPushConstants(cmd, walkLayout_, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(p), &p);
+    vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, sunPipeline_);
+    vkCmdDispatch(cmd, (n + kWalkGroup - 1) / kWalkGroup, 1, 1);
+    VkMemoryBarrier mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+    mb.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+    mb.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+    vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &mb, 0,
+                         nullptr, 0, nullptr);
+    vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, composePipeline_);
+    vkCmdDispatch(cmd, (n + kWalkGroup - 1) / kWalkGroup, 1, 1);
+    rollFrom_ = rollCursor_;
+    rollCount_ = n;
+    rollCursor_ += n;
+    if (rollCursor_ >= cellCount_) rolling_ = false;
+    vkCmdPushConstants(cmd, walkLayout_, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(push), &push);
+  }
   // All of it after a walk; only the smoke growing, this frame's share of a tick's worth.
-  if (cellCount_) {
+  const bool rollOnly = !(walkSun_ || walkSky_ || composeSun_ || composeFull_ || !lightReady_);
+  if (cellCount_ && !rollOnly) {
     const bool full = walkSun_ || walkSky_ || composeFull_ || !lightReady_;
     const uint32_t n = full ? cellCount_ : slice(cellCount_);
     WalkPush p = push;
@@ -966,8 +1002,10 @@ void TerrainPass::recordWalks(VkCommandBuffer cmd) {
                VK_ACCESS_SHADER_WRITE_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, VK_ACCESS_SHADER_READ_BIT);
   walkSky_ = walkSun_ = composeSun_ = composeFull_ = false;
   lightReady_ = true;
-  cardsDirty_ = true;  // the walks laid the sun without the cards' shadows
-  ++sunWalks_;
+  if (!rollOnly) {
+    cardsDirty_ = true;  // the walks laid the sun without the cards' shadows
+    ++sunWalks_;
+  }
 }
 
 uint32_t TerrainPass::slice(uint32_t total) const {
@@ -1289,7 +1327,7 @@ void TerrainPass::record(VkCommandBuffer cmd, VkExtent2D extent) {
   recordLiftUpload(cmd);
   const bool newList = listed != smokeListRevision_;
   bool relight = newList || (smoke_ && smoke_->growing(smokeNow_)), fullLight = newList;
-  if (light_ && skyPipeline_ && sunPipeline_ && composePipeline_ && (walkSky_ || walkSun_ || composeSun_ || !lightReady_)) {
+  if (light_ && skyPipeline_ && sunPipeline_ && composePipeline_ && (walkSky_ || walkSun_ || composeSun_ || !lightReady_ || rolling_)) {
     fullLight = fullLight || walkSun_ || walkSky_ || composeFull_ || !lightReady_;
     recordWalks(cmd);
     relight = true;
@@ -1333,18 +1371,23 @@ void TerrainPass::record(VkCommandBuffer cmd, VkExtent2D extent) {
                          0, nullptr);
     // The cards' sun shadows into the light cells (boxlight.slang cardMain):
     // when they moved, or the walks laid the sun over them again.
-    if (cardPipeline_ && light_ && lightReady_ && cellCount_ && (cardsDirty_ || cards != lastCards_)) {
+    // After a rolled slice of the sun's walks, the cards over just those cells.
+    const bool cardsAll = cardsDirty_ || cards != lastCards_;
+    if (cardPipeline_ && light_ && lightReady_ && cellCount_ && (cardsAll || rollCount_)) {
       VkMemoryBarrier mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
       mb.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
       mb.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
       vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
                            VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &mb, 0, nullptr, 0, nullptr);
-      const WalkPush push = walkPushFor(region_, top_, cellCount_, frame_.sunDir, atlasBricks_, glassy_, walkTints_, smokeCount_);
+      WalkPush push = walkPushFor(region_, top_, cellCount_, frame_.sunDir, atlasBricks_, glassy_, walkTints_, smokeCount_);
+      const uint32_t n = cardsAll ? cellCount_ : rollCount_;
+      push.glass[2] = static_cast<int32_t>(cardsAll ? 0 : rollFrom_);
+      push.glass[3] = static_cast<int32_t>(n);
       const VkDescriptorSet walkSets[2] = {walkSet_, smokeSet_};
       vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, walkLayout_, 0, 2, walkSets, 0, nullptr);
       vkCmdPushConstants(cmd, walkLayout_, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(push), &push);
       vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, cardPipeline_);
-      vkCmdDispatch(cmd, (cellCount_ + kWalkGroup - 1) / kWalkGroup, 1, 1);
+      vkCmdDispatch(cmd, (n + kWalkGroup - 1) / kWalkGroup, 1, 1);
       mb.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
       mb.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
       vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, 0, 1, &mb, 0,

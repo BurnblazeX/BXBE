@@ -226,11 +226,13 @@ void skyMain(uint3 id: SV_DispatchThreadID) {
 [shader("compute")]
 [numthreads(64, 1, 1)]
 void sunMain(uint3 id: SV_DispatchThreadID) {
-  if (int(id.x) >= params.size.w) return;
-  const int3 c = cellAt(cells[id.x]);
+  // glass.w cells from glass.z: all of them, or a turning sun's share (terrain.cpp kRollFrames).
+  if (int(id.x) >= params.glass.w) return;
+  const uint i = (uint(params.glass.z) + id.x) % uint(params.size.w);
+  const int3 c = cellAt(cells[i]);
   const float3 s = params.sun.y > 0.0 ? walk(c, params.sun.xyz, 1e30) : float3(0.0, 0.0, 0.0);
   const uint3 q = uint3(round(saturate(s) * 255.0));
-  sunWalked[id.x] = q.x | (q.y << 8) | (q.z << 16);
+  sunWalked[i] = q.x | (q.y << 8) | (q.z << 16);
 }
 
 // The sun's walk kept (sunMain), through the smoke as it is now, into the
@@ -280,20 +282,21 @@ bool cardShades(float3 p) {
 [shader("compute")]
 [numthreads(64, 1, 1)]
 void cardMain(uint3 id: SV_DispatchThreadID) {
-  if (int(id.x) >= params.size.w) return;
-  const int3 c = cellAt(cells[id.x]);
+  if (int(id.x) >= params.glass.w) return;  // glass.w cells from glass.z, as sunMain
+  const uint i = (uint(params.glass.z) + id.x) % uint(params.size.w);
+  const int3 c = cellAt(cells[i]);
   const float3 p = cellWorld(c);
   const bool shaded = cardShades(p);
-  if (!shaded && carded[id.x] == 0u) return;
-  carded[id.x] = shaded ? 1u : 0u;
+  if (!shaded && carded[i] == 0u) return;
+  carded[i] = shaded ? 1u : 0u;
   // As composeMain lays it, with the card's shadow over it.
-  const uint w = sunWalked[id.x];
+  const uint w = sunWalked[i];
   float3 sun = float3(float(w & 255u), float((w >> 8) & 255u), float((w >> 16) & 255u)) / 255.0;
   if (any(sun > 0.0)) sun *= smokeSun(p, params.sun.xyz);
   if (shaded) sun = float3(0.0, 0.0, 0.0);
   const float grey = dot(sun, float3(1.0, 1.0, 1.0)) / 3.0;
   const float tinted = any(abs(sun - grey) > 0.5 / 255.0) ? 1.0 : 0.0;
-  store(c, float4(grey, sky[id.x] * smokeSky(p), 1.0, tinted), sun);
+  store(c, float4(grey, sky[i] * smokeSky(p), 1.0, tinted), sun);
 }
 
 // The lights on cell c (its world point p): rgb the brightest that gets

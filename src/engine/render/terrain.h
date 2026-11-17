@@ -319,6 +319,10 @@ class TerrainPass {
   int walkEveryFrame_ = 0;
   uint32_t skip_ = 0;
   Vec3 walkedSun_{0, -2, 0};
+  // The sun's walks rolled over frames as it turns (the day cycle) instead of
+  // all at once: where the pass is, and the cells walked this frame (the cards go over them).
+  bool rolling_ = false;
+  uint32_t rollCursor_ = 0, rollFrom_ = 0, rollCount_ = 0;
   VkImage depth_ = VK_NULL_HANDLE;
   VmaAllocation depthMemory_ = VK_NULL_HANDLE;
   VkImageView depthView_ = VK_NULL_HANDLE;
