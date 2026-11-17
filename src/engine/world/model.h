@@ -71,6 +71,7 @@ struct ModelBox {
 
 struct Model {
   std::string name;
+  std::string path;  // under the models' folder, without .bbmodel: decor/torch (ModelLibrary)
   std::vector<ModelCube> cubes;
   std::vector<ModelBox> bounds;
   std::vector<std::string> warnings;

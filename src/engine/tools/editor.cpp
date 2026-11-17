@@ -1,4 +1,4 @@
-#include "game/editor.h"
+#include "engine/tools/editor.h"
 
 #include <algorithm>
 #include <cmath>
@@ -11,9 +11,9 @@
 #include "engine/world/ground.h"
 #include "engine/world/grid.h"
 #include "engine/world/materials.h"
-#include "game/common.h"
-#include "game/host.h"
-#include "game/models.h"
+#include "engine/common.h"
+#include "engine/host.h"
+#include "engine/models.h"
 
 namespace bxbe {
 
@@ -143,14 +143,17 @@ std::string sizeText(const std::array<int, 3>& a, const std::array<int, 3>& b, c
 
 }  // namespace
 
-Editor::Editor(GameHost& host, World& world, GameModels& models, const CameraRig& rig)
+Editor::Editor(Host& host, World& world, ModelSet& models, const CameraRig& rig)
     : host_(host), world_(world), models_(models), rig_(rig) {
   part_.material = 0;  // the first material, as WebBXB's palette starts
   addCommands(host.console);
 }
 
 void Editor::set(bool on) {
-  if (on && !on_) fly.lookFrom(rig_.eye(), rig_.pivot);  // from where the camera is
+  if (on && !on_) {  // from where the camera is, as it sees
+    fly.lookFrom(rig_.eye(), rig_.pivot);
+    fly.fov = rig_.fov;
+  }
   if (!on) {
     looking = false;  // the frame lets the mouse go
     drag_.reset();
@@ -670,7 +673,6 @@ void Editor::update(double dt) {
 void Editor::drawUi() {
   if (!on_ || !host_.windowed) return;
   DevUi& devui = host_.devui;
-  devui.drawEditor(panel());
 
   // The cursor: the outline of what a click would do.
   std::vector<Segment> segs;
@@ -740,25 +742,6 @@ std::string Editor::selectionText() const {
                      hasFacing(s) ? std::format(", facing {}", kFacingNames[facing_]) : "");
 }
 
-std::vector<std::string> Editor::panel() const {
-  std::vector<std::string> lines = {
-      "Editor (F1 to play)",
-      selectionText() + (erase_ ? "   [eraser]" : ""),
-  };
-  if (!status_.empty()) lines.push_back(status_);
-  lines.push_back(std::format("undo {}, redo {}", history_.undoCount(), history_.redoCount()));
-  lines.push_back("");
-  lines.push_back(std::format("camera {:.1f} {:.1f} {:.1f}, {:.1f} m/s", fly.position.x, fly.position.y, fly.position.z,
-                              fly.speed));
-  lines.push_back("left place, right remove, drag a row (R turns it), Shift+drag a box");
-  lines.push_back("middle click picks up, Q/E turn, F state (Shift+F a placed model's), X eraser");
-  lines.push_back("right drag looks, WASD Space C fly, Ctrl+Z/Y undo/redo, Ctrl+S save");
-  const auto& placements = models_.placements();
-  lines.push_back(std::format("models: {} in assets, {} placed{}", models_.library().all().size(), placements.placed.size(),
-                              placements.missing.empty() ? "" : std::format(", {} names without art", placements.missing.size())));
-  return lines;
-}
-
 // --- Commands ---
 
 void Editor::addCommands(Console& console) {
@@ -805,9 +788,10 @@ void Editor::addCommands(Console& console) {
       [this](const CommandArgs& a, CommandOutput& out) {
         const auto usage = [&] { out.fail("usage: see `help edit`"); };
         if (a.size() == 1) {
-          for (const auto& l : panel()) {
-            if (!l.empty()) out.print(l);
-          }
+          out.print(selectionText() + (erase_ ? "   [eraser]" : ""));
+          out.print("under the cursor: " + hoverText());
+          if (!status_.empty()) out.print(status_);
+          out.print(std::format("undo {}, redo {}", history_.undoCount(), history_.redoCount()));
           return;
         }
         const std::string& verb = a[1];

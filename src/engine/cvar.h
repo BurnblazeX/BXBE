@@ -43,6 +43,10 @@ class Cvar {
   std::string defaultText() const;
   std::string describe() const;  // "name = value (default, limits): help"
   bool isDefault() const { return value_ == default_; }
+  // Int and Float: the limits; Enum: its choices (the panel's sliders and lists).
+  double min() const { return min_; }
+  double max() const { return max_; }
+  const std::vector<std::string>& choices() const { return choices_; }
 
   // Parses `text`, checks it against the type and limits, and takes it.
   // On failure the value is unchanged and `error` says why.

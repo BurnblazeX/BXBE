@@ -18,7 +18,7 @@ class Store;
 
 // What the program lends the game. window and targetSize are filled in once
 // the window exists; the game reads them only from its frame calls and commands.
-struct GameHost {
+struct Host {
   CvarRegistry& cvars;
   Console& console;
   Renderer& renderer;

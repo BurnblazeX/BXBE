@@ -36,6 +36,8 @@ class GameArt {
   bool spritesChanged() const;
   bool watching() const;  // asset_watch
 
+  const TerrainArt& terrain() const { return terrain_; }
+  uint64_t terrainGeneration() const { return terrainGeneration_; }  // changes with every load
   const SpriteSet& sprites() const { return sprites_; }
   const SpriteProfile& profile() const { return profile_; }
   // The character's animation: animName's, else walk, else the first there is.

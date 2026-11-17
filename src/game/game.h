@@ -5,7 +5,7 @@
 // The world and what's in it: the zone, the player, the camera, game time,
 // the art and models, smoke and lights, interiors and the editor. The
 // program (main.cpp) owns the window, the device and the frame loop, and
-// lends the game what it needs (GameHost). Each frame it calls, in order:
+// lends the game what it needs (Host). Each frame it calls, in order:
 //   handleEvent()  for each mouse and key event the dev UI didn't take
 //   drawUi()       the editor's panel and the touch buttons, windowed
 //   reload()       art changed on disk, a zone that loaded (the player spawns)
@@ -31,11 +31,13 @@
 #include "engine/sim/clock.h"
 #include "engine/world/world.h"
 #include "game/art.h"
-#include "game/common.h"
-#include "game/editor.h"
-#include "game/host.h"
+#include "engine/common.h"
+#include "engine/tools/editor.h"
+#include "engine/host.h"
 #include "game/interior_lift.h"
-#include "game/models.h"
+#include "engine/models.h"
+#include "engine/tools/panel.h"
+#include "engine/tools/panel_icons.h"
 #include "game/player.h"
 #include "game/spells.h"
 #include "game/torches.h"
@@ -48,7 +50,7 @@ class Game {
  public:
   // Registers the game's cvars and commands (before the config is read),
   // loads the art and models.
-  explicit Game(GameHost& host);
+  explicit Game(Host& host);
   Game(const Game&) = delete;
   Game& operator=(const Game&) = delete;
 
@@ -69,8 +71,9 @@ class Game {
   // The mouse as a point of the picture, while it's over the window.
   std::optional<std::pair<double, double>> mousePoint() const;
   bool following() const { return player_.present && !player_.freeCam; }
+  void addDebugSections();  // the side panel's Debug tab (debug_panel.cpp)
 
-  GameHost& host_;
+  Host& host_;
   World world_;
   Cvar& startZone_;
   CameraRig rig_;
@@ -89,8 +92,10 @@ class Game {
   Torches torches_;
   SmokeSpells smoke_;
   Player player_;
-  GameModels models_;
+  ModelSet models_;
   Editor editor_;
+  PanelIcons icons_;
+  SidePanel panel_;
 };
 
 }  // namespace bxbe

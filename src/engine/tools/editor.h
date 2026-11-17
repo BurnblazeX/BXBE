@@ -31,9 +31,10 @@
 // Removing a block takes the models standing on it or hanging from it.
 //
 // Every edit goes through the history (world/edit.h): one click, drag or
-// box is one undo. The panel is a stand-in until the user's design: the
-// selection is picked by the middle click or `edit select`. `edit` drives
-// it all from the console, by pixels of the picture, for tests.
+// box is one undo. The selection is picked in the side panel's Editor tab
+// (engine/tools/panel.h: materials, the tile's shape, objects), by the middle click
+// or by `edit select`. `edit` drives it all from the console, by pixels of
+// the picture, for tests.
 #include <SDL3/SDL.h>
 
 #include <array>
@@ -47,12 +48,14 @@
 namespace bxbe {
 
 class Console;
-class GameModels;
-struct GameHost;
+class ModelSet;
+class PanelIcons;
+struct Host;
+struct TerrainArt;
 
 class Editor {
  public:
-  Editor(GameHost& host, World& world, GameModels& models, const CameraRig& rig);
+  Editor(Host& host, World& world, ModelSet& models, const CameraRig& rig);
   Editor(const Editor&) = delete;
   Editor& operator=(const Editor&) = delete;
 
@@ -64,8 +67,11 @@ class Editor {
   void handleEvent(const SDL_Event& e);
   // The frame: flying by the keys, the target under the pointer.
   void update(double dt);
-  // The panel, and the cursor's outline over the picture (windowed).
+  // The cursor's outline over the picture (windowed).
   void drawUi();
+  // The side panel's Editor tab (inside its window): materials, the tile's
+  // shapes, objects by folder, and the details.
+  void drawPanel(PanelIcons& icons, const TerrainArt& art, uint64_t artGeneration);
   // A zone loaded: the history was the last zone's.
   void zoneLoaded();
 
@@ -136,12 +142,12 @@ class Editor {
   void redo();
   void save();
 
-  std::vector<std::string> panel() const;
   std::string selectionText() const;
+  std::string hoverText() const;  // what's under the cursor
 
-  GameHost& host_;
+  Host& host_;
   World& world_;
-  GameModels& models_;
+  ModelSet& models_;
   const CameraRig& rig_;
   bool on_ = false;
 

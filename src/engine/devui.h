@@ -20,6 +20,7 @@
 struct SDL_Window;
 union SDL_Event;
 struct ImGuiInputTextCallbackData;
+struct ImTextureData;
 struct ImVec4;
 
 namespace bxbe {
@@ -52,15 +53,21 @@ class DevUi {
   void newFrame();
   void drawConsole(Console& console);
   void drawVersion(const std::string& version);  // bottom right
-  // The editor's panel, top left: its lines (an empty one a separator).
-  void drawEditor(const std::vector<std::string>& lines);
+  // The side panel's icons: one RGBA8 picture (sRGB, rows top-down) that
+  // replaces the last, after waiting for the GPU to be done with it - so set
+  // it before anything this frame draws from the old one. The pixels are
+  // kept: a new device gets them again.
+  void setIconSheet(std::vector<uint8_t> rgba, int width, int height);
+  // ImGui's texture for it (ImTextureData::GetTexRef); null until set.
+  ImTextureData* iconSheet() const { return icons_; }
   // Over everything, in the window's coordinates: line segments (x0, y0, x1,
   // y1) in a colour (0xRRGGBB), and a label (the editor's cursor and drag size).
   void drawOverlayLines(const std::vector<std::array<float, 4>>& segments, uint32_t rgb);
   void drawOverlayText(float x, float y, const std::string& text);
   // Phones: Q, E, Cast and the console key as buttons, bottom left.
   // Returns the one tapped ('q', 'e', 'c' or '`'), else 0. casting lights Cast.
-  char drawTouchButtons(bool casting, bool torching = false);
+  // left: window coordinates they start right of (a panel open there).
+  char drawTouchButtons(bool casting, bool torching = false, float left = 0);
   // Whether a point (window coordinates) is on last frame's buttons: a tap
   // there isn't a click on the world.
   bool overTouchButtons(float x, float y) const;
@@ -84,6 +91,8 @@ class DevUi {
   ImVec4 colour(const ImVec4& theme) const;  // the theme's colour, as the target wants it
   unsigned plain(uint32_t rgb, float alpha = 1) const;  // an sRGB colour, as the target wants it (no theme)
   void applyTheme();
+  void makeIconTexture();
+  void dropIconTexture();
 
   SDL_Window* window_ = nullptr;
   bool faded_ = true;   // the faded grey-blue theme (devui_theme)
@@ -126,6 +135,11 @@ class DevUi {
   void buildPerfPicture(const PerfGraph& graph, float width, float graphH);
   PerfPicture perf_;
   float touchRect_[4] = {};  // x0, y0, x1, y1; empty when not drawn
+
+  VkDevice device_ = VK_NULL_HANDLE;
+  ImTextureData* icons_ = nullptr;
+  std::vector<uint8_t> iconRgba_;
+  int iconWidth_ = 0, iconHeight_ = 0;
 };
 
 }  // namespace bxbe

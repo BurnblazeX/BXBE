@@ -21,7 +21,7 @@
 
 namespace bxbe {
 
-Game::Game(GameHost& host)
+Game::Game(Host& host)
     : host_(host),
       startZone_(host.cvars.addString("start_zone", "dev_level", "the zone loaded at start (empty: none)")),
       timeScale_(host.cvars.addFloat("timescale", 1, 0, 10, "game speed: real seconds to game seconds", CvarSession)),
@@ -38,8 +38,11 @@ Game::Game(GameHost& host)
       smoke_(world_, host.renderer, host.console, ticks_, pick_),
       player_(world_, art_, ticks_, host.console, pick_),
       models_(host.assetsDir, world_, torches_.lights, host.renderer, host.console, pick_),
-      editor_(host, world_, models_, rig_) {
+      editor_(host, world_, models_, rig_),
+      icons_(host.assetsDir),
+      panel_(host, editor_, touchButtons_) {
   Console& console = host.console;
+  addDebugSections();
   // The world: empty until a zone loads (load dev_level).
   addWorldCommands(console, world_, {host.levelsDir, host.programDir / "levels"});
 
@@ -115,11 +118,9 @@ std::optional<std::pair<double, double>> Game::mousePoint() const {
 void Game::handleEvent(const SDL_Event& e) {
   DevUi& devui = host_.devui;
   SDL_Window* window = host_.window;
-  // F1 goes in and out of the editor; while it's on, it takes the mouse and keys.
-  if (e.type == SDL_EVENT_KEY_DOWN && !e.key.repeat && e.key.scancode == SDL_SCANCODE_F1) {
-    editor_.set(!editor_.on());
-    return;
-  }
+  // F1 and F2 open and close the side panel (F1 the editor); while the editor's
+  // on, it takes the mouse and keys.
+  if (panel_.handleEvent(e)) return;
   if (editor_.on()) {
     editor_.handleEvent(e);
     return;
@@ -130,7 +131,8 @@ void Game::handleEvent(const SDL_Event& e) {
       // (on a button): a touch is the UI's only on the buttons, or with the console open.
       if (e.button.button != SDL_BUTTON_LEFT ||
           !(e.button.which == SDL_TOUCH_MOUSEID && !devui.consoleOpen() ? true : !devui.wantsMouse()) ||
-          (touchButtons_.getBool() && devui.overTouchButtons(e.button.x, e.button.y))) {
+          (touchButtons_.getBool() &&
+           (devui.overTouchButtons(e.button.x, e.button.y) || panel_.covers(e.button.x, e.button.y)))) {
         break;
       }
       int ww = 0, wh = 0;
@@ -176,9 +178,10 @@ void Game::handleEvent(const SDL_Event& e) {
 
 void Game::drawUi() {
   DevUi& devui = host_.devui;
+  panel_.draw([this] { editor_.drawPanel(icons_, art_.terrain(), art_.terrainGeneration()); });
   editor_.drawUi();
   if (touchButtons_.getBool()) {
-    const char tapped = devui.drawTouchButtons(smoke_.armed(), torches_.holding);
+    const char tapped = devui.drawTouchButtons(smoke_.armed(), torches_.holding, panel_.open() ? panel_.right() : 0);
     if (tapped == 't') torches_.holding = !torches_.holding;
     if (tapped == 'q') rig_.turn(1);
     if (tapped == 'e') rig_.turn(-1);
@@ -195,6 +198,7 @@ void Game::reload(long long frame) {
     if (art_.terrainChanged()) art_.loadTerrain();
     if (models_.filesChanged()) models_.load();
     if (art_.spritesChanged()) art_.loadSprites();
+    icons_.checkFiles();
   }
   if (world_.loads() != rigLoads_) {
     rigLoads_ = world_.loads();

@@ -6,10 +6,11 @@
 // phones the Cast button readies it for the next tap on the world, and two
 // quick taps clear. The smoke's clock is game time (headless, a frame is a
 // tick). `smoke` casts, chooses and lists from the console.
+#include <algorithm>
 #include <string>
 
 #include "engine/world/smoke.h"
-#include "game/common.h"
+#include "engine/common.h"
 
 namespace bxbe {
 
@@ -32,6 +33,11 @@ class SmokeSpells {
   // Takes the readied cast, if there is one.
   bool takeArmed() { return std::exchange(armed_, false); }
   bool armed() const { return armed_; }
+  // What F casts: the spell, and the level it's cast at (1-9).
+  const CloudSpell& spell() const { return *spell_; }
+  void choose(const CloudSpell& spell) { spell_ = &spell; }
+  int level() const { return level_; }
+  void setLevel(int level) { level_ = std::clamp(level, 1, kMaxCastLevel); }
 
   // The frame: the smoke round the bodies in it, on its clock, to the renderer.
   void update(const SmokeCells& bodies);

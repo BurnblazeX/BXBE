@@ -343,7 +343,7 @@ int run(const Args& args, const Store& store) {
 #endif
     return store.dir() / "levels";
   }();
-  GameHost host{cvars, console, renderer, devui, store, g_programDir, assetsDir, levelsDir, windowed};
+  Host host{cvars, console, renderer, devui, store, g_programDir, assetsDir, levelsDir, windowed};
   host.targetSize = [] { return std::pair<uint32_t, uint32_t>{0, 0}; };  // until there's a picture
   Game game(host);
 

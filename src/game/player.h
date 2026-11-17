@@ -21,7 +21,7 @@
 
 #include "engine/sim/clock.h"
 #include "engine/world/character.h"
-#include "game/common.h"
+#include "engine/common.h"
 
 namespace bxbe {
 

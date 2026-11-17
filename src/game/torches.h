@@ -8,7 +8,7 @@
 #include <string>
 
 #include "engine/world/lights.h"
-#include "game/common.h"
+#include "engine/common.h"
 
 namespace bxbe {
 

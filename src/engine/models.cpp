@@ -1,4 +1,4 @@
-#include "game/models.h"
+#include "engine/models.h"
 
 #include <format>
 
@@ -10,7 +10,7 @@
 
 namespace bxbe {
 
-GameModels::GameModels(const std::filesystem::path& assetsDir, World& world, Lights& lights, Renderer& renderer,
+ModelSet::ModelSet(const std::filesystem::path& assetsDir, World& world, Lights& lights, Renderer& renderer,
                        Console& console, const TilePicker& pick)
     : objectsDir_(assetsDir / "objects"), texturesDir_(assetsDir / "textures" / "objects"), world_(world), lights_(lights) {
   load();
@@ -70,7 +70,7 @@ GameModels::GameModels(const std::filesystem::path& assetsDir, World& world, Lig
       });
 }
 
-std::string GameModels::filesStamp() const {
+std::string ModelSet::filesStamp() const {
   std::string out;
   std::error_code ec;
   for (const auto& dir : {objectsDir_, texturesDir_}) {
@@ -84,7 +84,7 @@ std::string GameModels::filesStamp() const {
   return out;
 }
 
-void GameModels::place() {
+void ModelSet::place() {
   const std::vector<std::string> missingBefore = placements_.missing;
   placements_.rebuild(world_, library_);
   lights_.setModelLights(placements_.lights());
@@ -96,7 +96,7 @@ void GameModels::place() {
   }
 }
 
-void GameModels::load() {
+void ModelSet::load() {
   library_.load(objectsDir_);
   stamp_ = filesStamp();
   for (const auto& e : library_.errors()) log::warn("models: {}", e);

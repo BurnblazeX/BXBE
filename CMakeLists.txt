@@ -97,6 +97,12 @@ add_library(bxbe_engine STATIC
   src/engine/render/terrain_interior.cpp
   src/engine/render/boxlight.cpp
   src/engine/render/textures.cpp
+  src/engine/render/icons.cpp
+  src/engine/models.cpp
+  src/engine/tools/editor.cpp
+  src/engine/tools/editor_panel.cpp
+  src/engine/tools/panel.cpp
+  src/engine/tools/panel_icons.cpp
   src/engine/render/sprites.cpp
   src/engine/render/image_array.cpp
   src/engine/world/character.cpp
@@ -126,9 +132,8 @@ endif()
 set(BXBE_GAME_SOURCES
   src/game/game.cpp
   src/game/art.cpp
-  src/game/models.cpp
   src/game/player.cpp
-  src/game/editor.cpp
+  src/game/debug_panel.cpp
   src/game/spells.cpp
   src/game/torches.cpp
   src/game/interior_lift.cpp)
@@ -234,7 +239,7 @@ add_executable(bxbe_tests tests/main.cpp tests/tier_tests.cpp tests/store_tests.
                           tests/clock_tests.cpp tests/rng_tests.cpp tests/movement_tests.cpp
                           tests/terrain_tests.cpp tests/boxlight_tests.cpp tests/art_tests.cpp
                           tests/perf_tests.cpp tests/smoke_tests.cpp tests/model_tests.cpp
-                          tests/interior_tests.cpp tests/edit_tests.cpp)
+                          tests/interior_tests.cpp tests/edit_tests.cpp tests/icon_tests.cpp)
 target_link_libraries(bxbe_tests PRIVATE bxbe_engine doctest::doctest)
 target_compile_definitions(bxbe_tests PRIVATE BXBE_SOURCE_DIR="${CMAKE_SOURCE_DIR}")
 add_test(NAME bxbe_tests COMMAND bxbe_tests)

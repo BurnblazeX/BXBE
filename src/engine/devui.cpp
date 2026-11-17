@@ -2,6 +2,7 @@
 
 #include <SDL3/SDL.h>
 #include <imgui.h>
+#include <imgui_internal.h>  // RegisterUserTexture
 #include <imgui_impl_sdl3.h>
 #include <imgui_impl_vulkan.h>
 
@@ -89,7 +90,9 @@ bool DevUi::initGpu(Gpu& gpu, const RenderTarget& swapchain) {
   }
   renderPass_ = swapchain.renderPass();
   quarterTurns_ = swapchain.quarterTurns();
+  device_ = gpu.device;
   gpu_ = true;
+  makeIconTexture();  // the last device's icons, again
   if (!ImGui::GetMainViewport()->PlatformHandle) {
     log::error("ImGui lost the main window: the console won't take input");
     return false;
@@ -139,6 +142,7 @@ void DevUi::shutdownGpu() {
     frame_ = false;
   }
   if (gpu_) {
+    dropIconTexture();
     ImGui_ImplVulkan_Shutdown();
     ImGui_ImplSDL3_Shutdown();
   }
@@ -522,11 +526,11 @@ void DevUi::drawPerfGraph(const PerfGraph& g, const PerfGraphInfo& info) {
   ImGui::End();
 }
 
-char DevUi::drawTouchButtons(bool casting, bool torching) {
+char DevUi::drawTouchButtons(bool casting, bool torching, float left) {
   const ImGuiViewport* vp = ImGui::GetMainViewport();
   const float scale = ImGui::GetStyle().FontScaleDpi;
   const float pad = 12.0f * scale, size = 56.0f * scale;
-  ImGui::SetNextWindowPos(ImVec2(vp->WorkPos.x + pad, vp->WorkPos.y + vp->WorkSize.y - pad), ImGuiCond_Always,
+  ImGui::SetNextWindowPos(ImVec2(std::max(vp->WorkPos.x, left) + pad, vp->WorkPos.y + vp->WorkSize.y - pad), ImGuiCond_Always,
                           ImVec2(0.0f, 1.0f));
   ImGui::SetNextWindowBgAlpha(0.35f);
   const ImGuiWindowFlags flags = ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_AlwaysAutoResize |
@@ -552,22 +556,45 @@ char DevUi::drawTouchButtons(bool casting, bool torching) {
   return tapped;
 }
 
-void DevUi::drawEditor(const std::vector<std::string>& lines) {
-  const ImGuiViewport* vp = ImGui::GetMainViewport();
-  const float pad = 12.0f * ImGui::GetStyle().FontScaleDpi;
-  ImGui::SetNextWindowPos(ImVec2(vp->WorkPos.x + pad, vp->WorkPos.y + pad), ImGuiCond_FirstUseEver);
-  ImGui::SetNextWindowBgAlpha(0.8f);
-  if (ImGui::Begin("Editor", nullptr,
-                   ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoFocusOnAppearing)) {
-    for (const std::string& l : lines) {
-      if (l.empty()) {
-        ImGui::Separator();
-      } else {
-        ImGui::TextUnformatted(l.c_str());
-      }
-    }
+void DevUi::setIconSheet(std::vector<uint8_t> rgba, int width, int height) {
+  iconRgba_ = std::move(rgba);
+  iconWidth_ = width;
+  iconHeight_ = height;
+  if (!gpu_) return;
+  dropIconTexture();
+  makeIconTexture();
+}
+
+void DevUi::makeIconTexture() {
+  if (!gpu_ || icons_ || iconRgba_.empty() || iconWidth_ <= 0 || iconHeight_ <= 0) return;
+  icons_ = IM_NEW(ImTextureData)();
+  icons_->Create(ImTextureFormat_RGBA32, iconWidth_, iconHeight_);
+  // ImGui's shader writes what it samples: into an sRGB target the pixels go
+  // in linear (as the theme's colours do).
+  uint8_t* out = icons_->Pixels;
+  const size_t n = std::min(iconRgba_.size(), static_cast<size_t>(iconWidth_) * iconHeight_ * 4);
+  for (size_t i = 0; i < n; ++i) {
+    const uint8_t v = iconRgba_[i];
+    out[i] = linear_ && i % 4 != 3 ? static_cast<uint8_t>(std::lround(srgbToLinear(v / 255.0f) * 255.0f)) : v;
   }
-  ImGui::End();
+  icons_->UseColors = true;
+  icons_->SetStatus(ImTextureStatus_WantCreate);
+  ImGui::RegisterUserTexture(icons_);
+}
+
+void DevUi::dropIconTexture() {
+  if (!icons_) return;
+  if (icons_->TexID != ImTextureID_Invalid) {
+    // The backend frees it now (not frames later): frames in flight may still read it.
+    if (device_) vkDeviceWaitIdle(device_);
+    icons_->DestroyPixels();  // so it stays destroyed, not made again
+    icons_->UnusedFrames = 1 << 20;
+    icons_->SetStatus(ImTextureStatus_WantDestroy);
+    ImGui_ImplVulkan_UpdateTexture(icons_);
+  }
+  ImGui::UnregisterUserTexture(icons_);
+  IM_DELETE(icons_);
+  icons_ = nullptr;
 }
 
 void DevUi::drawOverlayLines(const std::vector<std::array<float, 4>>& segments, uint32_t rgb) {

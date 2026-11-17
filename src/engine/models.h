@@ -11,7 +11,7 @@
 #include <string>
 
 #include "engine/world/model.h"
-#include "game/common.h"
+#include "engine/common.h"
 
 namespace bxbe {
 
@@ -19,12 +19,12 @@ class Console;
 class Lights;
 class Renderer;
 
-class GameModels {
+class ModelSet {
  public:
-  GameModels(const std::filesystem::path& assetsDir, World& world, Lights& lights, Renderer& renderer, Console& console,
+  ModelSet(const std::filesystem::path& assetsDir, World& world, Lights& lights, Renderer& renderer, Console& console,
              const TilePicker& pick);
-  GameModels(const GameModels&) = delete;
-  GameModels& operator=(const GameModels&) = delete;
+  ModelSet(const ModelSet&) = delete;
+  ModelSet& operator=(const ModelSet&) = delete;
 
   // The library again from the files, then placed.
   void load();

@@ -441,6 +441,8 @@ void ModelLibrary::load(const std::filesystem::path& dir) {
     }
     std::string error;
     if (std::optional<Model> m = loadBBModel(it->path(), name, &error)) {
+      const std::u8string generic = rel.generic_u8string();
+      m->path.assign(generic.begin(), generic.end());
       models_.insert_or_assign(name, std::move(*m));
     } else {
       errors_.push_back(std::format("{}: {}", name, error));
