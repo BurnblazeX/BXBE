@@ -13,6 +13,7 @@
 #include "engine/renderer.h"
 #include "engine/store.h"
 #include "engine/world/ground.h"
+#include "engine/world/exits.h"
 #include "engine/world/gridwalk.h"
 #include "engine/world/interior.h"
 #include "engine/world/movement.h"
@@ -64,6 +65,11 @@ Game::Game(Host& host)
                        out.print(std::format("day {}, {:02}:{:02} (tick {}), the day cycle {}", worldClock_.day(), minutes / 60,
                                              minutes % 60, ticks_.tick(), worldClock_.running ? "running" : "stopped"));
                      });
+  console.addCommand("use", "use", "what F does (Use on phones): the exit the player stands on, else the thing in reach",
+                     [this](const CommandArgs&, CommandOutput& out) {
+                       if (!exitHere() && !interactions_.target()) return out.fail("no exit here and nothing in reach");
+                       use();
+                     });
   console.addCommand("cam", "cam [turn <quarters> | at <x> <z> [y] | fov <degrees>]",
                      "the camera: where it looks, or turn it (Q/E) or stand its pivot (and the player) on a column, settled at "
                      "once; fov sets its field of view (tests: a close look; 0 the framing's again)",
@@ -90,6 +96,24 @@ Game::Game(Host& host)
 }
 
 std::string Game::startZone() const { return startZone_.getString(); }
+
+// The exit the player stands on, if any (WebBXB: F takes it, before anything else).
+const Exit* Game::exitHere() const {
+  if (!player_.present || editor_.on()) return nullptr;
+  const Cell at = spotTile(player_.character.walker.spot);
+  return exitAt(world_.exits, at.x, at.y, at.z);
+}
+
+// F, or Use on phones: through the exit stood on, else the thing in reach.
+void Game::use() {
+  if (const Exit* e = exitHere()) {
+    log::info("exit: to {} ({})", e->target, e->spawn);
+    exitSpawn_ = e->spawn;
+    host_.console.exec("load " + e->target);
+    return;
+  }
+  if (interactions_.target()) log::info("interact: {}", interactions_.useTarget());
+}
 
 std::optional<Cell> Game::pickAt(double sx, double sy, Vec3* hit) const {
   const auto [w, h] = host_.targetSize();
@@ -177,8 +201,8 @@ void Game::handleEvent(const SDL_Event& e) {
       // F uses what's in reach (the prompt over it), else casts the chosen
       // cloud spell on the tile under the pointer; Shift+F clears the smoke.
       if (e.key.scancode == SDL_SCANCODE_F) {
-        if (!(e.key.mod & SDL_KMOD_SHIFT) && interactions_.target()) {
-          log::info("interact: {}", interactions_.useTarget());
+        if (!(e.key.mod & SDL_KMOD_SHIFT) && (exitHere() || interactions_.target())) {
+          use();
         } else if (e.key.mod & SDL_KMOD_SHIFT) {
           smoke_.clear();
         } else if (const auto p = mousePoint()) {
@@ -203,8 +227,8 @@ void Game::drawUi() {
                 std::span<const Character* const>(shown, player_.present ? 1 : 0));
   }
   // On phones the Use button, while there's something in reach (outlined).
-  if (touchButtons_.getBool() && devui.drawUseButton(interactions_.target() && !editor_.on() ? "Use" : "")) {
-    log::info("interact: {}", interactions_.useTarget());
+  if (touchButtons_.getBool() && devui.drawUseButton((interactions_.target() || exitHere()) && !editor_.on() ? "Use" : "")) {
+    use();
   }
   panel_.draw([this] { editor_.drawPanel(icons_, art_.terrain(), art_.terrainGeneration()); });
   editor_.drawUi();
@@ -233,7 +257,8 @@ void Game::reload(long long frame) {
     smoke_.clear();  // its cells were the last zone's
     editor_.zoneLoaded();
     player_.remove();
-    if (const Spawn* start = world_.spawn()) {
+    const std::string spawnName = std::exchange(exitSpawn_, "start");
+    if (const Spawn* start = world_.spawn(spawnName)) {
       const Cell at{start->at[0], start->at[1], start->at[2]};
       rig_.pivot = standPosition(world_, at);
       player_.spawn(at);

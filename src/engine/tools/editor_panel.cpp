@@ -13,6 +13,7 @@
 #include "engine/render/textures.h"
 #include "engine/world/materials.h"
 #include "engine/tools/editor.h"
+#include "engine/world/trees.h"
 #include "engine/host.h"
 #include "engine/models.h"
 #include "engine/tools/panel.h"
@@ -189,11 +190,28 @@ void Editor::drawPanel(PanelIcons& icons, const TerrainArt& art, uint64_t artGen
           }
           const ImVec2 p = ImGui::GetItemRectMin();
           ImDrawList* dl = ImGui::GetWindowDrawList();
-          if (const PanelIcons::Icon* icon = icons.model(m->name)) drawIcon(dl, sheet, *icon, p, rowSlot);
+          // The thumbnail of the state selected (cycled with F), else the model's own.
+          const std::string shown = selected ? model_ : m->name;
+          const PanelIcons::Icon* icon = icons.model(shown);
+          if (!icon) icon = icons.model(m->name);
+          if (icon) drawIcon(dl, sheet, *icon, p, rowSlot);
           const size_t slash = m->path.rfind('/');
           const std::string label = slash == std::string::npos ? m->path : m->path.substr(slash + 1);
-          dl->AddText(ImVec2(p.x + rowSlot + st.ItemSpacing.x, p.y + (rowSlot - ImGui::GetTextLineHeight()) * 0.5f),
-                      ImGui::GetColorU32(ImGuiCol_Text), label.c_str());
+          // Under the name: its states, cubes and light.
+          int states = 1;
+          for (std::string s = nextModelState(models_.library(), m->name); s != m->name && states < 64;
+               s = nextModelState(models_.library(), s)) {
+            ++states;
+          }
+          const Model* sm = models_.library().find(shown);
+          if (!sm) sm = m;
+          std::string details = std::format("{} cube{}", sm->cubes.size(), sm->cubes.size() == 1 ? "" : "s");
+          if (states > 1) details = std::format("{} states ({}), ", states, shown.substr(shown.rfind('_') + 1)) + details;
+          if (sm->lightTiles) details += std::format(", light {}", *sm->lightTiles);
+          const float line = ImGui::GetTextLineHeight(), x = p.x + rowSlot + st.ItemSpacing.x;
+          const float top = p.y + (rowSlot - 2 * line) * 0.5f;
+          dl->AddText(ImVec2(x, top), ImGui::GetColorU32(ImGuiCol_Text), label.c_str());
+          dl->AddText(ImVec2(x, top + line), ImGui::GetColorU32(ImGuiCol_TextDisabled), details.c_str());
           std::string tip = m->name;
           if (const std::string next = nextModelState(models_.library(), m->name); next != m->name) {
             tip += ": F for";
@@ -205,6 +223,28 @@ void Editor::drawPanel(PanelIcons& icons, const TerrainArt& art, uint64_t artGen
           }
           ImGui::SetItemTooltip("%s", tip.c_str());
           ImGui::PopID();
+        }
+      }
+      ImGui::EndChild();
+      ImGui::EndTabItem();
+    }
+    // Foliage: the generated trees (world/trees.h), placed as their names.
+    if (ImGui::BeginTabItem("foliage")) {
+      static int age = 160, seed = 1;
+      if (ImGui::BeginChild("##foliage", ImVec2(0, objectsH), ImGuiChildFlags_Borders)) {
+        ImGui::SliderInt("age", &age, 1, 500);
+        ImGui::InputInt("seed", &seed);
+        if (ImGui::Button("random seed")) seed = static_cast<int>(ImGui::GetTime() * 1000) % 1000000;
+        for (const TreeSpecies& s : treeSpecies()) {
+          const std::string name = treeName(s.name, seed, age);
+          if (ImGui::Selectable(s.name.c_str(), !block && model_.starts_with("tree_" + s.name + "#"))) {
+            kind_ = Kind::Model;
+            model_ = name;
+            status_ = "selected " + selectionText();
+          }
+        }
+        if (!block && model_.starts_with("tree_")) {
+          if (const auto n = parseTreeName(model_); n && (n->age != age || n->seed != seed)) model_ = treeName(n->species, seed, age);
         }
       }
       ImGui::EndChild();

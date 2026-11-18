@@ -1,4 +1,5 @@
 #include "engine/tools/editor.h"
+#include "engine/world/trees.h"
 
 #include <algorithm>
 #include <cmath>
@@ -241,6 +242,12 @@ std::optional<Editor::Plan> Editor::plan(const Target& t) {
   if (t.hit.model >= 0) return std::nullopt;
   if (kind_ == Kind::Block) return blockPlan(t);
   const Model* model = models_.library().find(model_);
+  if (!model) {  // a tree (tree_<species>#<seed>@<age>): its species' bark stands in; it's grown once placed
+    if (const auto tree = parseTreeName(model_)) {
+      const auto it = models_.library().trees().find("tree_" + tree->species);
+      if (it != models_.library().trees().end()) model = &it->second;
+    }
+  }
   if (!model) return std::nullopt;
   const auto [nx, ny, nz] = t.hit.normal;
   const auto [gx, gy, gz] = t.gat;
@@ -783,7 +790,7 @@ void Editor::addCommands(Console& console) {
         const std::string& verb = a[1];
         if (verb == "select") {
           if (a.size() == 4 && a[2] == "model") {
-            if (!models_.library().find(a[3])) return out.fail(std::format("no model {} (models lists them)", a[3]));
+            if (!models_.library().find(a[3]) && !parseTreeName(a[3])) return out.fail(std::format("no model {} (models lists them)", a[3]));
             kind_ = Kind::Model;
             model_ = a[3];
           } else if (a.size() >= 3 && a.size() <= 5) {

@@ -81,6 +81,9 @@ class Game {
   CameraRig rig_;
   uint64_t rigLoads_ = 0;
   bool touchPointer_ = false;  // the pointer's last move was a finger's
+  std::string exitSpawn_ = "start";  // where the next zone's player stands (an exit's spawn)
+  const Exit* exitHere() const;
+  void use();
   static constexpr uint64_t kHeldRepathMs = 120;  // the held button's re-path, at most this often
   uint64_t heldRepathAt_ = 0;
   TickClock ticks_;

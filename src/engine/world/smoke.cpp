@@ -187,7 +187,12 @@ SmokeCloud createSmokeCloud(const World& world, const Cell& tile, const CloudSpe
         w = part && isGlassMaterial(part->material) ? 3 : 1;
       } else {
         const int64_t key = smokeKey(over[0] + i, over[1] + j, over[2] + k);
-        w = std::any_of(taken.begin(), taken.end(), [&](const SmokeCells* s) { return s && s->contains(key); }) ? 2 : 0;
+        const auto grid = [](double m) { return static_cast<int>(std::floor((m + kBlockMetres / 2) / kBoxMetres)); };
+        // A model's Grid cell (its bounding boxes, world.h GridSolids) walls it as another cloud's does.
+        w = world.solids.has(grid(p.x), grid(p.y), grid(p.z)) ||
+                    std::any_of(taken.begin(), taken.end(), [&](const SmokeCells* s) { return s && s->contains(key); })
+                ? 2
+                : 0;
       }
     }
     return w;
