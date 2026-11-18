@@ -29,6 +29,7 @@ namespace bxbe {
 struct Spawn {
   std::string name;
   std::array<int, 3> at{};  // the cell stood on
+  bool operator==(const Spawn&) const = default;
 };
 
 // A tile's cell; for an entity, the cell of the block it stands on.

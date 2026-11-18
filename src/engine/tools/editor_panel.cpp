@@ -3,6 +3,7 @@
 #include <imgui.h>
 
 #include <algorithm>
+#include <climits>
 #include <cmath>
 #include <format>
 #include <map>
@@ -59,6 +60,37 @@ std::string partText(const Part& p, const char* facing) {
                      hasFacing(s) && facing ? std::format(", facing {}", facing) : "");
 }
 
+// A tree's side view, looking north: its wood brown, its leaves green, the
+// nearer lighter; standing on the square's floor, as big as fits.
+void drawTreePreview(ImDrawList* dl, ImVec2 p, float size, const TreeBoxes& tree) {
+  const ImVec2 q(p.x + size, p.y + size);
+  dl->AddRectFilled(p, q, ImGui::GetColorU32(ImGuiCol_FrameBg));
+  int x0 = INT_MAX, x1 = INT_MIN, y1 = INT_MIN, z0 = INT_MAX, z1 = INT_MIN;
+  for (const auto* set : {&tree.wood, &tree.leaves}) {
+    for (const TreeBox& b : *set) {
+      x0 = std::min(x0, b[0]), x1 = std::max(x1, b[3]), y1 = std::max(y1, b[4]);
+      z0 = std::min(z0, b[2]), z1 = std::max(z1, b[5]);
+    }
+  }
+  if (x0 > x1) return;
+  const float pad = 2, k = (size - 2 * pad) / static_cast<float>(std::max({x1 - x0, y1, 1}));
+  const float cx = (p.x + q.x) * 0.5f - (x0 + x1) * 0.5f * k, floor = q.y - pad;
+  const auto rect = [&](const TreeBox& b, ImU32 colour) {
+    dl->AddRectFilled(ImVec2(cx + b[0] * k, floor - b[4] * k), ImVec2(cx + b[3] * k, floor - b[1] * k), colour);
+  };
+  dl->PushClipRect(p, q, true);
+  for (const TreeBox& b : tree.wood) rect(b, IM_COL32(112, 78, 48, 255));
+  std::vector<const TreeBox*> leaves;
+  for (const TreeBox& b : tree.leaves) leaves.push_back(&b);
+  std::sort(leaves.begin(), leaves.end(), [](const TreeBox* a, const TreeBox* b) { return (*a)[5] < (*b)[5]; });
+  for (const TreeBox* b : leaves) {  // far (north, -z) to near
+    const float t = z1 > z0 ? static_cast<float>((*b)[5] - z0) / static_cast<float>(z1 - z0) : 1;
+    const auto c = [&](int a, int b) { return static_cast<int>(a + (b - a) * t); };
+    rect(*b, IM_COL32(c(34, 96), c(78, 162), c(30, 62), 235));
+  }
+  dl->PopClipRect();
+}
+
 constexpr const char* kKeys =
     "Left click places, right click removes\n"
     "Drag: a row (R turns its plane); Shift + drag: a box\n"
@@ -99,21 +131,50 @@ void Editor::drawPanel(PanelIcons& icons, const TerrainArt& art, uint64_t artGen
   icons.update(devui, art, artGeneration, models_.library(), part_.material == kNoMaterial ? 0 : part_.material,
                static_cast<int>(tileSlot));
   ImTextureData* sheet = devui.iconSheet();
-  const bool block = kind_ == Kind::Block;
+  const bool block = kind_ == Kind::Block, model = kind_ == Kind::Model;
 
-  // The heights: the details and the tile row as they need, the rest shared.
+  // The heights: the details and the markers as they need, the rest shared.
   const float line = ImGui::GetTextLineHeightWithSpacing();
+  const float frame = ImGui::GetFrameHeightWithSpacing();
   const float detailsH = 6 * line + 2 * st.WindowPadding.y;
-  const float tileH = tileSlot + st.ScrollbarSize + 2 * st.WindowPadding.y + st.ItemSpacing.y;
-  const float rest = ImGui::GetContentRegionAvail().y - detailsH - tileH - 3 * line - ImGui::GetFrameHeightWithSpacing() -
-                     4 * st.ItemSpacing.y;
-  const float materialsH = std::max(materialSlot + 2 * st.WindowPadding.y, std::floor(rest * 0.6f));
+  const float tileH = tileSlot + st.ScrollbarSize + st.ItemSpacing.y;
+  const float markersH = 3 * frame + line + 2 * st.WindowPadding.y;
+  const float rest = ImGui::GetContentRegionAvail().y - detailsH - markersH - 3 * line - frame - 5 * st.ItemSpacing.y;
+  const float materialsH = std::max(tileH + materialSlot + 2 * st.WindowPadding.y + 2 * st.ItemSpacing.y, std::floor(rest * 0.6f));
   const float objectsH = std::max(rowSlot + 2 * st.WindowPadding.y, rest - materialsH);
 
-  // --- Material ---
+  // --- Material: the tile's shape on top (F its state), the materials under it ---
   ImGui::TextUnformatted("Material");
-  if (ImGui::BeginChild("##materials", ImVec2(0, materialsH), ImGuiChildFlags_Borders,
-                        ImGuiWindowFlags_AlwaysVerticalScrollbar)) {
+  if (ImGui::BeginChild("##material", ImVec2(0, materialsH), ImGuiChildFlags_Borders)) {
+    if (ImGui::BeginChild("##tiles", ImVec2(0, tileH), ImGuiChildFlags_None, ImGuiWindowFlags_HorizontalScrollbar)) {
+      for (int s = 0; s < kShapeCount; ++s) {
+        const Shape shape = static_cast<Shape>(s);
+        Part probe = part_;
+        probe.shape = shape;
+        const bool fits = partShape(probe) == shape;  // glass takes only the one-box shapes
+        if (s) ImGui::SameLine();
+        ImGui::PushID(s);
+        const bool chosen = block && partShape(part_) == shape;
+        if (iconButton("##t", sheet, icons.shape(shape, chosen ? partState(part_) : 0), tileSlot, chosen, fits)) {
+          kind_ = Kind::Block;
+          if (partShape(part_) != shape) part_.state = 0;
+          part_.shape = shape;
+          status_ = "selected " + selectionText();
+        }
+        std::string tip(shapeName(shape));
+        if (stateCount(shape) > 1) {
+          tip += ": F for";
+          for (int i = 0; i < stateCount(shape); ++i) tip += std::format("{} {}", i ? "," : "", stateName(shape, i));
+        }
+        if (!fits) tip += std::format(" (not in {})", materialName(part_.material));
+        ImGui::SetItemTooltip("%s", tip.c_str());
+        ImGui::PopID();
+      }
+    }
+    ImGui::EndChild();
+    ImGui::Separator();
+  }
+  if (ImGui::BeginChild("##materials", ImVec2(0, 0), ImGuiChildFlags_None, ImGuiWindowFlags_AlwaysVerticalScrollbar)) {
     const float width = ImGui::GetContentRegionAvail().x;
     const int columns = std::max(1, static_cast<int>((width + st.ItemSpacing.x) / (materialSlot + st.ItemSpacing.x)));
     int n = 0;
@@ -133,35 +194,6 @@ void Editor::drawPanel(PanelIcons& icons, const TerrainArt& art, uint64_t artGen
     }
   }
   ImGui::EndChild();
-
-  // --- Tile: the shape (F its state) ---
-  ImGui::TextUnformatted("Tile");
-  if (ImGui::BeginChild("##tiles", ImVec2(0, tileH - st.ItemSpacing.y), ImGuiChildFlags_Borders,
-                        ImGuiWindowFlags_HorizontalScrollbar)) {
-    for (int s = 0; s < kShapeCount; ++s) {
-      const Shape shape = static_cast<Shape>(s);
-      Part probe = part_;
-      probe.shape = shape;
-      const bool fits = partShape(probe) == shape;  // glass takes only the one-box shapes
-      if (s) ImGui::SameLine();
-      ImGui::PushID(s);
-      const bool chosen = block && partShape(part_) == shape;
-      if (iconButton("##t", sheet, icons.shape(shape, chosen ? partState(part_) : 0), tileSlot, chosen, fits)) {
-        kind_ = Kind::Block;
-        if (partShape(part_) != shape) part_.state = 0;
-        part_.shape = shape;
-        status_ = "selected " + selectionText();
-      }
-      std::string tip(shapeName(shape));
-      if (stateCount(shape) > 1) {
-        tip += ": F for";
-        for (int i = 0; i < stateCount(shape); ++i) tip += std::format("{} {}", i ? "," : "", stateName(shape, i));
-      }
-      if (!fits) tip += std::format(" (not in {})", materialName(part_.material));
-      ImGui::SetItemTooltip("%s", tip.c_str());
-      ImGui::PopID();
-    }
-  }
   ImGui::EndChild();
 
   // --- Objects, a tab a folder ---
@@ -181,7 +213,7 @@ void Editor::drawPanel(PanelIcons& icons, const TerrainArt& art, uint64_t artGen
       if (!ImGui::BeginTabItem(folder.c_str())) continue;
       if (ImGui::BeginChild("##objects", ImVec2(0, objectsH), ImGuiChildFlags_Borders)) {
         for (const Model* m : list) {
-          const bool selected = !block && modelBase(model_) == m->name;
+          const bool selected = model && modelBase(model_) == m->name;
           ImGui::PushID(m->name.c_str());
           if (ImGui::Selectable("##o", selected, ImGuiSelectableFlags_None, ImVec2(0, rowSlot))) {
             kind_ = Kind::Model;
@@ -229,21 +261,44 @@ void Editor::drawPanel(PanelIcons& icons, const TerrainArt& art, uint64_t artGen
       ImGui::EndTabItem();
     }
     // Foliage: the generated trees (world/trees.h), placed as their names.
-    if (ImGui::BeginTabItem("foliage")) {
-      static int age = 160, seed = 1;
+    static int age = 160, seed = 1;
+    static std::string shown;  // the tree last set here: one picked up elsewhere brings its age and seed, and its tab
+    bool adopted = false;
+    if (model && model_ != shown) {
+      if (const auto n = parseTreeName(model_)) age = n->age, seed = static_cast<int>(n->seed), adopted = true;
+    }
+    if (ImGui::BeginTabItem("foliage", nullptr, adopted ? ImGuiTabItemFlags_SetSelected : ImGuiTabItemFlags_None)) {
       if (ImGui::BeginChild("##foliage", ImVec2(0, objectsH), ImGuiChildFlags_Borders)) {
+        // The preview: the selected tree, else the first species, at this age and seed.
+        static std::string previewName;
+        static TreeBoxes preview;
+        const auto picked = model ? parseTreeName(model_) : std::nullopt;
+        const std::string species = picked ? picked->species : treeSpecies().empty() ? "" : treeSpecies().front().name;
+        if (const TreeSpecies* sp = findTreeSpecies(species)) {
+          const std::string name = treeName(species, seed, age);
+          if (name != previewName) preview = treeBoxes(growTree(*sp, seed, age)), previewName = name;
+          const float size = std::floor(std::min(ImGui::GetContentRegionAvail().y, std::round(96 * scale)));
+          drawTreePreview(ImGui::GetWindowDrawList(), ImGui::GetCursorScreenPos(), size, preview);
+          ImGui::Dummy(ImVec2(size, size));
+          ImGui::SetItemTooltip("%s", name.c_str());
+          ImGui::SameLine();
+        }
+        ImGui::BeginGroup();
+        ImGui::PushItemWidth(ImGui::GetContentRegionAvail().x - ImGui::CalcTextSize("age").x - st.ItemInnerSpacing.x);
         ImGui::SliderInt("age", &age, 1, 500);
         ImGui::InputInt("seed", &seed);
+        ImGui::PopItemWidth();
         if (ImGui::Button("random seed")) seed = static_cast<int>(ImGui::GetTime() * 1000) % 1000000;
         for (const TreeSpecies& s : treeSpecies()) {
           const std::string name = treeName(s.name, seed, age);
-          if (ImGui::Selectable(s.name.c_str(), !block && model_.starts_with("tree_" + s.name + "#"))) {
+          if (ImGui::Selectable(s.name.c_str(), model && model_.starts_with("tree_" + s.name + "#"))) {
             kind_ = Kind::Model;
             model_ = name;
             status_ = "selected " + selectionText();
           }
         }
-        if (!block && model_.starts_with("tree_")) {
+        ImGui::EndGroup();
+        if (model && model_.starts_with("tree_")) {
           if (const auto n = parseTreeName(model_); n && (n->age != age || n->seed != seed)) model_ = treeName(n->species, seed, age);
         }
       }
@@ -251,7 +306,76 @@ void Editor::drawPanel(PanelIcons& icons, const TerrainArt& art, uint64_t artGen
       ImGui::EndTabItem();
     }
     ImGui::EndTabBar();
+    shown = model_;
   }
+
+  // --- Markers: exits and spawns (world/exits.h), in the zone's header ---
+  ImGui::TextUnformatted("Markers");
+  if (ImGui::BeginChild("##markers", ImVec2(0, markersH), ImGuiChildFlags_Borders)) {
+    const float half = (ImGui::GetContentRegionAvail().x - st.ItemSpacing.x) * 0.5f;
+    if (ImGui::Selectable("Exit", kind_ == Kind::Exit, ImGuiSelectableFlags_None, ImVec2(half, 0))) {
+      kind_ = Kind::Exit;
+      status_ = "selected " + selectionText();
+    }
+    ImGui::SetItemTooltip("to another zone: click a top face, Shift + drag a box, right click removes");
+    ImGui::SameLine();
+    if (ImGui::Selectable("Spawn", kind_ == Kind::Spawn, ImGuiSelectableFlags_None, ImVec2(half, 0))) {
+      kind_ = Kind::Spawn;
+      status_ = "selected " + selectionText();
+    }
+    ImGui::SetItemTooltip("where arrivals stand: click a top face (moves it if it's elsewhere), right click removes");
+    const float field = ImGui::GetContentRegionAvail().x * 0.6f;
+    if (kind_ == Kind::Exit) {
+      ImGui::SetNextItemWidth(field - ImGui::GetFrameHeight());
+      ImGui::InputText("##zone", exitTarget_.data(), exitTarget_.size());
+      ImGui::SameLine(0, 0);
+      if (ImGui::BeginCombo("##zones", nullptr, ImGuiComboFlags_NoPreview | ImGuiComboFlags_PopupAlignLeft)) {
+        for (const std::string& z : zoneNames()) {
+          if (ImGui::Selectable(z.c_str(), z == exitTarget_.data())) {
+            exitTarget_.fill('\0');
+            z.copy(exitTarget_.data(), exitTarget_.size() - 1);
+          }
+        }
+        ImGui::EndCombo();
+      }
+      ImGui::SameLine();
+      ImGui::TextUnformatted("to zone");
+      ImGui::SetNextItemWidth(field);
+      ImGui::InputText("at spawn", exitSpawn_.data(), exitSpawn_.size());
+    } else if (kind_ == Kind::Spawn) {
+      ImGui::SetNextItemWidth(field - ImGui::GetFrameHeight());
+      ImGui::InputText("##spawn", spawnName_.data(), spawnName_.size());
+      ImGui::SameLine(0, 0);
+      if (ImGui::BeginCombo("##spawns", nullptr, ImGuiComboFlags_NoPreview | ImGuiComboFlags_PopupAlignLeft)) {
+        for (const Spawn& sp : world_.spawns) {
+          if (ImGui::Selectable(sp.name.c_str(), sp.name == spawnName_.data())) {
+            spawnName_.fill('\0');
+            sp.name.copy(spawnName_.data(), spawnName_.size() - 1);
+          }
+        }
+        ImGui::EndCombo();
+      }
+      ImGui::SameLine();
+      ImGui::TextUnformatted("name");
+      ImGui::NewLine();
+    } else {
+      ImGui::TextDisabled("pick one to place it");
+      ImGui::NewLine();
+    }
+    const size_t ns = world_.spawns.size(), ne = world_.exits.size();
+    ImGui::TextDisabled("%zu spawn%s, %zu exit%s", ns, ns == 1 ? "" : "s", ne, ne == 1 ? "" : "s");
+    if (ImGui::BeginItemTooltip()) {
+      for (const Spawn& sp : world_.spawns) ImGui::Text("spawn %s  %d %d %d", sp.name.c_str(), sp.at[0], sp.at[1], sp.at[2]);
+      for (const Exit& e : world_.exits) {
+        const auto& c = e.cells;
+        ImGui::Text("exit  %d %d %d .. %d %d %d  to %s (%s)", c[0], c[1], c[2], c[3], c[4], c[5], e.target.c_str(),
+                    e.spawn.c_str());
+      }
+      if (!ns && !ne) ImGui::TextUnformatted("no exits or spawns");
+      ImGui::EndTooltip();
+    }
+  }
+  ImGui::EndChild();
 
   // --- Details ---
   if (ImGui::BeginChild("##details", ImVec2(0, 0), ImGuiChildFlags_Borders)) {

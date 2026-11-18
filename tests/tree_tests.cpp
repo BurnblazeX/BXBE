@@ -114,9 +114,13 @@ TEST_CASE("tree names") {
 TEST_CASE("bark runs up the trunk and its foot, and along the limbs") {
   const TreeSpecies* oak = findTreeSpecies("oak");
   REQUIRE(oak);
-  const Model m = treeModel(*oak, "tree_oak#838729@500", growTree(*oak, 838729, 500), 24);
+  const GrownTree tree = growTree(*oak, 838729, 500);
+  const Model m = treeModel(*oak, "tree_oak#838729@500", tree, 24);
+  const size_t boxes = treeBoxes(tree).wood.size();  // the pieces of split faces come after
+  REQUIRE(m.cubes.size() >= boxes);
   int limbs = 0;
-  for (const ModelCube& c : m.cubes) {
+  for (size_t i = 0; i < boxes; ++i) {
+    const ModelCube& c = m.cubes[i];
     const int ex = c.max[0] - c.min[0], ey = c.max[1] - c.min[1], ez = c.max[2] - c.min[2];
     const bool alongX = ex > ey && ex > ez, alongZ = ez > ey && ez > ex;
     limbs += alongX || alongZ;
@@ -124,14 +128,39 @@ TEST_CASE("bark runs up the trunk and its foot, and along the limbs") {
     for (const int d : {0, 1, 4, 5}) {
       const int normal = d / 2;
       const int want = alongX && normal != 0 ? 0 : alongZ && normal != 2 ? 2 : 1;
-      CHECK(c.faces[d]->v.axis == want);
+      if (c.faces[d]) CHECK(c.faces[d]->v.axis == want);
     }
   }
   CHECK(limbs > 0);
   // The root flare: wider than tall, its grain up.
-  const ModelCube& foot = m.cubes.back();
+  const ModelCube& foot = m.cubes[boxes - 1];
   CHECK(foot.min[1] == 0);
-  CHECK(foot.faces[4]->v.axis == 1);
+  if (foot.faces[4]) CHECK(foot.faces[4]->v.axis == 1);
+}
+
+TEST_CASE("no two wood faces share a patch of one plane (z-fighting at joints)") {
+  const TreeSpecies* oak = findTreeSpecies("oak");
+  REQUIRE(oak);
+  for (const auto [seed, age] : {std::pair{838729, 500}, std::pair{4, 100}, std::pair{1, 160}}) {
+    const Model m = treeModel(*oak, "t", growTree(*oak, seed, age), 24);
+    int fights = 0, faces = 0;
+    for (size_t i = 0; i < m.cubes.size(); ++i) {
+      for (int d = 0; d < 6; ++d) {
+        if (!m.cubes[i].faces[d]) continue;
+        ++faces;
+        const int axis = d / 2, t1 = (axis + 1) % 3, t2 = (axis + 2) % 3;
+        const auto plane = [&](const ModelCube& c) { return d % 2 ? c.min[axis] : c.max[axis]; };
+        for (size_t j = i + 1; j < m.cubes.size(); ++j) {
+          const ModelCube &a = m.cubes[i], &b = m.cubes[j];
+          if (!b.faces[d] || plane(a) != plane(b)) continue;
+          fights += std::max(a.min[t1], b.min[t1]) < std::min(a.max[t1], b.max[t1]) &&
+                    std::max(a.min[t2], b.min[t2]) < std::min(a.max[t2], b.max[t2]);
+        }
+      }
+    }
+    CHECK(faces > 0);
+    CHECK(fights == 0);
+  }
 }
 
 TEST_CASE("leaf faces merge into quads, every face covered once") {

@@ -65,6 +65,8 @@ class DevUi {
   // behindUi: under ImGui's windows (the debug views), else over everything.
   void drawOverlayLines(const std::vector<std::array<float, 4>>& segments, uint32_t rgb, bool behindUi = false);
   void drawOverlayText(float x, float y, const std::string& text);
+  // A prompt low in the middle of the picture: a key in its cap, then what it does ("[F] to exit").
+  void drawPrompt(const std::string& key, const std::string& text);
   // Phones: Q, E, Cast and the console key as buttons, bottom left.
   // Returns the one tapped ('q', 'e', 'c' or '`'), else 0. casting lights Cast.
   // left: window coordinates they start right of (a panel open there).

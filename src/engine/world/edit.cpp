@@ -255,6 +255,13 @@ void EditHistory::setModels(World& world, JsonValue::Array rows) {
   world.models = JsonValue::array(std::move(rows));
 }
 
+void EditHistory::setMarkers(World& world, std::vector<Spawn> spawns, std::vector<Exit> exits) {
+  if (open_ && !open_->markersBefore) open_->markersBefore = Edit::Markers{world.spawns, world.exits};
+  world.spawns = std::move(spawns);
+  world.exits = std::move(exits);
+  if (open_) open_->markersAfter = Edit::Markers{world.spawns, world.exits};
+}
+
 size_t EditHistory::commit() {
   if (!open_) return 0;
   Edit e = std::move(*open_);
@@ -275,8 +282,10 @@ size_t EditHistory::commit() {
     return false;
   }();
   if (!models) e.modelsBefore.reset(), e.modelsAfter.reset();
-  if (e.blocks.empty() && !models) return 0;
-  const size_t n = e.blocks.size() + (models ? 1 : 0);
+  const bool markers = e.markersBefore && e.markersAfter && *e.markersBefore != *e.markersAfter;
+  if (!markers) e.markersBefore.reset(), e.markersAfter.reset();
+  if (e.blocks.empty() && !models && !markers) return 0;
+  const size_t n = e.blocks.size() + (models ? 1 : 0) + (markers ? 1 : 0);
   done_.push_back(std::move(e));
   if (done_.size() > kMaxEdits) done_.pop_front();
   undone_.clear();
@@ -290,6 +299,7 @@ std::optional<std::string> EditHistory::undo(World& world) {
   done_.pop_back();
   for (auto it = e.blocks.rbegin(); it != e.blocks.rend(); ++it) apply(world, it->at, it->before);
   if (e.modelsBefore) world.models = JsonValue::array(*e.modelsBefore);
+  if (e.markersBefore) world.spawns = e.markersBefore->spawns, world.exits = e.markersBefore->exits;
   std::string what = e.what;
   undone_.push_back(std::move(e));
   return what;
@@ -302,6 +312,7 @@ std::optional<std::string> EditHistory::redo(World& world) {
   undone_.pop_back();
   for (const BlockChange& c : e.blocks) apply(world, c.at, c.after);
   if (e.modelsAfter) world.models = JsonValue::array(*e.modelsAfter);
+  if (e.markersAfter) world.spawns = e.markersAfter->spawns, world.exits = e.markersAfter->exits;
   std::string what = e.what;
   done_.push_back(std::move(e));
   return what;

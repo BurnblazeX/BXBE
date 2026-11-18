@@ -106,6 +106,29 @@ TEST_CASE("a model's cubes take the Grid cells they reach into") {
   CHECK_FALSE(occupancy.fits(w, {above}));  // a full tile of parts has no room
 }
 
+TEST_CASE("marker edits undo and redo") {
+  World w;
+  EditHistory h;
+  h.begin("spawn");
+  h.setMarkers(w, {{"start", {1, 0, 1}}}, {});
+  CHECK(h.commit() == 1);
+  h.begin("exit");
+  h.setMarkers(w, w.spawns, {{{2, 0, 2, 3, 0, 2}, "test_b", "start"}});
+  CHECK(h.commit() == 1);
+  h.begin("same");
+  h.setMarkers(w, w.spawns, w.exits);
+  CHECK(h.commit() == 0);  // nothing changed
+  CHECK(h.undo(w) == "exit");
+  CHECK(w.exits.empty());
+  CHECK(w.spawns.size() == 1);
+  CHECK(h.undo(w) == "spawn");
+  CHECK(w.spawns.empty());
+  CHECK(h.redo(w) == "spawn");
+  CHECK(h.redo(w) == "exit");
+  REQUIRE(w.exits.size() == 1);
+  CHECK(w.exits[0].target == "test_b");
+}
+
 TEST_CASE("edits undo and redo whole") {
   World w;
   EditHistory h;

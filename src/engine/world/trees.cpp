@@ -880,6 +880,58 @@ Model treeModel(const TreeSpecies& species, const std::string& name, const Grown
     }
     m.cubes.push_back(std::move(c));
   }
+  // Where branches join, two boxes' faces can lie in one plane, facing one
+  // way, and fight for depth. Only the bigger box (the earlier, if tied)
+  // draws the patch they share; the other's face is drawn in pieces round it,
+  // as cubes of its box showing that face alone.
+  {
+    const size_t n = m.cubes.size();
+    std::vector<int64_t> volume(n);
+    for (size_t i = 0; i < n; ++i) {
+      volume[i] = 1;
+      for (int a = 0; a < 3; ++a) volume[i] *= m.cubes[i].max[a] - m.cubes[i].min[a];
+    }
+    std::vector<ModelCube> pieces;
+    using Rect = std::array<int, 4>;  // t1 lo, t2 lo, t1 hi, t2 hi
+    for (size_t i = 0; i < n; ++i) {
+      for (int d = 0; d < 6; ++d) {
+        const int axis = d / 2, t1 = (axis + 1) % 3, t2 = (axis + 2) % 3;
+        const auto plane = [&](const ModelCube& c) { return d % 2 ? c.min[axis] : c.max[axis]; };
+        const ModelCube& ci = m.cubes[i];
+        std::vector<Rect> rects{{ci.min[t1], ci.min[t2], ci.max[t1], ci.max[t2]}};
+        bool cut = false;
+        for (size_t j = 0; j < n && !rects.empty(); ++j) {
+          const ModelCube& cj = m.cubes[j];
+          if (j == i || plane(cj) != plane(ci) || volume[j] < volume[i] || (volume[j] == volume[i] && j > i)) continue;
+          std::vector<Rect> left;
+          for (const Rect& r : rects) {
+            const Rect o{std::max(r[0], cj.min[t1]), std::max(r[1], cj.min[t2]), std::min(r[2], cj.max[t1]),
+                         std::min(r[3], cj.max[t2])};
+            if (o[0] >= o[2] || o[1] >= o[3]) {
+              left.push_back(r);
+              continue;
+            }
+            cut = true;
+            if (r[0] < o[0]) left.push_back({r[0], r[1], o[0], r[3]});
+            if (o[2] < r[2]) left.push_back({o[2], r[1], r[2], r[3]});
+            if (r[1] < o[1]) left.push_back({o[0], r[1], o[2], o[1]});
+            if (o[3] < r[3]) left.push_back({o[0], o[3], o[2], r[3]});
+          }
+          rects = std::move(left);
+        }
+        if (!cut) continue;
+        for (const Rect& r : rects) {
+          ModelCube p;
+          p.min = ci.min, p.max = ci.max;
+          p.min[t1] = r[0], p.min[t2] = r[1], p.max[t1] = r[2], p.max[t2] = r[3];
+          p.faces[d] = ci.faces[d];
+          pieces.push_back(std::move(p));
+        }
+        m.cubes[i].faces[d].reset();
+      }
+    }
+    for (ModelCube& p : pieces) m.cubes.push_back(std::move(p));
+  }
   if (!m.cubes.empty()) m.bounds.push_back({m.cubes[0].min, m.cubes[0].max});
   auto centre = [&](const TreeCell& c) { return std::array<int, 3>{c[0] * kCell, c[1] * kCell + kCell / 2, c[2] * kCell}; };
   for (const ShownLeaf& l : boxes.shown) m.leaves.push_back({centre(l.at), l.faces, static_cast<float>(l.height)});

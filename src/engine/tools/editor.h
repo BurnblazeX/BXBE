@@ -25,6 +25,18 @@
 //   Ctrl + Z, Ctrl + Y  undo, redo (Ctrl + Shift + Z redoes too)
 //   Ctrl + S            save the zone
 //
+// With Exit or Spawn picked (the panel's Markers, or `edit select exit|spawn`),
+// clicks place those on the top face under the cursor instead:
+//
+//   left click          an exit of one cell, to the zone and spawn named in
+//                       the panel; or the spawn of the name there (moved if
+//                       it's elsewhere)
+//   Shift + left drag   an exit over the box of cells
+//   right click         removes the exits and spawns on that cell
+//
+// They're drawn while editing (exits cyan, two blocks tall; spawns a yellow
+// post with the name) and saved in the zone's header (world/exits.h).
+//
 // A model placed on a top face stands on it, in the Grid column under the
 // cursor; on a side face it hangs on that wall in the Grid cell under the
 // cursor, its north side against it. Not where another model's cubes are.
@@ -38,6 +50,7 @@
 #include <SDL3/SDL.h>
 
 #include <array>
+#include <filesystem>
 #include <optional>
 #include <string>
 #include <vector>
@@ -79,7 +92,8 @@ class Editor {
   bool looking = false;  // the right button drags the view
 
  private:
-  enum class Kind { Block, Model };
+  enum class Kind { Block, Model, Exit, Spawn };
+  bool marking() const { return kind_ == Kind::Exit || kind_ == Kind::Spawn; }
   // What's under a point of the picture.
   struct Target {
     WorldHit hit;
@@ -135,6 +149,14 @@ class Editor {
   void press(int button, double sx, double sy, bool shift);
   void moveTo(double sx, double sy, bool moved);
   void release(int button, double sx, double sy);
+  bool markerRelease(const Drag& d, const std::optional<Target>& target);
+  // The ground cell a marker goes on: the block whose top is under the
+  // cursor, or the one a standing model is on.
+  std::optional<std::array<int, 3>> groundOf(const std::optional<Target>& t) const;
+  void placeExit(const std::array<int, 6>& cells);
+  void placeSpawn(const std::array<int, 3>& cell);
+  void removeMarkersAt(const std::array<int, 3>& cell);
+  std::vector<std::string> zoneNames() const;  // the zones on disk, for an exit's target
   void pickUp(const std::optional<Target>& t);
   void cycleModelState(const std::optional<Target>& t);
   void cycleSelectionState();
@@ -156,6 +178,8 @@ class Editor {
   int facing_ = 0;      // N, E, S, W: the selection's turn
   std::string model_;   // the selected model
   bool erase_ = false;  // X
+  // Markers: where an exit leads (a zone, a spawn in it), a spawn's name.
+  std::array<char, 64> exitTarget_{}, exitSpawn_{"start"}, spawnName_{"start"};
 
   EditHistory history_;
   JsonValue::Array rows_;  // the model rows, while an edit is open

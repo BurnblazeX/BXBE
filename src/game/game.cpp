@@ -227,7 +227,11 @@ void Game::drawUi() {
                 std::span<const Character* const>(shown, player_.present ? 1 : 0));
   }
   // On phones the Use button, while there's something in reach (outlined).
-  if (touchButtons_.getBool() && devui.drawUseButton((interactions_.target() || exitHere()) && !editor_.on() ? "Use" : "")) {
+  // Standing on an exit: the way on, offered (F; the Use button reads Exit on phones).
+  const bool onExit = exitHere() && !editor_.on() && !devui.consoleOpen();
+  if (onExit && !touchButtons_.getBool()) devui.drawPrompt("F", "to exit");
+  if (touchButtons_.getBool() &&
+      devui.drawUseButton(onExit ? "Exit" : interactions_.target() && !editor_.on() ? "Use" : "")) {
     use();
   }
   panel_.draw([this] { editor_.drawPanel(icons_, art_.terrain(), art_.terrainGeneration()); });

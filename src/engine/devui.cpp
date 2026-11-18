@@ -613,6 +613,20 @@ void DevUi::drawOverlayText(float x, float y, const std::string& text) {
   dl->AddText(ImVec2(x, y), IM_COL32(235, 240, 248, 255), text.c_str());
 }
 
+void DevUi::drawPrompt(const std::string& key, const std::string& text) {
+  ImDrawList* dl = ImGui::GetForegroundDrawList();
+  const ImVec2 view = ImGui::GetMainViewport()->Size;
+  const float k = ImGui::GetStyle().FontScaleDpi, pad = 6 * k, gap = 8 * k;
+  const ImVec2 ks = ImGui::CalcTextSize(key.c_str()), ts = ImGui::CalcTextSize(text.c_str());
+  const float capW = ks.x + 2 * pad, w = capW + gap + ts.x + 2 * pad, h = ts.y + 2 * pad;
+  const ImVec2 p(std::floor((view.x - w) * 0.5f), std::floor(view.y * 0.78f));
+  dl->AddRectFilled(p, ImVec2(p.x + w, p.y + h), IM_COL32(20, 24, 32, 200), pad);
+  const ImVec2 cap(p.x + pad * 0.5f, p.y + pad * 0.5f);
+  dl->AddRectFilled(cap, ImVec2(cap.x + capW - pad * 0.5f, p.y + h - pad * 0.5f), IM_COL32(235, 240, 248, 235), pad * 0.5f);
+  dl->AddText(ImVec2(cap.x + (capW - pad * 0.5f - ks.x) * 0.5f, p.y + pad), IM_COL32(20, 24, 32, 255), key.c_str());
+  dl->AddText(ImVec2(p.x + capW + gap, p.y + pad), IM_COL32(235, 240, 248, 255), text.c_str());
+}
+
 bool DevUi::overTouchButtons(float x, float y) const {
   return (x >= touchRect_[0] && x < touchRect_[2] && y >= touchRect_[1] && y < touchRect_[3]) ||
          (x >= useRect_[0] && x < useRect_[2] && y >= useRect_[1] && y < useRect_[3]);

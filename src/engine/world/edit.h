@@ -88,7 +88,7 @@ class ModelOccupancy {
 // --- Undo ---
 //
 // An edit is every block it changed (before and after) and, if it touched
-// the model rows, the rows before and after. begin() starts one, set() and
+// the model rows or the markers, those before and after. begin() starts one, set() and
 // setModels() change the world through it, commit() keeps it if anything
 // changed. Undo puts the befores back, redo the afters; a new edit drops
 // what could be redone. Rows are replaced, never changed in place, so a
@@ -102,6 +102,8 @@ class EditHistory {
   bool set(World& world, int x, int y, int z, const std::optional<Block>& block);
   // The model rows replaced.
   void setModels(World& world, JsonValue::Array rows);
+  // The zone's markers (spawns and exits) replaced.
+  void setMarkers(World& world, std::vector<Spawn> spawns, std::vector<Exit> exits);
   // The edit kept, if it changed anything: how many cells it changed.
   size_t commit();
   // The last edit undone, or the last undone redone: its name, nullopt if none.
@@ -121,6 +123,12 @@ class EditHistory {
     std::vector<BlockChange> blocks;
     std::unordered_map<int64_t, size_t> index;  // cell -> its change, while recording
     std::optional<JsonValue::Array> modelsBefore, modelsAfter;
+    struct Markers {
+      std::vector<Spawn> spawns;
+      std::vector<Exit> exits;
+      bool operator==(const Markers&) const = default;
+    };
+    std::optional<Markers> markersBefore, markersAfter;
   };
   static void apply(World& world, const Cell& at, const std::optional<Block>& block);
 

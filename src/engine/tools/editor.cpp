@@ -5,6 +5,7 @@
 #include <cmath>
 #include <format>
 #include <numbers>
+#include <set>
 
 #include "engine/console.h"
 #include "engine/devui.h"
@@ -27,6 +28,8 @@ constexpr int kMaxRowCells = 256;      // a row's reach along each axis, each wa
 constexpr double kEdgeOn = 0.15;       // a row's plane seen flatter than this: its end stands
 constexpr double kGrow = 0.01;         // metres the outline stands off the surface
 constexpr uint32_t kPlaceColour = 0x66ff88, kRemoveColour = 0xff6666;
+constexpr uint32_t kExitColour = 0x55ccff, kSpawnColour = 0xffd060;  // WebBXB's
+constexpr double kExitBlocks = 2, kSpawnBlocks = 1.5, kSpawnInset = 0.35;
 constexpr const char* kFacingNames[4] = {"N", "E", "S", "W"};
 constexpr Facing kFacings[4] = {Facing::N, Facing::E, Facing::S, Facing::W};
 constexpr const char* kPlaneNames[3] = {"N-S wall", "floor", "E-W wall"};  // by normal axis
@@ -128,6 +131,17 @@ void cubeEdges(const std::vector<ModelCube>& cubes, std::vector<Segment>& out) {
              Vec3{c.max[0] * kModelTexelMetres, c.max[1] * kModelTexelMetres, c.max[2] * kModelTexelMetres}, out);
   }
 }
+
+// The room over ground cells c (x0, y0, z0, x1, y1, z1), h blocks tall,
+// inset by `inset` of a block each side: an exit, a spawn's post, a tree's trunk.
+void standingEdges(const std::array<int, 6>& c, double h, double inset, std::vector<Segment>& out) {
+  boxEdges(Vec3{(c[0] - 0.5 + inset) * kBlockMetres, (c[1] + 0.5) * kBlockMetres, (c[2] - 0.5 + inset) * kBlockMetres},
+           Vec3{(c[3] + 0.5 - inset) * kBlockMetres, (c[4] + 0.5 + h) * kBlockMetres, (c[5] + 0.5 - inset) * kBlockMetres},
+           out);
+}
+std::array<int, 6> cellBox(const std::array<int, 3>& c) { return {c[0], c[1], c[2], c[0], c[1], c[2]}; }
+
+std::string cellText(const std::array<int, 3>& c) { return std::format("{} {} {}", c[0], c[1], c[2]); }
 
 // "5 x 3 = 15" for the cells a to b along axes.
 std::string sizeText(const std::array<int, 3>& a, const std::array<int, 3>& b, const std::vector<int>& axes) {
@@ -241,11 +255,13 @@ std::optional<Editor::Plan> Editor::blockPlan(const Target& t) {
 std::optional<Editor::Plan> Editor::plan(const Target& t) {
   if (t.hit.model >= 0) return std::nullopt;
   if (kind_ == Kind::Block) return blockPlan(t);
+  if (marking()) return std::nullopt;
   const Model* model = models_.library().find(model_);
-  if (!model) {  // a tree (tree_<species>#<seed>@<age>): its species' bark stands in; it's grown once placed
-    if (const auto tree = parseTreeName(model_)) {
-      const auto it = models_.library().trees().find("tree_" + tree->species);
-      if (it != models_.library().trees().end()) model = &it->second;
+  bool tree = false;
+  if (!model) {  // a tree (tree_<species>#<seed>@<age>): its species' bark (no cubes) stands in; it's grown once placed
+    if (const auto name = parseTreeName(model_)) {
+      const auto it = models_.library().trees().find("tree_" + name->species);
+      if (it != models_.library().trees().end()) model = &it->second, tree = true;
     }
   }
   if (!model) return std::nullopt;
@@ -253,6 +269,12 @@ std::optional<Editor::Plan> Editor::plan(const Target& t) {
   const auto [gx, gy, gz] = t.gat;
   Plan p;
   p.model = true;
+  if (tree) {  // on a top face only, in its block's middle column (trees.h)
+    if (ny <= 0) return std::nullopt;
+    p.cell = t.key();
+    p.yaw = facing_;
+    return p;
+  }
   if (ny > 0) {
     // On a top face: stands on that block, in the Grid column under the cursor.
     const auto k = t.key();
@@ -459,6 +481,7 @@ void Editor::release(int button, double sx, double sy) {
   const Drag& d = *taken;
   const auto target = targetAt(sx, sy);
   const bool left = button == SDL_BUTTON_LEFT;
+  if (markerRelease(d, target)) return;
   // Rows and boxes take the part the first tile would: the same Grid cell in each.
   const auto startPlan = d.start && kind_ == Kind::Block && !d.erase ? blockPlan(*d.start) : std::nullopt;
   std::string what;
@@ -502,6 +525,90 @@ void Editor::release(int button, double sx, double sy) {
   } else if (status_.empty()) {  // not over a box's limit
     status_ = what.starts_with("nothing") ? what : "no change";
   }
+}
+
+// --- Markers: exits and spawns, in the zone's header ---
+
+std::optional<std::array<int, 3>> Editor::groundOf(const std::optional<Target>& t) const {
+  if (!t || t->hit.normal[1] <= 0) return std::nullopt;
+  if (t->hit.model < 0) return t->key();
+  const PlacedModel& p = models_.placements().placed[t->hit.model];
+  if (p.wall) return std::nullopt;
+  return p.block;  // a carpet in a doorway: the block it's on
+}
+
+void Editor::placeExit(const std::array<int, 6>& cells) {
+  const std::string target = exitTarget_.data(), spawn = exitSpawn_[0] ? exitSpawn_.data() : "start";
+  if (target.empty()) {
+    status_ = "name the zone this exit leads to (Markers)";
+    return;
+  }
+  // One exit a cell: a new one replaces any it overlaps.
+  std::vector<Exit> exits = exitsWithout(world_.exits, cells);
+  exits.push_back({cells, target, spawn});
+  history_.begin("exit");
+  history_.setMarkers(world_, world_.spawns, std::move(exits));
+  history_.commit();
+  status_ = std::format("exit to {} ({}) - Ctrl+S to save", target, spawn);
+}
+
+void Editor::placeSpawn(const std::array<int, 3>& cell) {
+  const std::string name = spawnName_[0] ? spawnName_.data() : "start";
+  std::vector<Spawn> spawns = world_.spawns;
+  const auto it = std::find_if(spawns.begin(), spawns.end(), [&](const Spawn& s) { return s.name == name; });
+  if (it != spawns.end()) it->at = cell;
+  else spawns.push_back({name, cell});
+  history_.begin("spawn");
+  history_.setMarkers(world_, std::move(spawns), world_.exits);
+  status_ = history_.commit() ? std::format("spawn {} at {} - Ctrl+S to save", name, cellText(cell))
+                              : std::format("spawn {} is there already", name);
+}
+
+void Editor::removeMarkersAt(const std::array<int, 3>& cell) {
+  std::vector<Exit> exits = exitsWithout(world_.exits, cellBox(cell));
+  std::vector<Spawn> spawns = world_.spawns;
+  std::erase_if(spawns, [&](const Spawn& s) { return s.at == cell; });
+  const size_t n = world_.exits.size() - exits.size() + world_.spawns.size() - spawns.size();
+  history_.begin("remove markers");
+  history_.setMarkers(world_, std::move(spawns), std::move(exits));
+  history_.commit();
+  status_ = n ? std::format("removed {} marker{} - Ctrl+S to save", n, n > 1 ? "s" : "") : "no exit or spawn on that cell";
+}
+
+// A marker click or drag, on release: true when it was one.
+bool Editor::markerRelease(const Drag& d, const std::optional<Target>& target) {
+  if (!marking()) return false;
+  const bool left = d.button == SDL_BUTTON_LEFT;
+  const bool box = d.shift && left && !d.erase && kind_ == Kind::Exit;
+  if (d.moved && !box) return true;
+  const auto g = groundOf(target);
+  if (!g) {
+    status_ = "exits and spawns go on a top face";
+    return true;
+  }
+  if (!left || d.erase) {
+    removeMarkersAt(*g);
+  } else if (kind_ == Kind::Spawn) {
+    placeSpawn(*g);
+  } else {
+    const auto from = box && d.start ? groundOf(d.start) : std::nullopt;
+    placeExit(from ? exitBox(*from, *g) : cellBox(*g));
+  }
+  return true;
+}
+
+std::vector<std::string> Editor::zoneNames() const {
+  std::set<std::string> names;
+  for (const auto& dir : {host_.levelsDir, host_.programDir / "levels"}) {
+    if (dir.empty()) continue;
+    std::error_code ec;
+    for (auto it = std::filesystem::directory_iterator(dir, ec); !ec && it != std::filesystem::directory_iterator();
+         it.increment(ec)) {
+      const auto ext = it->path().extension();
+      if (it->is_regular_file() && (ext == ".bxz" || ext == ".json")) names.insert(it->path().stem().string());
+    }
+  }
+  return {names.begin(), names.end()};
 }
 
 void Editor::pickUp(const std::optional<Target>& t) {
@@ -551,6 +658,10 @@ void Editor::cycleModelState(const std::optional<Target>& t) {
 }
 
 void Editor::cycleSelectionState() {
+  if (marking()) {
+    status_ = "markers have no states";
+    return;
+  }
   if (kind_ == Kind::Block) {
     const Shape s = partShape(part_);
     if (stateCount(s) <= 1) {
@@ -681,13 +792,43 @@ void Editor::update(double dt) {
 void Editor::drawUi() {
   if (!on_ || !host_.windowed) return;
   DevUi& devui = host_.devui;
+  int ww = 0, wh = 0;
+  SDL_GetWindowSize(host_.window, &ww, &wh);
+  const auto [w, h] = host_.targetSize();
+  const Mat4 vp = fly.viewProjection(h ? static_cast<double>(w) / h : 1.0);
+  const auto draw = [&](const std::vector<Segment>& segs, uint32_t colour) {
+    if (!segs.empty()) devui.drawOverlayLines(projectLines(vp, segs, static_cast<float>(ww), static_cast<float>(wh)), colour);
+  };
+
+  // The zone's markers: exits, and spawns as posts with their names.
+  std::vector<Segment> exits, spawns;
+  for (const Exit& e : world_.exits) standingEdges(e.cells, kExitBlocks, 0, exits);
+  for (const Spawn& s : world_.spawns) {
+    standingEdges(cellBox(s.at), kSpawnBlocks, kSpawnInset, spawns);
+    const Vec3 top{s.at[0] * kBlockMetres, (s.at[1] + 0.5 + kSpawnBlocks) * kBlockMetres, s.at[2] * kBlockMetres};
+    const auto at = projectLines(vp, {{top, top}}, static_cast<float>(ww), static_cast<float>(wh));
+    if (!at.empty()) devui.drawOverlayText(at[0][0] + 4, at[0][1] - 18, s.name);
+  }
+  draw(exits, kExitColour);
+  draw(spawns, kSpawnColour);
 
   // The cursor: the outline of what a click would do.
   std::vector<Segment> segs;
   uint32_t colour = kPlaceColour;
   std::string label;
   const Drag* d = drag_ ? &*drag_ : nullptr;
-  if (d && d->end && d->start) {
+  if (marking()) {
+    // The cell, or the box of cells a Shift drag makes an exit of.
+    const bool exit = kind_ == Kind::Exit;
+    const bool removing = d ? d->button == SDL_BUTTON_RIGHT || d->erase : erase_;
+    if (const auto g = groundOf(hover_)) {
+      const auto from = d && d->shift && exit && !removing ? groundOf(d->start) : std::nullopt;
+      const auto box = from ? exitBox(*from, *g) : cellBox(*g);
+      standingEdges(box, exit ? kExitBlocks : kSpawnBlocks, exit || removing ? 0 : kSpawnInset, segs);
+      if (from) label = sizeText({box[0], box[1], box[2]}, {box[3], box[4], box[5]}, {0, 2});
+    }
+    colour = removing ? kRemoveColour : exit ? kExitColour : kSpawnColour;
+  } else if (d && d->end && d->start) {
     const auto a = dragStart(*d);
     cellBoxEdges(a, *d->end, segs);
     colour = d->erase ? kRemoveColour : kPlaceColour;
@@ -707,20 +848,17 @@ void Editor::drawUi() {
         partEdges(b->parts[std::clamp(hover_->hit.part, 0, b->count - 1)], hover_->key(), segs);
       }
     } else if (const auto p = plan(*hover_)) {
-      if (p->model) {
+      if (p->model && p->placed.cubes.empty()) {  // a tree: its trunk's column
+        standingEdges(cellBox(p->cell), kExitBlocks, 1.0 / kGrid, segs);
+      } else if (p->model) {
         cubeEdges(p->placed.cubes, segs);
       } else {
         partEdges(p->part, p->cell, segs);
       }
     }
   }
-  if (segs.empty()) return;
-  int ww = 0, wh = 0;
-  SDL_GetWindowSize(host_.window, &ww, &wh);
-  const auto [w, h] = host_.targetSize();
-  const Mat4 vp = fly.viewProjection(h ? static_cast<double>(w) / h : 1.0);
-  devui.drawOverlayLines(projectLines(vp, segs, static_cast<float>(ww), static_cast<float>(wh)), colour);
-  if (!label.empty()) {
+  draw(segs, colour);
+  if (!segs.empty() && !label.empty()) {
     devui.drawOverlayText(static_cast<float>(pointer_.first * ww) + 18, static_cast<float>(pointer_.second * wh) + 18, label);
   }
 }
@@ -728,6 +866,11 @@ void Editor::drawUi() {
 // --- The stand-in panel (the user designs the real one) ---
 
 std::string Editor::selectionText() const {
+  if (kind_ == Kind::Exit) {
+    return std::format("exit to {} ({})", exitTarget_[0] ? exitTarget_.data() : "(no zone named)",
+                       exitSpawn_[0] ? exitSpawn_.data() : "start");
+  }
+  if (kind_ == Kind::Spawn) return std::format("spawn {}", spawnName_[0] ? spawnName_.data() : "start");
   if (kind_ == Kind::Model) return std::format("model {}, facing {}", model_.empty() ? "(none)" : model_, kFacingNames[facing_]);
   const Shape s = partShape(part_);
   const std::string state = stateCount(s) > 1 ? std::format(" {}", stateName(s, partState(part_))) : "";
@@ -772,12 +915,13 @@ void Editor::addCommands(Console& console) {
       });
   console.addCommand(
       "edit",
-      "edit [select <material> [shape] [state] | select model <name> | turn <N|E|S|W> | state | erase [0|1] | "
+      "edit [select <material> [shape] [state] | select model <name> | select exit <zone> [spawn] | select spawn [name] | "
+      "markers | turn <N|E|S|W> | state | erase [0|1] | "
       "at|place|remove|pick|cycle <px> <py> | row <px> <py> <px2> <py2> [turns] | box <px> <py> <px2> <py2> [clear] | "
       "undo | redo | save]",
       "the editor from the console (tests), by pixels of the picture: what's there, a left click (place), a right "
-      "click (remove), a middle click (pick), Shift+F (cycle), a left drag (row, R turns), a Shift drag (box); alone, "
-      "the selection",
+      "click (remove), a middle click (pick), Shift+F (cycle), a left drag (row, R turns), a Shift drag (box; with an exit "
+      "selected, an exit over it); markers lists the exits and spawns; alone, the selection",
       [this](const CommandArgs& a, CommandOutput& out) {
         const auto usage = [&] { out.fail("usage: see `help edit`"); };
         if (a.size() == 1) {
@@ -789,7 +933,18 @@ void Editor::addCommands(Console& console) {
         }
         const std::string& verb = a[1];
         if (verb == "select") {
-          if (a.size() == 4 && a[2] == "model") {
+          const auto copy = [](std::array<char, 64>& to, const std::string& from) {
+            to.fill('\0');
+            from.copy(to.data(), to.size() - 1);
+          };
+          if ((a.size() == 4 || a.size() == 5) && a[2] == "exit") {
+            kind_ = Kind::Exit;
+            copy(exitTarget_, a[3]);
+            copy(exitSpawn_, a.size() == 5 ? a[4] : "start");
+          } else if ((a.size() == 3 || a.size() == 4) && a[2] == "spawn") {
+            kind_ = Kind::Spawn;
+            copy(spawnName_, a.size() == 4 ? a[3] : "start");
+          } else if (a.size() == 4 && a[2] == "model") {
             if (!models_.library().find(a[3]) && !parseTreeName(a[3])) return out.fail(std::format("no model {} (models lists them)", a[3]));
             kind_ = Kind::Model;
             model_ = a[3];
@@ -814,6 +969,15 @@ void Editor::addCommands(Console& console) {
             return usage();
           }
           return out.print(selectionText());
+        }
+        if (verb == "markers" && a.size() == 2) {
+          for (const Spawn& s : world_.spawns) out.print(std::format("spawn {} at {}", s.name, cellText(s.at)));
+          for (const Exit& e : world_.exits) {
+            out.print(std::format("exit {}..{} to {} ({})", cellText({e.cells[0], e.cells[1], e.cells[2]}),
+                                  cellText({e.cells[3], e.cells[4], e.cells[5]}), e.target, e.spawn));
+          }
+          if (world_.spawns.empty() && world_.exits.empty()) out.print("no exits or spawns");
+          return;
         }
         if (verb == "turn" && a.size() == 3) {
           const auto f = parseFacing(a[2]);
@@ -864,7 +1028,7 @@ void Editor::addCommands(Console& console) {
           const auto p = plan(*t);
           if (!p) return out.print(std::format("  {} doesn't fit there", selectionText()));
           if (p->model) {
-            return out.print(std::format("  places {} {} {} {}{}", model_, p->wall ? "hung in" : "on block", p->cell[0],
+            return out.print(std::format("  places {} {} {} {} {}{}", model_, p->wall ? "hung in" : "on block", p->cell[0],
                                          p->cell[1], p->cell[2], p->wall ? std::format(", wall {}", *p->wall) : ""));
           }
           return out.print(std::format("  places {} in {} {} {} at Grid cell {}", selectionText(), p->cell[0], p->cell[1],
