@@ -1109,6 +1109,7 @@ void TerrainPass::recordLeafLight(VkCommandBuffer cmd) {
   push.misc[1] = static_cast<float>(n);
   push.misc[2] = static_cast<float>(leafCount_);
   leafLightCursor_ = (leafLightCursor_ + n) % leafCount_;
+  leafFacesLit_ += n;
   leafLightLeft_ -= n;
   if (!leafLightLeft_) leafLightFull_ = false;
   // The walks' writes before the reads; last frame's draw before the writes.
@@ -1147,7 +1148,7 @@ bool TerrainPass::writeLeaves(const std::vector<float>& cubes) {
       }
     }
   }
-  const uint32_t count = static_cast<uint32_t>(cubes.size() / 4);
+  const uint32_t count = static_cast<uint32_t>(cubes.size() / 8);
   data[3 * 4] = static_cast<float>(count);
   data.insert(data.end(), cubes.begin(), cubes.end());
   // The order, until the first sort: as listed.
@@ -1161,7 +1162,7 @@ bool TerrainPass::writeLeaves(const std::vector<float>& cubes) {
   leafCount_ = 0;
   if (!makeBuffer(gpu_->allocator, data.size() * sizeof(float),
                   VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT, data.data(), &leafBuffer_, &leafMemory_)) {
-    log::error("trees: can't allocate {} leaf cubes", cubes.size() / 4);
+    log::error("trees: can't allocate {} leaf quads", count);
     return false;
   }
   // The light: 8 float4 a face (leaflight.slang), lit in full on the next frame.
@@ -1224,6 +1225,10 @@ static bool translucentFace(const Model& m, const ModelCube& c, const ModelFace&
 // The placed models' faces as quads (shaders/model.slang has the layout),
 // and with `atlas` every library model's texture shelf-packed into one
 // image. The device is idle. With no faces, one quad's room so the binding holds.
+// The most cells a side a merged leaf quad takes: 4 (2 m) cut the big oak's
+// faces 3.1x; its light is read at its corners.
+constexpr int kLeafSpan = 4;
+
 void TerrainPass::buildModels(bool atlas) {
   if (atlas) {
     atlasAt_.clear();
@@ -1298,17 +1303,33 @@ void TerrainPass::buildModels(bool atlas) {
       }
     }
   }
-  // The trees' leaf faces drawn, one each: its cube's centre (metres), face x 4 + species + height.
+  // The trees' leaf faces drawn, merged into quads (world/trees.h mergeLeafFaces), two float4 each
+  // (shaders/windcommon.slang): centre (metres), face x 4 + species + its bottom's height; half sizes, its top's.
   std::vector<float> leaves;
   if (models_) {
+    constexpr int kCellUnits = kModelUnits / 3;
     for (const PlacedModel& p : models_->placed) {
+      if (p.leaves.empty()) continue;
+      // The tree's cells on their lattice, from its first.
+      const auto ref = p.leaves[0].centre;
+      std::vector<ShownLeaf> cells;
+      cells.reserve(p.leaves.size());
       for (const ModelLeaf& l : p.leaves) {
-        for (int f = 0; f < 6; ++f) {
-          if (!(l.faces & (1 << f))) continue;
-          leaves.insert(leaves.end(), {static_cast<float>(l.centre[0] * kModelTexelMetres), static_cast<float>(l.centre[1] * kModelTexelMetres),
-                                       static_cast<float>(l.centre[2] * kModelTexelMetres),
-                                       static_cast<float>(f * 4 + std::max(p.model->leafSpecies, 0)) + std::min(l.height, 0.999f)});
-        }
+        ShownLeaf s;
+        for (int a = 0; a < 3; ++a) s.at[a] = (l.centre[a] - ref[a]) / kCellUnits;
+        s.height = l.height;
+        s.faces = l.faces;
+        cells.push_back(s);
+      }
+      for (const LeafQuad& q : mergeLeafFaces(cells, kLeafSpan)) {
+        float c[3];
+        for (int a = 0; a < 3; ++a) c[a] = static_cast<float>((ref[a] + q.centre[a] * kCellUnits) * kModelTexelMetres);
+        const float cell = static_cast<float>(kCellUnits * kModelTexelMetres);
+        leaves.insert(leaves.end(), {c[0], c[1], c[2],
+                                     static_cast<float>(q.face * 4 + std::max(p.model->leafSpecies, 0)) +
+                                         std::min(static_cast<float>(q.hLo), 0.999f),
+                                     static_cast<float>(q.half1) * cell, static_cast<float>(q.half2) * cell,
+                                     std::min(static_cast<float>(q.hHi), 0.999f), 0.0f});
       }
     }
   }
@@ -1525,8 +1546,9 @@ std::string TerrainPass::boxLightStats() const {
                     1048576;
   return std::format(
       "box light: {} cells a block, {} x {} x {} cells, {} surface cells in {} bricks ({:.1f} MB), built in {:.0f} ms, "
-      "the sun walked {} times{}{}{}",
+      "the sun walked {} times; {} card passes over {} cells, {} leaf faces lit{}{}{}",
       region_.n, d[0], d[1], d[2], cellCount_, brickCount_, mb * (1 + glassy_ + lampFull_), buildMs_, sunWalks_,
+      cardPasses_, cardCells_, leafFacesLit_,
       glassy_ ? ", glass tints the sun" : "",
       lampCount_ ? std::format(", {} light{}", lampCount_, lampCount_ == 1 ? "" : "s") : "",
       region_.clipped ? " (the world is wider: cut to the middle)" : "");
@@ -1588,7 +1610,7 @@ void TerrainPass::record(VkCommandBuffer cmd, VkExtent2D extent) {
       leafSortedFor_ = f;
       std::vector<std::pair<float, uint32_t>> order(leafCount_);
       for (uint32_t i = 0; i < leafCount_; ++i) {
-        const float* c = &leafCubes_[4 * i];
+        const float* c = &leafCubes_[8 * i];
         order[i] = {static_cast<float>(c[0] * f.x + c[1] * f.y + c[2] * f.z), i};
       }
       std::sort(order.begin(), order.end());
@@ -1660,6 +1682,8 @@ void TerrainPass::record(VkCommandBuffer cmd, VkExtent2D extent) {
                            VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &mb, 0, nullptr, 0, nullptr);
       WalkPush push = walkPushFor(region_, top_, cellCount_, frame_.sunDir, atlasBricks_, glassy_, walkTints_, smokeCount_);
       const uint32_t n = cardsAll ? cellCount_ : rollCount_;
+      ++cardPasses_;
+      cardCells_ += n;
       push.glass[2] = static_cast<int32_t>(cardsAll ? 0 : rollFrom_);
       push.glass[3] = static_cast<int32_t>(n);
       const VkDescriptorSet walkSets[2] = {walkSet_, smokeSet_};

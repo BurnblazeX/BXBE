@@ -281,6 +281,7 @@ class TerrainPass {
   VmaAllocation leafLightMemory_ = VK_NULL_HANDLE;
   uint32_t leafLightCursor_ = 0, leafLightLeft_ = 0, leafLitSkip_ = 0;
   bool leafLightFull_ = true, leafLitWithBox_ = true;
+  uint64_t cardPasses_ = 0, cardCells_ = 0, leafFacesLit_ = 0;  // boxlight_stats
   // The cubes as written, and the view they're sorted for (nearest first:
   // hidden layers fail the depth test before they're shaded).
   std::vector<float> leafCubes_;

@@ -131,6 +131,22 @@ struct TreeBoxes {
 inline constexpr int kLeafShell = 3;  // cells deep the drawn shell goes
 TreeBoxes treeBoxes(const GrownTree& tree);
 
+// The drawn leaf faces merged: neighbouring faces on one plane, looking the
+// same way, as one quad, up to maxSpan cells a side - a crown's faces were
+// ~13k quads for two oaks, and their vertices alone cost the phone ~1.2 ms.
+// The leaves' noise and light are in world space, so a merged quad looks the
+// same; its light is read at its corners (coarser past a cell a side).
+// Cells as lattice coordinates (a cube's centre on whole numbers); a quad's
+// centre the same way, its half sizes in cells along the face's two
+// tangents (shaders/windcommon.slang leafCorner's t1, t2), its height in the
+// crown at its bottom edge and its top.
+struct LeafQuad {
+  int face = 0;
+  std::array<double, 3> centre{};
+  double half1 = 0.5, half2 = 0.5, hLo = 0, hHi = 0;
+};
+std::vector<LeafQuad> mergeLeafFaces(const std::vector<ShownLeaf>& cells, int maxSpan);
+
 // The tree as a model (world/model.h): its wood as cubes at the art's 24 a
 // block (treeBoxes' 12 doubled), all bark - the grain (the texture's v, down
 // its image) along each box's longest axis, so it follows the branch; a box's

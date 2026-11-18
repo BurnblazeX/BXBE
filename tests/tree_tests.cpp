@@ -1,6 +1,7 @@
 // --- Generated trees: grown as WebBXB grows them (core/treegen.js) ---
 #include <doctest/doctest.h>
 
+#include <bit>
 #include <cmath>
 #include <string>
 
@@ -131,4 +132,20 @@ TEST_CASE("bark runs up the trunk and its foot, and along the limbs") {
   const ModelCube& foot = m.cubes.back();
   CHECK(foot.min[1] == 0);
   CHECK(foot.faces[4]->v.axis == 1);
+}
+
+TEST_CASE("leaf faces merge into quads, every face covered once") {
+  const TreeSpecies* oak = findTreeSpecies("oak");
+  REQUIRE(oak);
+  const TreeBoxes b = treeBoxes(growTree(*oak, 838729, 500));
+  size_t faces = 0;
+  for (const ShownLeaf& c : b.shown) faces += std::popcount(static_cast<unsigned>(c.faces));
+  for (const int span : {1, 2, 3, 4, 64}) {
+    const auto quads = mergeLeafFaces(b.shown, span);
+    double area = 0;
+    for (const LeafQuad& q : quads) area += 4 * q.half1 * q.half2;
+    MESSAGE("span " << span << ": " << quads.size() << " quads for " << faces << " faces");
+    CHECK(area == doctest::Approx(static_cast<double>(faces)));
+    if (span == 1) CHECK(quads.size() == faces);
+  }
 }

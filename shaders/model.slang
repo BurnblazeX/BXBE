@@ -70,6 +70,8 @@ VertexOut vsMain(uint vid : SV_VulkanVertexID) {
   p[t2] = lerp(lo[t2], hi[t2], st.y);
   const float4 w = float4(p * kTexelMetres, 1.0);
   out.position = float4(dot(params.row0, w), dot(params.row1, w), dot(params.row2, w), dot(params.row3, w));
+  // Profiling (terrain_skip 256): no tiled faces (a tree's wood).
+  if ((uint(params.debug.x) & 256u) != 0 && ((out.q1.w >> 24) & 255) != 0) out.position = float4(0.0, 0.0, 0.0, 0.0);
   out.world = w.xyz;
   return out;
 }

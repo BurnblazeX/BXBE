@@ -1,6 +1,6 @@
 // --- The trees' leaves' light (shaders/leaves.slang draws them) ---
 //
-// Each drawn face's four corners read the box light outside the face, as
+// Each leaf quad's four corners read the box light outside the face, as
 // boxLitAt reads it for any face, into leafLight: per face, corner by
 // corner, two float4 - (the sun that gets there, the sky's share), (the
 // lamps, -). Run only when the light changes (the walks, the lights, the
@@ -27,14 +27,14 @@ void lightMain(uint3 id: SV_DispatchThreadID) {
   if (t / 4u >= uint(params.misc.y) || total == 0u) return;
   const uint entry = (uint(params.misc.x) + t / 4u) % total;
   const uint k = t % 4u;
-  const float4 c = leafCubes[kLeafHead + int(entry)];
+  const float4 c = leafQuadA(entry);
   const uint face = uint(floor(c.w)) / 4u;
   BoxLit lit;
   lit.sun = float3(1.0, 1.0, 1.0);
   lit.sky = 1.0;
   lit.lamp = float3(0.0, 0.0, 0.0);
   if (params.light.z > 0.5 && (uint(params.debug.x) & 4u) == 0) {
-    lit = boxLitAt(c.xyz + leafCorner(face, k) * kLeafCube, kLeafNormals[face], true, false);
+    lit = boxLitAt(c.xyz + leafCorner(face, k, leafQuadB(entry).xy), kLeafNormals[face], true, false);
   }
   const uint at = entry * 8u + k * 2u;
   leafLight[at] = float4(lit.sun, lit.sky);

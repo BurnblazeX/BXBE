@@ -65,6 +65,7 @@ struct VertexOut {
   float3 rest : TEXCOORD1;
   nointerpolation float3 normal : TEXCOORD2;
   nointerpolation float w : TEXCOORD3;
+  float height : TEXCOORD6;  // in the crown, 0 its lowest leaf, 1 its highest
   float3 sun : TEXCOORD4;   // the sun that gets here, T
   float4 sky : TEXCOORD5;   // the lamps (rgb), the sky's share (a)
 };
@@ -72,13 +73,14 @@ struct VertexOut {
 [shader("vertex")]
 VertexOut vsMain(uint vertex: SV_VulkanVertexID, uint instance: SV_VulkanInstanceID) {
   const uint index = leafCubeAt(instance);
-  const float4 cube = leafCubes[kLeafHead + int(index)];
+  const float4 cube = leafQuadA(index), extra = leafQuadB(index);
   const uint face = uint(floor(cube.w)) / 4u;
   static const uint kQuadCorner[6] = {0u, 1u, 2u, 0u, 2u, 3u};
   const uint k = kQuadCorner[vertex];
   // Profiling (terrain_skip 64): no faces, what's left is the vertices' cost.
   const bool drawn = (uint(params.debug.x) & 64u) == 0;
-  const float3 rest = cube.xyz + leafCorner(face, k) * kLeafCube;
+  const float3 offset = leafCorner(face, k, extra.xy);
+  const float3 rest = cube.xyz + offset;
   const float3 p = drawn ? rest + sway(rest) : cube.xyz;
   const float4 q = float4(p, 1.0);
   VertexOut out;
@@ -87,6 +89,7 @@ VertexOut vsMain(uint vertex: SV_VulkanVertexID, uint instance: SV_VulkanInstanc
   out.rest = rest;
   out.normal = kLeafNormals[face];
   out.w = cube.w;
+  out.height = offset.y > 0.3 ? extra.z : frac(cube.w);  // its top edge's, else its bottom's
   // The corner's light (leaflight.slang).
   const uint at = index * 8u + k * 2u;
   const float4 a = leafLight[at], b = leafLight[at + 1u];
@@ -146,7 +149,7 @@ float4 fsMain(VertexOut in, bool front: SV_IsFrontFace) : SV_Target {
 
   const int level = int(clamp(floor(near * 4.0), 0.0, 3.0));
   const int species = int(floor(in.w)) % 4;
-  const float3 albedo = leafCubes[4 + species * 4 + level].rgb * (1.0 - kGradient * (1.0 - frac(in.w)));
+  const float3 albedo = leafCubes[4 + species * 4 + level].rgb * (1.0 - kGradient * (1.0 - in.height));
   const float3 T = in.sun;
   const float3 glow = T * (1.0 - T) * kMs;
   const float wrap = kSss + (1.0 - kSss) * max(dot(ns, params.sun.xyz), 0.0);

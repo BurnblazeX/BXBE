@@ -789,6 +789,64 @@ TreeBoxes treeBoxes(const GrownTree& tree) {
   return out;
 }
 
+std::vector<LeafQuad> mergeLeafFaces(const std::vector<ShownLeaf>& cells, int maxSpan) {
+  // Each face's tangents, as leafCorner has them.
+  static constexpr int kT[6][2] = {{1, 2}, {2, 1}, {2, 0}, {0, 2}, {0, 1}, {1, 0}};
+  if (cells.empty()) return {};
+  int lo = std::numeric_limits<int>::max(), hi = std::numeric_limits<int>::min();
+  for (const ShownLeaf& c : cells) lo = std::min(lo, c.at[1]), hi = std::max(hi, c.at[1]);
+  const double den = std::max(1, hi - lo);
+  std::vector<LeafQuad> out;
+  for (int f = 0; f < 6; ++f) {
+    const int n = f / 2, a1 = kT[f][0], a2 = kT[f][1];
+    // The faces looking this way, by plane: (plane, u, v) -> taken.
+    std::unordered_map<int64_t, bool> open;
+    std::vector<TreeCell> list;
+    for (const ShownLeaf& c : cells) {
+      if (!(c.faces & (1 << f))) continue;
+      open[code(c.at)] = true;
+      list.push_back(c.at);
+    }
+    std::sort(list.begin(), list.end(), [&](const TreeCell& p, const TreeCell& q) {
+      if (p[n] != q[n]) return p[n] < q[n];
+      if (p[a2] != q[a2]) return p[a2] < q[a2];
+      return p[a1] < q[a1];
+    });
+    auto at = [&](TreeCell c, int d1, int d2) {
+      c[a1] += d1;
+      c[a2] += d2;
+      return c;
+    };
+    auto has = [&](const TreeCell& c) { return open.contains(code(c)); };
+    for (const TreeCell& c : list) {
+      if (!has(c)) continue;
+      int w = 1, h = 1;
+      while (w < maxSpan && has(at(c, w, 0))) ++w;
+      for (bool full = true; h < maxSpan && full;) {
+        for (int i = 0; i < w && full; ++i) full = has(at(c, i, h));
+        if (full) ++h;
+      }
+      for (int j = 0; j < h; ++j) {
+        for (int i = 0; i < w; ++i) open.erase(code(at(c, i, j)));
+      }
+      LeafQuad q;
+      q.face = f;
+      for (int a = 0; a < 3; ++a) q.centre[a] = c[a];
+      q.centre[a1] += (w - 1) / 2.0;
+      q.centre[a2] += (h - 1) / 2.0;
+      q.half1 = w / 2.0;
+      q.half2 = h / 2.0;
+      // The height in the crown at the quad's lowest cell and its highest.
+      const double y0 = q.centre[1] - (a1 == 1 ? (w - 1) / 2.0 : a2 == 1 ? (h - 1) / 2.0 : 0.0);
+      const double y1 = q.centre[1] + (a1 == 1 ? (w - 1) / 2.0 : a2 == 1 ? (h - 1) / 2.0 : 0.0);
+      q.hLo = (y0 - lo) / den;
+      q.hHi = (y1 - lo) / den;
+      out.push_back(q);
+    }
+  }
+  return out;
+}
+
 Model treeModel(const TreeSpecies& species, const std::string& name, const GrownTree& tree, int barkSize) {
   constexpr int kScale = kModelUnits / (3 * kTreeCell);  // 24 a block from 12
   constexpr int kCell = kTreeCell * kScale;             // units a BoxGrid cell
