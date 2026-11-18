@@ -1,0 +1,4 @@
+{
+  "decor_torch": {"becomes": "decor_torch_lit", "prompt": "Light"},
+  "decor_torch_lit": {"becomes": "decor_torch", "prompt": "Put out"}
+}

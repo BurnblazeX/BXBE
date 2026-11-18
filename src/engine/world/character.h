@@ -39,6 +39,7 @@ struct Character {
   double sprint = 0;    // 0..1 along the sprint ramp (sprintSpeed)
   std::deque<GridSpot> path;  // spots still to walk to, from a click
   bool pathRun = false;       // the path is sprinted (a double click), whatever the keys
+  int extends = 0;            // extendWalk's in a row since the last whole search
   GridReach reach;            // where clicks can take it from here (gridwalk.h)
 };
 
@@ -48,6 +49,14 @@ void spawnCharacter(World& world, Character& c, const Cell& at, EntityId id);
 void updateCharacter(World& world, Character& c, const WalkKeys& keys, double heading, double dt);
 // A path to the spot, sprinted if run; false (and the old path kept) when there's none.
 bool walkTo(const World& world, Character& c, const GridSpot& target, bool run = false);
+// The path it's on, moved to a spot near its end (the button held, the
+// pointer moved on a little): cut there when it's on the path, else a short
+// search from the end to it added and the whole made straight again - not a
+// search from the start. false (the path kept) when the spot isn't near the
+// end (kExtendColumns), it's been extended kMostExtends times in a row (a
+// whole search then, so it can't wander), or there's no way on.
+inline constexpr int kExtendColumns = 6, kMostExtends = 8;
+bool extendWalk(const World& world, Character& c, const GridSpot& target);
 
 // The speed at a point of the sprint ramp: kWalkSpeed at 0, kRunSpeed at 1, eased out.
 double sprintSpeed(double ramp);

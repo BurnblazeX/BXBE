@@ -51,6 +51,7 @@
 #include <vk_mem_alloc.h>
 
 #include <array>
+#include <map>
 #include <cstdint>
 #include <optional>
 #include <string>
@@ -93,6 +94,18 @@ struct TileMarker {
   double alpha = 0.8;
 };
 
+// The outline round a thing to use (world/interact.h): its cubes (metres)
+// drawn again grown by `grow`, last, cut where the camera sees the box
+// itself, so only a rim shows round it; unlit, blended, depth-tested;
+// shaders/outline.slang. Stacked boxes that fill their bounds are one.
+struct ObjectOutline {
+  std::vector<std::array<Vec3, 2>> boxes;
+  double grow = 0.03;
+  Vec3 colour{0, 0.25, 1};  // linear
+  double alpha = 0.9;
+  Vec3 eye;  // the camera: the rim is cut where its ray meets the box itself
+};
+
 // The interiors this frame: the lift mask (world/interior.h's layout: a byte
 // a cell, 0..255, then a byte a column, 255 inside), its origin, how dark
 // outside goes, and the cells that can lift (for the faces they hide).
@@ -115,6 +128,13 @@ struct TerrainFrame {
   double heading = 0;      // the camera's heading now: the sprites face it
   std::vector<SpriteDraw> sprites;
   std::optional<TileMarker> marker;  // the hover border, when there is one
+  std::optional<ObjectOutline> outline;  // round what's in reach to use
+  // A clicked walk: its destination tile's border, and the path there as a
+  // line on the ground (its points, metres; shaders/path.slang).
+  std::optional<TileMarker> goal;
+  std::vector<Vec3> pathLine;
+  Vec3 pathColour{0.27, 0.79, 0.89};  // pale cyan (8EE6F2), linear
+  double pathWidth = 0.08, pathAlpha = 0.85;
   Vec3 sunDir{0, 1, 0};  // toward the sun
   double sun = 1.2;       // the sun's light (WebBXB's DirectionalLight)
   double ambient = 0.6;   // the ambient's (its AmbientLight)
@@ -198,7 +218,8 @@ class TerrainPass {
   VkPipelineLayout layout_ = VK_NULL_HANDLE;
   VkPipeline opaquePipeline_ = VK_NULL_HANDLE;  // the opaque faces: terrain.slang fsOpaque, no discard
   VkPipeline pipeline_ = VK_NULL_HANDLE, blendPipeline_ = VK_NULL_HANDLE, spritePipeline_ = VK_NULL_HANDLE;
-  VkPipeline markerPipeline_ = VK_NULL_HANDLE, smokePipeline_ = VK_NULL_HANDLE;
+  VkPipeline markerPipeline_ = VK_NULL_HANDLE, smokePipeline_ = VK_NULL_HANDLE, outlinePipeline_ = VK_NULL_HANDLE,
+             pathPipeline_ = VK_NULL_HANDLE;
   // The art and the sprite sheets: what's drawn from, and what's uploaded.
   const TerrainArt* art_ = nullptr;
   const SpriteSet* sprites_ = nullptr;
@@ -285,6 +306,12 @@ class TerrainPass {
   // The cubes as written, and the view they're sorted for (nearest first:
   // hidden layers fail the depth test before they're shaded).
   std::vector<float> leafCubes_;
+  // What buildModels keeps between builds: the trees' merged leaves (by the
+  // trees placed) and whether a face's texels are part-clear (by its texture
+  // and pixel ranges); a model swapped (a torch lit) builds the rest only.
+  std::vector<std::pair<const void*, std::array<int, 3>>> leavesFor_;
+  std::map<std::array<intptr_t, 6>, bool> translucent_;
+  uint64_t cachedGeneration_ = UINT64_MAX;
   Vec3 leafSortedFor_{0, 0, 0};
   std::vector<ModelBox> modelBoxes_;
   // The last box light build, kept so an edit updates it rather than building
@@ -304,6 +331,10 @@ class TerrainPass {
   VmaAllocation cardedMemory_ = VK_NULL_HANDLE;
   std::vector<float> lastCards_;              // the cards the light cells were last shaded by
   bool cardsDirty_ = true;                    // the cells need the cards laid over them again
+  // The cards' shadows ease cell to cell over kCardFade: the pass runs on
+  // that long after they last moved, a step a frame.
+  static constexpr double kCardFade = 0.05;
+  double cardsMovedAt_ = -1, cardPassAt_ = 0;
   VkBuffer lampsBuffer_ = VK_NULL_HANDLE, lampWalkedBuffer_ = VK_NULL_HANDLE;
   VmaAllocation lampsMemory_ = VK_NULL_HANDLE, lampWalkedMemory_ = VK_NULL_HANDLE;
   VkImage lamp_ = VK_NULL_HANDLE;

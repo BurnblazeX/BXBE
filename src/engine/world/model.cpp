@@ -4,6 +4,7 @@
 #include <cmath>
 #include <format>
 #include <fstream>
+#include <iterator>
 #include <regex>
 #include <unordered_map>
 #include <unordered_set>
@@ -431,6 +432,7 @@ std::optional<Model> loadBBModel(const std::filesystem::path& file, const std::s
 void ModelLibrary::load(const std::filesystem::path& dir) {
   models_.clear();
   trees_.clear();
+  uses_.clear();
   errors_.clear();
   ++generation_;
   // The tree species' bark, beside the terrain's textures.
@@ -464,6 +466,35 @@ void ModelLibrary::load(const std::filesystem::path& dir) {
       errors_.push_back(std::format("{}: {}", name, error));
     }
   }
+  // What using them does.
+  const std::filesystem::path usesFile = dir / "interact.json";
+  if (std::filesystem::exists(usesFile, ec)) {
+    std::ifstream in(usesFile, std::ios::binary);
+    const std::string text{std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>()};
+    const auto json = parseJson(text);
+    if (!json || !json->isObject()) {
+      errors_.push_back("interact.json: not a JSON object, like {\"decor_torch\": {\"becomes\": \"decor_torch_lit\", \"prompt\": \"Light\"}}");
+    } else {
+      for (const auto& [name, rule] : json->asObject()) {
+        const JsonValue* becomes = rule.get("becomes");
+        const JsonValue* prompt = rule.get("prompt");
+        if (!becomes || !becomes->isString() || (prompt && !prompt->isString())) {
+          errors_.push_back(std::format("interact.json: {} needs \"becomes\" (a model's name) and a \"prompt\"", name));
+          continue;
+        }
+        if (!models_.contains(name)) errors_.push_back(std::format("interact.json: no model {}", name));
+        if (!models_.contains(becomes->asString())) {
+          errors_.push_back(std::format("interact.json: {} becomes {}, which isn't a model", name, becomes->asString()));
+        }
+        uses_.insert_or_assign(name, ModelUse{becomes->asString(), prompt ? prompt->asString() : "Use"});
+      }
+    }
+  }
+}
+
+const ModelUse* ModelLibrary::use(std::string_view name) const {
+  const auto it = uses_.find(name);
+  return it == uses_.end() ? nullptr : &it->second;
 }
 
 const Model* ModelLibrary::find(std::string_view name) const {

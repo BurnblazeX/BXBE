@@ -42,6 +42,7 @@ class CameraRig {
 
   // The pose so far, easing toward the mode's.
   double fov = kExploreFraming.fovDegrees;
+  double fovOverride = 0;  // `cam fov` (tests: a close look), else 0: the framing's
   double pitch = kExploreFraming.pitch;
   double heading = kExploreFraming.headingOffset;
   double distance = kExploreFraming.distance;

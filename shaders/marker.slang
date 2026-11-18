@@ -16,6 +16,7 @@ struct Params {
 
 static const float kWidth = 0.05;  // metres
 static const float kLift = 0.02;
+static const float kPull = 0.1;  // metres
 
 struct VertexOut {
   float4 position : SV_Position;
@@ -42,6 +43,10 @@ VertexOut vsMain(uint vertex : SV_VulkanVertexID) {
   const float4 q = float4(xz.x, heightAt(i) + kLift, xz.y, 1.0);
   VertexOut out;
   out.position = float4(dot(params.row0, q), dot(params.row1, q), dot(params.row2, q), dot(params.row3, q));
+  // Its depth pulled 10 cm toward the camera (the picture the same): it
+  // shows over what's thin on the ground (a carpet), walls still hide it.
+  // Reversed, infinite Z: depth = near / w.
+  out.position.z *= out.position.w / max(out.position.w - kPull, 1e-3);
   return out;
 }
 

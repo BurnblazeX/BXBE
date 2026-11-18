@@ -1,5 +1,6 @@
 #include "game/player.h"
 
+#include <chrono>
 #include <format>
 #include <string>
 
@@ -70,7 +71,9 @@ Player::Player(World& world, const GameArt& art, TickClock& ticks, Console& cons
                          return out.fail("usage: click <x> <y> [2] (pixels of the picture; 2: a double click)");
                        }
                        const bool twice = a.size() == 4 && a[3] == "2";
+                       const auto t0 = std::chrono::steady_clock::now();
                        const std::optional<GridSpot> spot = clickAt((px + 0.5) / w, (py + 0.5) / h, twice);
+                       const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
                        if (!spot) return out.fail("nothing to stand on there");
                        const Cell tile = spotTile(*spot);
                        const std::string where = std::format("Grid cell {} {} on tile {} {} {}", spot->x, spot->z, tile.x,
@@ -79,8 +82,8 @@ Player::Player(World& world, const GameArt& art, TickClock& ticks, Console& cons
                        const std::string what = *spot == character.walker.spot ? std::string("where it stands")
                                                 : character.path.empty() || character.path.back() != *spot
                                                     ? std::string("no way there")
-                                                    : std::format("a path of {}{}", character.path.size(),
-                                                                  character.pathRun ? ", sprinting" : "");
+                                                    : std::format("a path of {}{} (found in {:.2f} ms)", character.path.size(),
+                                                                  character.pathRun ? ", sprinting" : "", ms);
                        out.print(std::format("{}: {}", where, what));
                      });
   console.addCommand("hover", "hover <x> <y> | hover off",
@@ -125,7 +128,7 @@ void Player::begin(const WalkKeys& keys, double heading, bool following) {
 
 void Player::end(double alpha) { smoothing_.show(alpha); }
 
-std::optional<GridSpot> Player::clickAt(double sx, double sy, bool run) {
+std::optional<GridSpot> Player::clickAt(double sx, double sy, bool run, bool held) {
   const std::optional<GridSpot> spot = pick_.spot(sx, sy);
   if (!spot || !present || freeCam) return spot;
   if (spot == clickedSpot_ && !character.path.empty()) {  // still walking there; a double click sprints on
@@ -134,8 +137,10 @@ std::optional<GridSpot> Player::clickAt(double sx, double sy, bool run) {
   }
   const std::pair<GridSpot, GridSpot> attempt{character.walker.spot, *spot};
   if (failedClick_ == attempt) return spot;
-  if (walkTo(world_, character, *spot, run)) {
-    if (spot != clickedSpot_ || pop <= 0) {
+  // Held, the pointer moved on a little: the path on from its end, not searched again whole.
+  if ((held && extendWalk(world_, character, *spot)) || walkTo(world_, character, *spot, run)) {
+    if (held) character.pathRun = run;
+    if (!held && (spot != clickedSpot_ || pop <= 0)) {
       pop = 1;
       popSpot = *spot;
     }

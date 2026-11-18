@@ -69,12 +69,17 @@ class DevUi {
   // Returns the one tapped ('q', 'e', 'c' or '`'), else 0. casting lights Cast.
   // left: window coordinates they start right of (a panel open there).
   char drawTouchButtons(bool casting, bool torching = false, float left = 0);
+  // Phones: the Use button, bottom right over the version; none (and no
+  // rect) when label is empty. Whether
+  // it was tapped.
+  bool drawUseButton(const std::string& label);
   // Whether a point (window coordinates) is on last frame's buttons: a tap
   // there isn't a click on the world.
   bool overTouchButtons(float x, float y) const;
   // The perf panel, top right: the frame time graph (WebBXB tools/perf.js),
   // the device and tier, and the GPU's time a pass.
-  void drawPerfGraph(const PerfGraph& graph, const PerfGraphInfo& info);
+  // size: its scale, text and all (perf_size; phones smaller).
+  void drawPerfGraph(const PerfGraph& graph, const PerfGraphInfo& info, float size = 1.0f);
   // The warm-up screen: pipelines being built for this GPU (plan 2.0).
   void drawProgress(size_t done, size_t total);
   void render(VkCommandBuffer cmd);  // inside the frame's render pass
@@ -136,6 +141,7 @@ class DevUi {
   void buildPerfPicture(const PerfGraph& graph, float width, float graphH);
   PerfPicture perf_;
   float touchRect_[4] = {};  // x0, y0, x1, y1; empty when not drawn
+  float useRect_[4] = {};    // the Use button's
 
   VkDevice device_ = VK_NULL_HANDLE;
   ImTextureData* icons_ = nullptr;

@@ -61,6 +61,9 @@ struct Params {
 // The sprites' shadow cards (terrain.slang's layout), their sheets, and per cell 1 where a card shadowed it.
 [[vk::binding(15, 0)]] StructuredBuffer<float4> cards;
 [[vk::binding(16, 0)]] Texture2DArray<float4> sheets;
+// Per surface cell, how much a sprite's card shades it, 0..255: eased toward
+// shaded or not over kCardFade (cardMain) while a neighbour's shaded, so a
+// shadow moves smoothly cell to cell; at once otherwise (no ghost).
 [[vk::binding(17, 0)]] RWStructuredBuffer<uint> carded;
 #include "lampcommon.slang"
 
@@ -310,13 +313,28 @@ void cardMain(uint3 id: SV_DispatchThreadID) {
   const int3 c = cellAt(cells[i]);
   const float3 p = cellWorld(c);
   const bool shaded = cardShades(p);
-  if (!shaded && carded[i] == 0u) return;
-  carded[i] = shaded ? 1u : 0u;
+  const uint was = carded[i];
+  if (!shaded && was == 0u) return;
+  // Toward shaded (255) or not (0), room0.x of the way (the frame's seconds
+  // over the fade's) - only while a neighbour is shaded (the shadow moved on
+  // next door); else at once, so a shadow gone or gone far leaves no ghost.
+  const uint target = shaded ? 255u : 0u;
+  uint now = target;
+  if (was != target) {
+    static const int3 kNear[6] = {int3(1, 0, 0), int3(-1, 0, 0), int3(0, 1, 0), int3(0, -1, 0), int3(0, 0, 1), int3(0, 0, -1)};
+    bool near = false;
+    for (int k = 0; k < 6 && !near; ++k) near = cardShades(cellWorld(c + kNear[k]));
+    if (near) {
+      const uint step = max(uint(params.room0.x * 255.0 + 0.5), 1u);
+      now = shaded ? min(was + step, 255u) : (was > step ? was - step : 0u);
+    }
+  }
+  carded[i] = now;
   // As composeMain lays it, with the card's shadow over it.
   const uint w = sunWalked[i];
   float3 sun = float3(float(w & 255u), float((w >> 8) & 255u), float((w >> 16) & 255u)) / 255.0;
   if (any(sun > 0.0)) sun *= smokeSun(p, params.sun.xyz);
-  if (shaded) sun = float3(0.0, 0.0, 0.0);
+  sun *= 1.0 - float(now) / 255.0;
   const float grey = dot(sun, float3(1.0, 1.0, 1.0)) / 3.0;
   const float tinted = any(abs(sun - grey) > 0.5 / 255.0) ? 1.0 : 0.0;
   store(c, float4(grey, sky[i] * smokeSky(p), 1.0, tinted), sun);

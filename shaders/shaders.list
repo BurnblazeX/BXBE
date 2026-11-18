@@ -12,6 +12,10 @@ sprite.vert  sprite.slang       vsMain  vertex
 sprite.frag  sprite.slang       fsMain  fragment
 marker.vert  marker.slang       vsMain  vertex
 marker.frag  marker.slang       fsMain  fragment
+outline.vert outline.slang      vsMain  vertex
+outline.frag outline.slang      fsMain  fragment
+path.vert    path.slang         vsMain  vertex
+path.frag    path.slang         fsMain  fragment
 model.vert   model.slang        vsMain  vertex
 model.frag   model.slang        fsMain  fragment
 model.blend  model.slang        fsBlend fragment

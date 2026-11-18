@@ -39,6 +39,30 @@ bool walkTo(const World& world, Character& c, const GridSpot& target, bool run) 
   pullPath(world, c.walker, path);
   c.path.assign(path.begin(), path.end());
   c.pathRun = run;
+  c.extends = 0;
+  return true;
+}
+
+bool extendWalk(const World& world, Character& c, const GridSpot& target) {
+  if (c.path.empty() || c.extends >= kMostExtends) return false;
+  // On the path already: cut there.
+  for (size_t i = 0; i < c.path.size(); ++i) {
+    if (c.path[i] == target) {
+      c.path.resize(i + 1);
+      ++c.extends;
+      return true;
+    }
+  }
+  const GridSpot end = c.path.back();
+  if (std::max(std::abs(target.x - end.x), std::abs(target.z - end.z)) > kExtendColumns) return false;
+  if (!c.reach.covers(world, c.walker.spot) || !c.reach.has(target)) return false;
+  const std::vector<GridSpot> more = findGridPath(world, end, target, c.walker.id);
+  if (more.empty()) return false;
+  std::vector<GridSpot> path(c.path.begin(), c.path.end());
+  path.insert(path.end(), more.begin(), more.end());
+  pullPath(world, c.walker, path);
+  c.path.assign(path.begin(), path.end());
+  ++c.extends;
   return true;
 }
 

@@ -295,6 +295,7 @@ int run(const Args& args, const Store& store) {
   PerfGraph perfGraph;
   Cvar& perfGraphOn = cvars.addBool("perf_graph", kDevBuild,
                                     "the perf panel, top right: the frame time graph, device, tier and GPU passes");
+  Cvar& perfSize = cvars.addFloat("perf_size", kTouch ? 0.6 : 1.0, 0.3, 2, "the perf panel's size, text and all");
   console.addCommand("perf", "perf [0|1|stats]",
                      "toggles the perf panel (or sets it); stats prints the last 3 s: fps, the CPU's sections, the wait, the GPU",
                      [&](const CommandArgs& a, CommandOutput& out) {
@@ -707,6 +708,12 @@ int run(const Args& args, const Store& store) {
 
   const std::array<float, 4> clear{0.06f, 0.07f, 0.09f, 1.0f};
   bool minimised = false, stale = false;
+#ifdef __ANDROID__
+  // The Android window the surface was made on (it changes across the background).
+  void* surfaceWindow = windowed ? SDL_GetPointerProperty(SDL_GetWindowProperties(window),
+                                                          SDL_PROP_WINDOW_ANDROID_WINDOW_POINTER, nullptr)
+                                 : nullptr;
+#endif
   int exitCode = 0;
   const double ticksPerSecond = static_cast<double>(SDL_GetPerformanceFrequency());
   PerfGraphInfo perfInfo;
@@ -784,8 +791,39 @@ int run(const Args& args, const Store& store) {
         break;
       }
     }
-    if (minimised) {
+#ifdef __ANDROID__
+    // A phone: sent to the background (another app, the home screen), the
+    // window's surface goes and a new one comes when it's back - the
+    // swapchain and Vulkan surface are let go and made on the new one. (SDL's
+    // background events don't reach the loop here; the window does.)
+    if (windowed) {
+      void* native = SDL_GetPointerProperty(SDL_GetWindowProperties(window), SDL_PROP_WINDOW_ANDROID_WINDOW_POINTER, nullptr);
+      if (native != surfaceWindow) {
+        if (surface) {
+          swapchain.setSurface(VK_NULL_HANDLE);
+          SDL_Vulkan_DestroySurface(gpu.instance, surface, nullptr);
+          surface = stack.surface = VK_NULL_HANDLE;
+          log::info("window: its surface went (the background); let go");
+        }
+        surfaceWindow = native;
+        if (native) {
+          if (SDL_Vulkan_CreateSurface(window, gpu.instance, nullptr, &surface)) {
+            stack.surface = surface;
+            swapchain.setSurface(surface);
+            stale = true;
+            log::info("window: back, on a new surface");
+          } else {
+            log::warn("window: no surface ({}); trying again", SDL_GetError());
+            surface = VK_NULL_HANDLE;
+            surfaceWindow = nullptr;
+          }
+        }
+      }
+    }
+#endif
+    if (minimised || (windowed && !surface)) {
       SDL_WaitEventTimeout(nullptr, 100);
+      lastFrame = SDL_GetPerformanceCounter();  // the time away isn't played
       continue;
     }
     if (presentChanged) {
@@ -826,7 +864,7 @@ int run(const Args& args, const Store& store) {
         for (const auto& t : renderer.timings()) {
           if (t.name != "gpu" && !t.name.ends_with(" (off)")) perfInfo.passes.emplace_back(t.name, t.ms);
         }
-        devui.drawPerfGraph(perfGraph, perfInfo);
+        devui.drawPerfGraph(perfGraph, perfInfo, perfSize.getFloat());
       }
     }
     lap(PerfGraph::Ui);

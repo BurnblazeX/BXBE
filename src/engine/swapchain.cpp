@@ -164,6 +164,14 @@ bool Swapchain::recreate(uint32_t width, uint32_t height) {
   return build(width, height);
 }
 
+void Swapchain::setSurface(VkSurfaceKHR surface) {
+  vkDeviceWaitIdle(gpu_->device);
+  releaseImages();
+  if (swapchain_) vkDestroySwapchainKHR(gpu_->device, swapchain_, nullptr);
+  swapchain_ = VK_NULL_HANDLE;
+  surface_ = surface;
+}
+
 void Swapchain::destroyOwn() {
   VkDevice dev = gpu_->device;
   for (VkSemaphore s : rendered_) vkDestroySemaphore(dev, s, nullptr);

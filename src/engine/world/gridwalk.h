@@ -92,6 +92,10 @@ double gridGroundAt(const World& world, const Walker& w, double wx, double wz);
 // the keys move the body only where every column it reaches over can be
 // stepped to from the one under its middle.
 bool followGridPath(World& world, Walker& w, std::deque<GridSpot>& path, double speed, double dt, double heading);
+// The path still to walk on the ground (the walker's feet, then toward each
+// spot's middle as followGridPath goes), a point every `step` metres or less
+// along it, each at the ground's height there (steps and slopes followed).
+std::vector<Vec3> pathOnGround(const World& world, const Walker& w, const std::deque<GridSpot>& path, double step = 0.125);
 void walkGrid(World& world, Walker& w, const WalkKeys& keys, double heading, double dt, double speed = kWalkSpeed);
 
 }  // namespace bxbe

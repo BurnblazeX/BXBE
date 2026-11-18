@@ -1,6 +1,8 @@
 #include "engine/render/terrain.h"
 
 #include <algorithm>
+#include <chrono>
+#include <set>
 #include <cmath>
 #include <cstring>
 #include <format>
@@ -22,6 +24,10 @@
 #include "engine/world/world.h"
 
 namespace bxbe {
+
+namespace {
+bool modelCellsChanged(std::vector<ModelBox> before, std::vector<ModelBox> after, int n);
+}  // namespace
 namespace {
 
 constexpr VkFormat kSceneFormat = VK_FORMAT_R16G16B16A16_SFLOAT;
@@ -458,7 +464,7 @@ bool TerrainPass::buildPipeline(const ShaderLibrary& shaders, const PipelineCach
       {1, 0, VK_FORMAT_R32G32_SFLOAT, offsetof(TerrainVertex, ab)},
       {2, 0, VK_FORMAT_R32_UINT, offsetof(TerrainVertex, packed)},
       {3, 0, VK_FORMAT_R32_UINT, offsetof(TerrainVertex, look)}};
-  enum class Kind { Solid, Blend, Sprite, Marker, Smoke, Model, ModelBlend, Leaves };
+  enum class Kind { Solid, Blend, Sprite, Marker, Smoke, Model, ModelBlend, Leaves, Outline, Path };
   // One of the four: the terrain's solid and cut-out faces, its translucent
   // ones (blended, not writing depth), the sprites (no vertex buffer, both
   // sides), the hover border (no vertex buffer, both sides, blended).
@@ -485,7 +491,8 @@ bool TerrainPass::buildPipeline(const ShaderLibrary& shaders, const PipelineCach
     viewport.scissorCount = 1;
     VkPipelineRasterizationStateCreateInfo raster{VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO};
     raster.polygonMode = VK_POLYGON_MODE_FILL;
-    raster.cullMode = kind == Kind::Sprite || kind == Kind::Marker || kind == Kind::Leaves ? VK_CULL_MODE_NONE : VK_CULL_MODE_BACK_BIT;
+    raster.cullMode = kind == Kind::Sprite || kind == Kind::Marker || kind == Kind::Leaves || kind == Kind::Path ? VK_CULL_MODE_NONE
+                                                                                         : VK_CULL_MODE_BACK_BIT;
     // Counter-clockwise outside in world space; the projection's flipped y keeps it so on screen.
     raster.frontFace = VK_FRONT_FACE_COUNTER_CLOCKWISE;
     raster.lineWidth = 1.0f;
@@ -493,9 +500,11 @@ bool TerrainPass::buildPipeline(const ShaderLibrary& shaders, const PipelineCach
     multisample.rasterizationSamples = VK_SAMPLE_COUNT_1_BIT;
     VkPipelineDepthStencilStateCreateInfo depth{VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO};
     depth.depthTestEnable = VK_TRUE;
-    const bool blended = kind == Kind::Blend || kind == Kind::Marker || kind == Kind::ModelBlend;
-    depth.depthWriteEnable = blended ? VK_FALSE : VK_TRUE;
-    depth.depthCompareOp = VK_COMPARE_OP_GREATER_OR_EQUAL;  // reversed Z
+    const bool blended =
+        kind == Kind::Blend || kind == Kind::Marker || kind == Kind::ModelBlend || kind == Kind::Outline || kind == Kind::Path;
+    depth.depthWriteEnable = blended && kind != Kind::Path ? VK_FALSE : VK_TRUE;
+    // Reversed Z; the path strictly, so a pixel it's drawn once stays drawn once.
+    depth.depthCompareOp = kind == Kind::Path ? VK_COMPARE_OP_GREATER : VK_COMPARE_OP_GREATER_OR_EQUAL;
     VkPipelineColorBlendAttachmentState attachment{};
     attachment.colorWriteMask =
         VK_COLOR_COMPONENT_R_BIT | VK_COLOR_COMPONENT_G_BIT | VK_COLOR_COMPONENT_B_BIT | VK_COLOR_COMPONENT_A_BIT;
@@ -542,6 +551,8 @@ bool TerrainPass::buildPipeline(const ShaderLibrary& shaders, const PipelineCach
   ok = build("terrain.vert", "terrain.blend", Kind::Blend, &blendPipeline_) && ok;
   ok = build("sprite.vert", "sprite.frag", Kind::Sprite, &spritePipeline_) && ok;
   ok = build("marker.vert", "marker.frag", Kind::Marker, &markerPipeline_) && ok;
+  ok = build("outline.vert", "outline.frag", Kind::Outline, &outlinePipeline_) && ok;
+  ok = build("path.vert", "path.frag", Kind::Path, &pathPipeline_) && ok;
   ok = build("smoke.vert", "smoke.frag", Kind::Smoke, &smokePipeline_) && ok;
   ok = build("leaves.vert", "leaves.frag", Kind::Leaves, &leafPipeline_) && ok;
   ok = build("model.vert", "model.frag", Kind::Model, &modelPipeline_) && ok;
@@ -649,7 +660,11 @@ void TerrainPass::update() {
   }
   const uint64_t revision = world_ ? world_->blocks().revision() : 0;
   if (modelsChanged && world_ == meshedWorld_ && revision == meshedRevision_ && world_) {
-    if (!buildLight()) freeMesh();  // the cells round the models walked
+    // Only when the cells they take changed: a model swapped for one the same
+    // but a texel or two (a torch lit) leaves the box light be.
+    if (!lightBuilt_ || lightWorld_ != world_ || modelCellsChanged(lightModels_, modelBoxes_, region_.n)) {
+      if (!buildLight()) freeMesh();  // the cells round the models walked
+    }
   }
   if (world_ != meshedWorld_ || revision != meshedRevision_) {
     meshedWorld_ = world_;
@@ -732,6 +747,41 @@ namespace {
 // The blocks model boxes in one list and not the other reach (a block out
 // all round, for the cells round their faces): where a model change needs
 // the box light again.
+// Whether the box light cells (n a block) model boxes take, and what the
+// leaves among them let through, differ between the lists.
+bool modelCellsChanged(std::vector<ModelBox> before, std::vector<ModelBox> after, int n) {
+  const auto less = [](const ModelBox& a, const ModelBox& b) { return std::tie(a.min, a.max, a.medium) < std::tie(b.min, b.max, b.medium); };
+  std::sort(before.begin(), before.end(), less);
+  std::sort(after.begin(), after.end(), less);
+  std::vector<ModelBox> gone, came;
+  std::set_difference(before.begin(), before.end(), after.begin(), after.end(), std::back_inserter(gone), less);
+  std::set_difference(after.begin(), after.end(), before.begin(), before.end(), std::back_inserter(came), less);
+  if (gone.empty() && came.empty()) return false;
+  // Cell g spans texels g per + off .. (as addModelCells has it).
+  const int per = kModelUnits / n, off = (n / 2) * per - kModelUnits / 2;
+  const auto floorDiv = [](int a, int b) { return a >= 0 ? a / b : -((-a + b - 1) / b); };
+  const auto cells = [&](const std::vector<ModelBox>& boxes) {
+    std::set<std::tuple<int, int, int, double>> out;
+    for (const ModelBox& m : boxes) {
+      // Planes shadow nothing: a flame lit beside the cells already round the
+      // stick reads them (its own cells come with the next whole build).
+      if (m.min[0] >= m.max[0] || m.min[1] >= m.max[1] || m.min[2] >= m.max[2]) continue;
+      std::array<int, 3> lo{}, hi{};
+      for (int a = 0; a < 3; ++a) {
+        lo[a] = floorDiv(m.min[a] - off, per);
+        hi[a] = floorDiv(m.max[a] - 1 - off, per);
+      }
+      if ((hi[0] - lo[0] + 1) * (hi[1] - lo[1] + 1) * (hi[2] - lo[2] + 1) > 4096) return std::set<std::tuple<int, int, int, double>>{};
+      for (int z = lo[2]; z <= hi[2]; ++z)
+        for (int y = lo[1]; y <= hi[1]; ++y)
+          for (int x = lo[0]; x <= hi[0]; ++x) out.insert({x, y, z, m.medium});
+    }
+    return out;
+  };
+  const auto a = cells(gone), b = cells(came);
+  return a != b;
+}
+
 void modelBlocksChanged(std::vector<ModelBox> before, std::vector<ModelBox> after,
                         std::vector<std::array<int, 3>>& out) {
   const auto less = [](const ModelBox& a, const ModelBox& b) {
@@ -1261,6 +1311,8 @@ void TerrainPass::buildModels(bool atlas) {
     modelAtlas_.create(*gpu_, static_cast<uint32_t>(width), static_cast<uint32_t>(height), 1, kArtFormat, pixels.data());
     writeImages();
   }
+  const uint64_t generation = library_ ? library_->generation() : 0;
+  if (generation != cachedGeneration_) translucent_.clear(), leavesFor_.clear();
   std::vector<int32_t> quads;
   modelBlendQuads_.clear();
   modelBlendCentres_.clear();
@@ -1291,7 +1343,14 @@ void TerrainPass::buildModels(bool atlas) {
                                  c.max[0], c.max[1], c.max[2], (frames & 255) | ((m.frameHeight & 0xFFFF) << 8) | (f.wrap << 24),
                                  f.u.axis, f.u.o, f.u.d, f.v.axis,
                                  f.v.o, f.v.d, at[0], at[1]};
-          if (translucentFace(m, c, f, frames)) {
+          const auto range = [&](const AxisMap& a) {
+            return f.wrap > 0 ? -f.wrap : a.o + a.d * c.min[a.axis] + 4096 * (a.o + a.d * (c.max[a.axis] - 1));
+          };
+          const std::array<intptr_t, 6> key{reinterpret_cast<intptr_t>(&m), range(f.u), range(f.v), frames,
+                                            f.u.axis * 4 + f.v.axis, f.u.d * 4 + f.v.d};
+          auto found = translucent_.find(key);
+          if (found == translucent_.end()) found = translucent_.emplace(key, translucentFace(m, c, f, frames)).first;
+          if (found->second) {
             modelBlendQuads_.insert(modelBlendQuads_.end(), q, q + 16);
             modelBlendCentres_.push_back({static_cast<float>((c.min[0] + c.max[0]) * 0.5 * kModelTexelMetres),
                                           static_cast<float>((c.min[1] + c.max[1]) * 0.5 * kModelTexelMetres),
@@ -1306,7 +1365,14 @@ void TerrainPass::buildModels(bool atlas) {
   // The trees' leaf faces drawn, merged into quads (world/trees.h mergeLeafFaces), two float4 each
   // (shaders/windcommon.slang): centre (metres), face x 4 + species + its bottom's height; half sizes, its top's.
   std::vector<float> leaves;
+  std::vector<std::pair<const void*, std::array<int, 3>>> leafy;
   if (models_) {
+    for (const PlacedModel& p : models_->placed) {
+      if (!p.leaves.empty()) leafy.push_back({p.model, p.origin});
+    }
+  }
+  const bool leavesKept = leafy == leavesFor_ && cachedGeneration_ == (library_ ? library_->generation() : 0);
+  if (models_ && !leavesKept) {
     constexpr int kCellUnits = kModelUnits / 3;
     for (const PlacedModel& p : models_->placed) {
       if (p.leaves.empty()) continue;
@@ -1333,7 +1399,11 @@ void TerrainPass::buildModels(bool atlas) {
       }
     }
   }
-  writeLeaves(leaves);
+  if (!leavesKept) {
+    leavesFor_ = std::move(leafy);
+    writeLeaves(leaves);
+  }
+  cachedGeneration_ = generation;
   modelSolidCount_ = static_cast<uint32_t>(quads.size() / 16);
   quads.insert(quads.end(), modelBlendQuads_.begin(), modelBlendQuads_.end());  // sorted into place below
   modelQuadCount_ = static_cast<uint32_t>(quads.size() / 16);
@@ -1673,7 +1743,10 @@ void TerrainPass::record(VkCommandBuffer cmd, VkExtent2D extent) {
     // The cards' sun shadows into the light cells (boxlight.slang cardMain):
     // when they moved, or the walks laid the sun over them again.
     // After a rolled slice of the sun's walks, the cards over just those cells.
-    const bool cardsAll = cardsDirty_ || cards != lastCards_;
+    const double now = std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
+    if (cardsDirty_ || cards != lastCards_) cardsMovedAt_ = now;
+    // Every cell while they move and for the fade after (the shadows easing).
+    const bool cardsAll = cardsDirty_ || cards != lastCards_ || now - cardsMovedAt_ <= kCardFade + 0.05;
     if (cardPipeline_ && light_ && lightReady_ && cellCount_ && (cardsAll || rollCount_)) {
       VkMemoryBarrier mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
       mb.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
@@ -1686,6 +1759,10 @@ void TerrainPass::record(VkCommandBuffer cmd, VkExtent2D extent) {
       cardCells_ += n;
       push.glass[2] = static_cast<int32_t>(cardsAll ? 0 : rollFrom_);
       push.glass[3] = static_cast<int32_t>(n);
+      // The fade's share this frame (cardMain; room0 isn't read there otherwise). A
+      // rolled slice (the sun's walks laid again) shades at once.
+      push.room0[0] = cardsAll ? static_cast<float>(std::clamp(now - cardPassAt_, 0.0, kCardFade / 2) / kCardFade) : 1.0f;
+      cardPassAt_ = now;
       const VkDescriptorSet walkSets[2] = {walkSet_, smokeSet_};
       vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, walkLayout_, 0, 2, walkSets, 0, nullptr);
       vkCmdPushConstants(cmd, walkLayout_, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(push), &push);
@@ -1793,9 +1870,10 @@ void TerrainPass::record(VkCommandBuffer cmd, VkExtent2D extent) {
       vkCmdPushConstants(cmd, layout_, kStages, 0, sizeof(push), &push);
       vkCmdDraw(cmd, 36, smokeCount_, 0, 0);
     }
-    // 4. The hover border.
-    if (markerPipeline_ && frame_.marker) {
-      const TileMarker& m = *frame_.marker;
+    // 4. The hover border, and a clicked walk's destination's.
+    for (const auto* marker : {&frame_.marker, &frame_.goal}) {
+      if (!markerPipeline_ || !*marker) continue;
+      const TileMarker& m = **marker;
       MarkerPush mp{};
       std::memcpy(mp.rows, push.rows, sizeof mp.rows);
       mp.colour[0] = static_cast<float>(m.colour.x);
@@ -1810,6 +1888,25 @@ void TerrainPass::record(VkCommandBuffer cmd, VkExtent2D extent) {
       vkCmdPushConstants(cmd, layout_, kStages, 0, sizeof(mp), &mp);
       vkCmdDraw(cmd, 48, 1, 0, 0);
     }
+    // ... and its path, a draw a piece (writing depth, tested strictly, so
+    // where pieces overlap at a bend it isn't blended twice).
+    if (pathPipeline_ && frame_.pathLine.size() >= 2) {
+      vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pathPipeline_);
+      const Vec3& c = frame_.pathColour;
+      for (size_t i = 0; i + 1 < frame_.pathLine.size(); ++i) {
+        const Vec3& a = frame_.pathLine[i];
+        const Vec3& b = frame_.pathLine[i + 1];
+        float pp[28] = {};
+        std::memcpy(pp, push.rows, sizeof(float) * 16);
+        const float values[12] = {static_cast<float>(c.x), static_cast<float>(c.y), static_cast<float>(c.z),
+                                  static_cast<float>(frame_.pathAlpha), static_cast<float>(a.x), static_cast<float>(a.y),
+                                  static_cast<float>(a.z), static_cast<float>(frame_.pathWidth), static_cast<float>(b.x),
+                                  static_cast<float>(b.y), static_cast<float>(b.z), 0.0f};
+        std::memcpy(pp + 16, values, sizeof values);
+        vkCmdPushConstants(cmd, layout_, kStages, 0, sizeof pp, pp);
+        vkCmdDraw(cmd, 6, 1, 0, 0);
+      }
+    }
     // 5. The translucent faces, farthest first.
     if (blendPipeline_ && blendCount_) {
       vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, blendPipeline_);
@@ -1822,6 +1919,27 @@ void TerrainPass::record(VkCommandBuffer cmd, VkExtent2D extent) {
       vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, modelBlendPipeline_);
       vkCmdPushConstants(cmd, layout_, kStages, 0, sizeof(push), &push);
       vkCmdDraw(cmd, 6 * (modelQuadCount_ - modelSolidCount_), 1, 6 * modelSolidCount_, 0);
+    }
+    // 6. The outline round what's in reach to use, over everything (a lit
+    // torch's flames too), a draw a box: only its rim (shaders/outline.slang).
+    if (outlinePipeline_ && frame_.outline) {
+      const ObjectOutline& o = *frame_.outline;
+      vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, outlinePipeline_);
+      for (const auto& [lo, hi] : o.boxes) {
+        float op[32] = {};
+        std::memcpy(op, push.rows, sizeof(float) * 16);
+        const float values[12] = {static_cast<float>(o.colour.x), static_cast<float>(o.colour.y),
+                                  static_cast<float>(o.colour.z), static_cast<float>(o.alpha),
+                                  static_cast<float>(lo.x),       static_cast<float>(lo.y),
+                                  static_cast<float>(lo.z),       static_cast<float>(o.grow),
+                                  static_cast<float>(hi.x),       static_cast<float>(hi.y),
+                                  static_cast<float>(hi.z),       0.0f};
+        const float eye[4] = {static_cast<float>(o.eye.x), static_cast<float>(o.eye.y), static_cast<float>(o.eye.z), 0.0f};
+        std::memcpy(op + 16, values, sizeof values);
+        std::memcpy(op + 28, eye, sizeof eye);
+        vkCmdPushConstants(cmd, layout_, kStages, 0, sizeof op, op);
+        vkCmdDraw(cmd, 36, 1, 0, 0);
+      }
     }
   }
   vkCmdEndRenderPass(cmd);
@@ -1908,7 +2026,7 @@ void TerrainPass::destroy() {
   lampsMemory_ = VK_NULL_HANDLE;
   destroySmoke();
   destroyLift();
-  for (VkPipeline* p : {&pipeline_, &opaquePipeline_, &blendPipeline_, &spritePipeline_, &markerPipeline_, &smokePipeline_, &skyPipeline_,
+  for (VkPipeline* p : {&pipeline_, &opaquePipeline_, &blendPipeline_, &spritePipeline_, &markerPipeline_, &outlinePipeline_, &pathPipeline_, &smokePipeline_, &skyPipeline_,
                         &sunPipeline_, &composePipeline_, &smokeLightPipeline_, &roomPipeline_, &roomEasePipeline_,
                         &lampPipeline_, &cardPipeline_, &modelPipeline_, &modelBlendPipeline_, &leafPipeline_, &leafLightPipeline_}) {
     if (*p) vkDestroyPipeline(dev, *p, nullptr);

@@ -51,7 +51,8 @@ class Player {
 
   // A click at a point of the picture (0..1 from its top left); run, a
   // double click's, sprints there. The Grid cell, whether or not it walks.
-  std::optional<GridSpot> clickAt(double sx, double sy, bool run);
+  // held: the button kept down, re-pathing as the pointer moves - no pop.
+  std::optional<GridSpot> clickAt(double sx, double sy, bool run, bool held = false);
 
   Character character;
   bool present = false;  // spawned on this zone
@@ -60,7 +61,7 @@ class Player {
   bool mouseHeld = false;
   bool clickRun = false;  // the press is a double click: its paths are sprinted, held too
   std::optional<std::pair<double, double>> hoverPoint;  // `hover`'s, until the mouse moves
-  double pop = 0;  // 1 on a click, down to 0
+  double pop = 0;  // 1 on a click, down to 0 (not again while the button's held)
   GridSpot popSpot{};
 
  private:

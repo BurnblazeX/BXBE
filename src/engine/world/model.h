@@ -130,6 +130,13 @@ CubeTransform quarterTurn(int axis, int turns, const std::array<double, 3>& pivo
 ModelCube transformCube(const ModelCube& cube, const CubeTransform& t);
 ModelBox transformBox(const ModelBox& box, const CubeTransform& t);
 
+// What using a model does (assets/objects/interact.json, world/interact.h):
+// it becomes another model (the torch lit, a door open), and the prompt
+// says so ("Light"). {"decor_torch": {"becomes": "decor_torch_lit", "prompt": "Light"}, ...}
+struct ModelUse {
+  std::string becomes, prompt;
+};
+
 // --- Every model in the assets ---
 // decor/torch.bbmodel is decor_torch: the folders and the name, joined by _.
 class ModelLibrary {
@@ -141,11 +148,15 @@ class ModelLibrary {
   // models with no cubes named tree_<species>: grown trees draw with them.
   const std::map<std::string, Model, std::less<>>& trees() const { return trees_; }
   const std::vector<std::string>& errors() const { return errors_; }
+  // What using the model does; null when it can't be used.
+  const ModelUse* use(std::string_view name) const;
+  const std::map<std::string, ModelUse, std::less<>>& uses() const { return uses_; }
   // Changes with every load.
   uint64_t generation() const { return generation_; }
 
  private:
   std::map<std::string, Model, std::less<>> models_, trees_;
+  std::map<std::string, ModelUse, std::less<>> uses_;
   std::vector<std::string> errors_;
   uint64_t generation_ = 0;
 };

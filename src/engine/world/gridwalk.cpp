@@ -432,6 +432,29 @@ bool followGridPath(World& world, Walker& w, std::deque<GridSpot>& path, double 
   return false;
 }
 
+std::vector<Vec3> pathOnGround(const World& world, const Walker& w, const std::deque<GridSpot>& path, double step) {
+  std::vector<Vec3> out;
+  if (path.empty()) return out;
+  Walker at = w;  // its spot moved along as walking would move it
+  double fx = w.position.x, fz = w.position.z;
+  out.push_back({fx, gridGroundAt(world, at, fx, fz), fz});
+  for (const GridSpot& node : path) {
+    const double tx = gridCentre(node.x), tz = gridCentre(node.z);
+    const int n = std::max(1, static_cast<int>(std::ceil(std::hypot(tx - fx, tz - fz) / step)));
+    for (int i = 1; i <= n; ++i) {
+      const double t = static_cast<double>(i) / n, x = fx + (tx - fx) * t, z = fz + (tz - fz) * t;
+      const int gx = gridColumn(x), gz = gridColumn(z);
+      if (gx != at.spot.x || gz != at.spot.z) {
+        if (const auto s = stepSpot(world, at.spot, gx, gz, at.id)) at.spot = *s;
+      }
+      if (i == n) at.spot = node;
+      out.push_back({x, gridGroundAt(world, at, x, z), z});
+    }
+    fx = tx, fz = tz;
+  }
+  return out;
+}
+
 void walkGrid(World& world, Walker& w, const WalkKeys& keys, double heading, double dt, double speed) {
   double rawDx = 0, rawDz = 0;
   if (keys.w) rawDz -= 1;

@@ -42,6 +42,7 @@
 #include "game/player.h"
 #include "game/spells.h"
 #include "game/torches.h"
+#include "game/interactions.h"
 
 namespace bxbe {
 
@@ -79,6 +80,9 @@ class Game {
   Cvar& startZone_;
   CameraRig rig_;
   uint64_t rigLoads_ = 0;
+  bool touchPointer_ = false;  // the pointer's last move was a finger's
+  static constexpr uint64_t kHeldRepathMs = 120;  // the held button's re-path, at most this often
+  uint64_t heldRepathAt_ = 0;
   TickClock ticks_;
   WorldClock worldClock_{9};
   Cvar& timeScale_;
@@ -94,6 +98,7 @@ class Game {
   SmokeSpells smoke_;
   Player player_;
   ModelSet models_;
+  Interactions interactions_;
   Editor editor_;
   PanelIcons icons_;
   SidePanel panel_;

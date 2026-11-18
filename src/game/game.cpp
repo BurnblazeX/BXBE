@@ -38,6 +38,7 @@ Game::Game(Host& host)
       smoke_(world_, host.renderer, host.console, ticks_, pick_),
       player_(world_, art_, ticks_, host.console, pick_),
       models_(host.assetsDir, world_, torches_.lights, host.renderer, host.console, pick_),
+      interactions_(world_, models_, host.cvars, host.console, pick_),
       editor_(host, world_, models_, rig_),
       icons_(host.assetsDir),
       panel_(host, editor_, touchButtons_),
@@ -63,23 +64,28 @@ Game::Game(Host& host)
                        out.print(std::format("day {}, {:02}:{:02} (tick {}), the day cycle {}", worldClock_.day(), minutes / 60,
                                              minutes % 60, ticks_.tick(), worldClock_.running ? "running" : "stopped"));
                      });
-  console.addCommand("cam", "cam [turn <quarters> | at <x> <z> [y]]",
-                     "the camera: where it looks, or turn it (Q/E) or stand its pivot (and the player) on a column, settled at once",
+  console.addCommand("cam", "cam [turn <quarters> | at <x> <z> [y] | fov <degrees>]",
+                     "the camera: where it looks, or turn it (Q/E) or stand its pivot (and the player) on a column, settled at "
+                     "once; fov sets its field of view (tests: a close look; 0 the framing's again)",
                      [this](const CommandArgs& a, CommandOutput& out) {
                        int v[3] = {};
-                       if (a.size() == 3 && a[1] == "turn" && parseInt(a[2], &v[0])) {
+                       double fov = 0;
+                       if (a.size() == 3 && a[1] == "fov" && parseNumber(a[2], &fov) && fov >= 0 && fov <= 120) {
+                         rig_.fovOverride = fov;
+                         rig_.settle();
+                       } else if (a.size() == 3 && a[1] == "turn" && parseInt(a[2], &v[0])) {
                          rig_.rotationStep = v[0];
                        } else if ((a.size() == 4 || a.size() == 5) && a[1] == "at" && parseInt(a[2], &v[0]) &&
                                   parseInt(a[3], &v[1])) {
                          standRig(v[0], v[1], a.size() == 5 && parseInt(a[4], &v[2]) ? std::optional<int>(v[2]) : std::nullopt);
                        } else if (a.size() != 1) {
-                         return out.fail("usage: cam [turn <quarters> | at <x> <z> [y]]");
+                         return out.fail("usage: cam [turn <quarters> | at <x> <z> [y] | fov <degrees>]");
                        }
                        if (a.size() > 1) rig_.settle();
-                       out.print(std::format("pivot {:.2f} {:.2f} {:.2f}, turn {} (heading {:.1f} deg), {:.1f} m at {:.1f} deg",
+                       out.print(std::format("pivot {:.2f} {:.2f} {:.2f}, turn {} (heading {:.1f} deg), {:.1f} m at {:.1f} deg, fov {:.0f}",
                                              rig_.pivot.x, rig_.pivot.y, rig_.pivot.z, rig_.rotationStep,
                                              rig_.heading * 180 / std::numbers::pi, rig_.distance,
-                                             rig_.pitch * 180 / std::numbers::pi));
+                                             rig_.pitch * 180 / std::numbers::pi, rig_.fov));
                      });
 }
 
@@ -148,6 +154,8 @@ void Game::handleEvent(const SDL_Event& e) {
       }
       player_.mouseHeld = true;
       player_.clickRun = e.button.clicks >= 2;
+      touchPointer_ = e.button.which == SDL_TOUCH_MOUSEID;
+      heldRepathAt_ = SDL_GetTicks() + kHeldRepathMs;
       if (ww > 0 && wh > 0) player_.clickAt(e.button.x / ww, e.button.y / wh, player_.clickRun);
       break;
     }
@@ -156,17 +164,22 @@ void Game::handleEvent(const SDL_Event& e) {
       break;
     case SDL_EVENT_MOUSE_MOTION:
       player_.hoverPoint.reset();
+      touchPointer_ = e.motion.which == SDL_TOUCH_MOUSEID;
       break;
     case SDL_EVENT_KEY_DOWN:
-      if (e.key.repeat) break;
+      // Typing in the console (or any text field) takes the keys.
+      if (e.key.repeat || devui.wantsKeyboard()) break;
       // Q/E turn the camera a quarter (as WebBXB's do).
       if (e.key.scancode == SDL_SCANCODE_Q) rig_.turn(1);
       if (e.key.scancode == SDL_SCANCODE_E) rig_.turn(-1);
       // T lights or puts out the player's torch.
       if (e.key.scancode == SDL_SCANCODE_T) torches_.holding = !torches_.holding;
-      // F casts the chosen cloud spell on the tile under the pointer; Shift+F clears.
+      // F uses what's in reach (the prompt over it), else casts the chosen
+      // cloud spell on the tile under the pointer; Shift+F clears the smoke.
       if (e.key.scancode == SDL_SCANCODE_F) {
-        if (e.key.mod & SDL_KMOD_SHIFT) {
+        if (!(e.key.mod & SDL_KMOD_SHIFT) && interactions_.target()) {
+          log::info("interact: {}", interactions_.useTarget());
+        } else if (e.key.mod & SDL_KMOD_SHIFT) {
           smoke_.clear();
         } else if (const auto p = mousePoint()) {
           if (const std::optional<Cell> tile = pickAt(p->first, p->second)) log::info("smoke: {}", smoke_.cast(*tile));
@@ -188,6 +201,10 @@ void Game::drawUi() {
     const Character* shown[] = {&player_.character};
     views_.draw(devui, vp, static_cast<float>(ww), static_cast<float>(wh),
                 std::span<const Character* const>(shown, player_.present ? 1 : 0));
+  }
+  // On phones the Use button, while there's something in reach (outlined).
+  if (touchButtons_.getBool() && devui.drawUseButton(interactions_.target() && !editor_.on() ? "Use" : "")) {
+    log::info("interact: {}", interactions_.useTarget());
   }
   panel_.draw([this] { editor_.drawPanel(icons_, art_.terrain(), art_.terrainGeneration()); });
   editor_.drawUi();
@@ -240,9 +257,11 @@ void Game::update(double frameSeconds) {
     keys.run = k[SDL_SCANCODE_LSHIFT] || k[SDL_SCANCODE_RSHIFT];
   }
   keys.run = keys.run || player_.sprint;
-  // Held, the button paths to the tile under the pointer as it moves.
-  if (windowed && player_.mouseHeld && !devui.wantsMouse() && !editor_.on()) {
-    if (const auto p = mousePoint()) player_.clickAt(p->first, p->second, player_.clickRun);
+  // Held, the button paths to the tile under the pointer as it moves - a
+  // few times a second, not every frame (a long path's search is the cost).
+  if (windowed && player_.mouseHeld && !devui.wantsMouse() && !editor_.on() && SDL_GetTicks() >= heldRepathAt_) {
+    heldRepathAt_ = SDL_GetTicks() + kHeldRepathMs;
+    if (const auto p = mousePoint()) player_.clickAt(p->first, p->second, player_.clickRun, true);
   }
   const double dt = std::min(frameSeconds, 0.1);
   // The editor flies the camera; the player takes no keys.
@@ -281,7 +300,10 @@ void Game::scene(double frameSeconds) {
   // The hover border: the click's pop, else the pointer's - round the whole tile of the Grid cell there.
   player_.pop = std::max(0.0, player_.pop - dt * 4);
   std::optional<std::pair<double, double>> pointer = player_.hoverPoint;
-  if (!pointer && host_.windowed && SDL_GetMouseFocus() == host_.window && !host_.devui.wantsMouse()) pointer = mousePoint();
+  // A finger leaves the mouse where it lifted: no hover from it (the border would stay on that bit of the screen).
+  if (!pointer && host_.windowed && !touchPointer_ && SDL_GetMouseFocus() == host_.window && !host_.devui.wantsMouse()) {
+    pointer = mousePoint();
+  }
   const std::optional<GridSpot> hovered = player_.pop > 0             ? std::optional<GridSpot>(player_.popSpot)
                                           : pointer && following() ? pickSpotAt(pointer->first, pointer->second)
                                                                    : std::nullopt;
@@ -294,6 +316,62 @@ void Game::scene(double frameSeconds) {
     m.half = kHalf * kBlockMetres * (1 + std::sin(player_.pop * std::numbers::pi) * 0.15);
     m.colour = player_.pop > 0 ? Vec3{1, 1, 0} : Vec3{0, 0.246, 1};  // 0xffff00, 0x0088ff
     view.marker = m;
+  }
+  // A clicked walk shown, as BG3 does: its destination tile's border and the
+  // path still to walk as a line on the ground, pale cyan, from clear of the
+  // player's feet to the border's edge, its opacity pulsing 50-85% a second.
+  if (player_.present && !bob.path.empty() && !editor_.on()) {
+    const Cell goal = spotTile(bob.path.back());
+    constexpr double kHalf = 0.475;  // of a block, as the hover border
+    const double half = kHalf * kBlockMetres, cx = goal.x * kBlockMetres, cz = goal.z * kBlockMetres;
+    if (player_.pop <= 0 && !(hoveredTile && *hoveredTile == goal) && world_.block(goal.x, goal.y, goal.z)) {
+      TileMarker m;
+      m.centre = {cx, 0, cz};
+      m.heights = outlineHeights(world_, goal, kHalf);
+      m.half = half;
+      m.colour = view.pathColour;
+      view.goal = m;
+    }
+    const auto inGoal = [&](const Vec3& p) { return std::abs(p.x - cx) <= half && std::abs(p.z - cz) <= half; };
+    const std::vector<Vec3> line = pathOnGround(world_, bob.walker, bob.path);
+    constexpr double kClear = 0.35;  // metres: none under the player's feet
+    double walked = 0;
+    for (size_t i = 0; i + 1 < line.size(); ++i) {
+      Vec3 a = line[i], b = line[i + 1];
+      const double len = std::hypot(b.x - a.x, b.z - a.z);
+      if (walked + len <= kClear) {
+        walked += len;
+        continue;
+      }
+      if (walked < kClear) a = a + (b - a) * ((kClear - walked) / len);  // starts clear of the feet
+      walked += len;
+      if (inGoal(a)) break;
+      bool ends = false;
+      if (inGoal(b)) {  // to the border's edge: where the piece crosses it
+        double lo = 0, hi = 1;
+        for (int k = 0; k < 12; ++k) (inGoal(a + (b - a) * ((lo + hi) / 2)) ? hi : lo) = (lo + hi) / 2;
+        b = a + (b - a) * lo;
+        ends = true;
+      }
+      if (view.pathLine.empty()) view.pathLine.push_back(a);
+      // One piece a straight run: a point the line goes on through, the
+      // same way and level, is dropped (a long path, far fewer draws).
+      const size_t n = view.pathLine.size();
+      if (n >= 2) {
+        const Vec3 &p = view.pathLine[n - 2], &q = view.pathLine[n - 1];
+        const double cross = (q.x - p.x) * (b.z - q.z) - (q.z - p.z) * (b.x - q.x);
+        const double dot = (q.x - p.x) * (b.x - q.x) + (q.z - p.z) * (b.z - q.z);
+        if (std::abs(cross) < 1e-9 && dot > 0 && std::abs(q.y - p.y) < 1e-6 && std::abs(b.y - q.y) < 1e-6) {
+          view.pathLine.back() = b;
+          if (ends) break;
+          continue;
+        }
+      }
+      view.pathLine.push_back(b);
+      if (ends) break;
+    }
+    const double t = SDL_GetTicks() / 1000.0;
+    view.pathAlpha = 0.5 + 0.35 * (0.5 + 0.5 * std::sin(t * 2 * std::numbers::pi));
   }
   view.sunDir = sunForHour(worldClock_.hour(ticks_.alpha()));
   view.sun = 1.2 * sunAboveHorizon(view.sunDir);
@@ -327,6 +405,11 @@ void Game::scene(double frameSeconds) {
   torches_.lights.setCarried(player_.present && torches_.holding ? std::optional<Light>(torchHeld(bob.walker.position, bob.facing))
                                                                  : std::nullopt);
   if (models_.zoneChanged()) models_.place();
+  interactions_.update(player_.present && !editor_.on() && !player_.freeCam
+                   ? std::optional<Vec3>(bob.walker.position + Vec3{0, kChestHeight, 0})
+                   : std::nullopt);
+  view.outline = interactions_.outline(dt);
+  if (view.outline) view.outline->eye = rig_.eye();
   renderer.setLights(&torches_.lights);
   renderer.setScene(&world_, view);
 }

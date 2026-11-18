@@ -413,3 +413,36 @@ TEST_CASE("a path made again every frame, the button held, goes straight on and 
   CHECK(turnedBack == 0);
   CHECK(c.walker.spot.x >= 15);
 }
+
+TEST_CASE("a held path moved on a little is added to, not searched again, and walks as a whole one would") {
+  World w = floorWorld();
+  Character c;
+  spawnCharacter(w, c, {0, 0, 0}, kP);
+  Character fresh = c;  // the same, for a whole search
+  REQUIRE(walkTo(w, c, GridSpot{12, 12, 0}));
+  // Moved on two columns: added to, ending there.
+  REQUIRE(extendWalk(w, c, GridSpot{14, 13, 0}));
+  CHECK(c.path.back() == GridSpot{14, 13, 0});
+  CHECK(c.extends == 1);
+  // As long as a whole search's, straightened.
+  const auto length = [](const Character& ch) {
+    double sum = 0;
+    double x = ch.walker.position.x, z = ch.walker.position.z;
+    for (const GridSpot& s : ch.path) {
+      sum += std::hypot(gridCentre(s.x) - x, gridCentre(s.z) - z);
+      x = gridCentre(s.x), z = gridCentre(s.z);
+    }
+    return sum;
+  };
+  REQUIRE(walkTo(w, fresh, GridSpot{14, 13, 0}));
+  CHECK(length(c) <= length(fresh) * 1.05);
+  // Back onto the path: cut there.
+  const GridSpot onIt = c.path[c.path.size() / 2];
+  REQUIRE(extendWalk(w, c, onIt));
+  CHECK(c.path.back() == onIt);
+  // Far from its end: not extended (a whole search instead).
+  CHECK_FALSE(extendWalk(w, c, GridSpot{onIt.x + kExtendColumns + 4, onIt.z, 0}));
+  // Walked, it gets there.
+  for (int i = 0; i < 400 && !c.path.empty(); ++i) updateCharacter(w, c, {}, 0, 1.0 / 60);
+  CHECK(c.walker.spot == onIt);
+}

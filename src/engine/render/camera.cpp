@@ -22,7 +22,7 @@ void CameraRig::update(double dt, const CameraKeys& keys, const Vec3* focus) {
     pivot.z += (-rx * s + rz * c) * step;
   }
   const CameraFraming& f = framing(mode);
-  fov += (f.fovDegrees - fov) * ease;
+  fov += ((fovOverride > 0 ? fovOverride : f.fovDegrees) - fov) * ease;
   pitch += (f.pitch - pitch) * ease;
   heading += (settledHeading() - heading) * ease;
   distance += (f.distance - distance) * ease;
@@ -30,7 +30,7 @@ void CameraRig::update(double dt, const CameraKeys& keys, const Vec3* focus) {
 
 void CameraRig::settle() {
   const CameraFraming& f = framing(mode);
-  fov = f.fovDegrees;
+  fov = fovOverride > 0 ? fovOverride : f.fovDegrees;
   pitch = f.pitch;
   heading = settledHeading();
   distance = f.distance;

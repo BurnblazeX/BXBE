@@ -24,6 +24,10 @@ class Swapchain : public RenderTarget {
   // Takes effect at the next build (recreate).
   void setVsync(bool on) { vsync_ = on; }
   const char* presentModeName() const;
+  // A phone's app sent to the background loses its window's surface: the
+  // swapchain is let go (null) and built on a new one when it's back
+  // (setSurface, then recreate).
+  void setSurface(VkSurfaceKHR surface);
 
  protected:
   Acquired acquire(uint32_t frame) override;

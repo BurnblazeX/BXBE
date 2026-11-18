@@ -82,6 +82,7 @@ add_library(bxbe_engine STATIC
   src/engine/world/ground.cpp
   src/engine/world/smoke.cpp
   src/engine/world/lights.cpp
+  src/engine/world/interact.cpp
   src/engine/world/model.cpp
   src/engine/world/trees.cpp
   src/engine/world/interior.cpp
@@ -139,6 +140,7 @@ set(BXBE_GAME_SOURCES
   src/game/debug_panel.cpp
   src/game/spells.cpp
   src/game/torches.cpp
+  src/game/interactions.cpp
   src/game/interior_lift.cpp)
 if(ANDROID)
   add_library(bxbe SHARED src/main.cpp ${BXBE_GAME_SOURCES})

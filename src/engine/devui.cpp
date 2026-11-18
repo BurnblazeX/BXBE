@@ -395,12 +395,12 @@ void DevUi::buildPerfPicture(const PerfGraph& g, float width, float graphH) {
   }
 }
 
-void DevUi::drawPerfGraph(const PerfGraph& g, const PerfGraphInfo& info) {
+void DevUi::drawPerfGraph(const PerfGraph& g, const PerfGraphInfo& info, float size) {
   // WebBXB's layout: the frame times as bars (green within 60 fps, yellow
   // within 30, red past it) against the 60 and 30 fps lines; under them the
   // CPU's sections stacked for the same frames, the GPU's time a line over
   // them; the window's averages; then the device, tier and GPU time a pass.
-  const float scale = ImGui::GetStyle().FontScaleDpi;
+  const float scale = ImGui::GetStyle().FontScaleDpi * size;
   const float width = std::floor(300.0f * scale), graphH = std::floor(64.0f * scale);
   const double now = ImGui::GetTime();
   if (width != perf_.width || now - perf_.builtAt >= 1.0 / kRepaintHz - 0.001) {
@@ -428,6 +428,7 @@ void DevUi::drawPerfGraph(const PerfGraph& g, const PerfGraphInfo& info) {
     ImGui::End();
     return;
   }
+  ImGui::SetWindowFontScale(size);
   ImDrawList* dl = ImGui::GetWindowDrawList();
   const FrameSummary& s = p.frames;
   const PerfGraph::Averages& a = p.averages;
@@ -613,7 +614,36 @@ void DevUi::drawOverlayText(float x, float y, const std::string& text) {
 }
 
 bool DevUi::overTouchButtons(float x, float y) const {
-  return x >= touchRect_[0] && x < touchRect_[2] && y >= touchRect_[1] && y < touchRect_[3];
+  return (x >= touchRect_[0] && x < touchRect_[2] && y >= touchRect_[1] && y < touchRect_[3]) ||
+         (x >= useRect_[0] && x < useRect_[2] && y >= useRect_[1] && y < useRect_[3]);
+}
+
+bool DevUi::drawUseButton(const std::string& label) {
+  for (float& v : useRect_) v = 0;
+  if (label.empty()) return false;
+  const ImGuiViewport* vp = ImGui::GetMainViewport();
+  const float scale = ImGui::GetStyle().FontScaleDpi;
+  const float pad = 12.0f * scale, size = 72.0f * scale;
+  // Over the version label (drawVersion), clear of it.
+  const float lift = pad + ImGui::GetFrameHeightWithSpacing() + 10.0f * scale;
+  ImGui::SetNextWindowPos(ImVec2(vp->WorkPos.x + vp->WorkSize.x - pad, vp->WorkPos.y + vp->WorkSize.y - lift),
+                          ImGuiCond_Always, ImVec2(1.0f, 1.0f));
+  ImGui::SetNextWindowBgAlpha(0.35f);
+  const ImGuiWindowFlags flags = ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_AlwaysAutoResize |
+                                 ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoFocusOnAppearing |
+                                 ImGuiWindowFlags_NoNav | ImGuiWindowFlags_NoDocking;
+  bool tapped = false;
+  if (ImGui::Begin("##use", nullptr, flags)) {
+    const float width = std::max(size, ImGui::CalcTextSize(label.c_str()).x + 2.0f * pad);
+    tapped = ImGui::Button((label + "##use").c_str(), ImVec2(width, size));
+    const ImVec2 at = ImGui::GetWindowPos(), extent = ImGui::GetWindowSize();
+    useRect_[0] = at.x;
+    useRect_[1] = at.y;
+    useRect_[2] = at.x + extent.x;
+    useRect_[3] = at.y + extent.y;
+  }
+  ImGui::End();
+  return tapped;
 }
 
 void DevUi::drawProgress(size_t done, size_t total) {

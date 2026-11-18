@@ -6,6 +6,7 @@
 #include <string>
 
 #include "engine/render/textures.h"
+#include "engine/world/interact.h"
 #include "engine/world/model.h"
 #include "engine/world/world.h"
 #include "engine/world/zone.h"
@@ -187,4 +188,51 @@ TEST_CASE("models are named by their path and placed from the zone's rows") {
   CHECK(lights[0].at.y == doctest::Approx((12 + 7) * kModelTexelMetres));
   // Every cube but the lights, for the box light.
   CHECK(placements.boxes().size() == 2 * 3);
+}
+
+TEST_CASE("a model in reach is used: its row becomes what interact.json says") {
+  const auto dir = scratch("uses");
+  std::filesystem::create_directories(dir / "decor");
+  writeModel(dir / "decor");
+  std::filesystem::copy_file(dir / "decor" / "torch.bbmodel", dir / "decor" / "torch_lit.bbmodel");
+  std::ofstream(dir / "interact.json") << R"({"decor_torch": {"becomes": "decor_torch_lit", "prompt": "Light"},
+    "decor_torch_lit": {"becomes": "decor_torch", "prompt": "Put out"}, "decor_chair": {"becomes": "decor_torch"}})";
+  ModelLibrary lib;
+  lib.load(dir);
+  REQUIRE(lib.use("decor_torch"));
+  CHECK(lib.use("decor_torch")->becomes == "decor_torch_lit");
+  CHECK_FALSE(lib.use("decor_stool"));
+  // The chair isn't a model: said, and its prompt defaults.
+  int said = 0;
+  for (const auto& e : lib.errors()) said += e.starts_with("interact.json: no model decor_chair");
+  CHECK(said == 1);
+  CHECK(lib.use("decor_chair")->prompt == "Use");
+
+  World w;
+  const Block stone = *blockFromRows(JsonValue::array({JsonValue::array({"stone"})}));
+  w.setBlock(0, 0, 0, stone);
+  w.setBlock(4, 0, 0, stone);
+  w.models = JsonValue::array({JsonValue::array({"decor_torch", 0, 0, 0, 0}), JsonValue::array({"decor_torch", 4, 0, 0, 0})});
+  ModelPlacements placements;
+  placements.rebuild(w, lib);
+  REQUIRE(placements.placed.size() == 2);
+
+  // A tile off the first, chest high: it's in reach, the other isn't.
+  const Vec3 chest{1.0, 0.75 + kChestHeight, 0};
+  const auto t = usableNear(placements, lib, chest);
+  REQUIRE(t);
+  CHECK(t->row == 0);
+  CHECK(t->prompt == "Light");
+  CHECK(t->distance < kInteractReach);
+  CHECK_FALSE(usableNear(placements, lib, Vec3{2.9, 0.75 + kChestHeight, 4}));
+
+  REQUIRE(useModel(w, *t));
+  CHECK(w.models.asArray()[0].asArray()[0].asString() == "decor_torch_lit");
+  CHECK_FALSE(useModel(w, *t));  // it's the lit one now
+  placements.rebuild(w, lib);
+  const auto back = usableOn(placements, lib, Cell{0, 0, 0});
+  REQUIRE(back);
+  CHECK(back->prompt == "Put out");
+  REQUIRE(useModel(w, *back));
+  CHECK(w.models.asArray()[0].asArray()[0].asString() == "decor_torch");
 }
