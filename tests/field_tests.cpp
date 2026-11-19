@@ -1,0 +1,238 @@
+// --- The field: its layout, voxels, march and edits (render/field.h) ---
+#include <doctest/doctest.h>
+
+#include <cmath>
+#include <random>
+#include <string>
+
+#include "engine/render/field.h"
+#include "engine/world/block.h"
+#include "engine/world/world.h"
+#include "engine/world/zone.h"
+#include "golden.h"
+
+using namespace bxbe;
+
+namespace {
+
+World loadLevel(const std::string& name) {
+  World w;
+  w.load(decodeZone(golden::bytes(golden::levels() / (name + ".bxz"))), name);
+  return w;
+}
+
+// Whether a voxel's centre (local) is inside the boxes of its tile: the
+// block's parts (boxes, 36ths), or a solid cube.
+bool reference(const Field& f, const std::vector<Box36>& boxes, const std::vector<ModelBox>& cubes, int x, int y, int z) {
+  const int F = f.layout.voxels;
+  const int tx = f.region.lo[0] + x / F, ty = f.region.lo[1] + y / F, tz = f.region.lo[2] + z / F;
+  // In 36ths of the tile from its low corner: (2i + 1) 36 / 2F.
+  const double c36[3] = {(2 * (x % F) + 1) * 18.0 / F, (2 * (y % F) + 1) * 18.0 / F, (2 * (z % F) + 1) * 18.0 / F};
+  for (const Box36& box : boxes) {
+    if (c36[0] >= box[0] && c36[0] < box[1] && c36[1] >= box[2] && c36[1] < box[3] && c36[2] >= box[4] &&
+        c36[2] < box[5]) {
+      return true;
+    }
+  }
+  // In world texels: tile t's low corner is art t - art / 2.
+  const double art = kModelUnits;
+  const double ct[3] = {art * (tx - 0.5) + c36[0] * art / 36, art * (ty - 0.5) + c36[1] * art / 36,
+                        art * (tz - 0.5) + c36[2] * art / 36};
+  for (const ModelBox& m : cubes) {
+    if (m.medium > 0) continue;
+    if (ct[0] >= m.min[0] && ct[0] < m.max[0] && ct[1] >= m.min[1] && ct[1] < m.max[1] && ct[2] >= m.min[2] &&
+        ct[2] < m.max[2]) {
+      return true;
+    }
+  }
+  return false;
+}
+
+}  // namespace
+
+TEST_CASE("the field's bricks: whole voxels, at most 8 a side") {
+  const auto l24 = fieldLayout(24);
+  CHECK(l24.bricks == 3);
+  CHECK(l24.brick == 8);
+  CHECK(l24.words == 1);
+  CHECK(fieldLayout(16).brick == 8);
+  CHECK(fieldLayout(16).bricks == 2);
+  CHECK(fieldLayout(12).brick == 6);
+  CHECK(fieldLayout(12).bricks == 2);
+  CHECK(fieldLayout(36).brick == 6);
+  CHECK(fieldLayout(36).words == 7);  // 216 bricks a tile
+  CHECK(fieldLayout(64).brick == 8);
+  CHECK(fieldLayout(3).brick == 3);
+}
+
+TEST_CASE("the field's voxels are what the parts and cubes take") {
+  World w = loadLevel("dev_level");
+  // A few cubes: a chair's seat (thin, off the voxels), a post, a leaf cell (left out).
+  std::vector<ModelBox> cubes;
+  cubes.push_back({{24 * 4 - 7, 24 * 1 - 12 + 9, 24 * 4 - 5}, {24 * 4 + 6, 24 * 1 - 12 + 11, 24 * 4 + 7}, 0});
+  cubes.push_back({{24 * 6 - 1, -12, 24 * 3 - 1}, {24 * 6 + 1, 60, 24 * 3 + 2}, 0});
+  cubes.push_back({{24 * 5 - 4, 24, 24 * 5 - 4}, {24 * 5 + 4, 32, 24 * 5 + 4}, kLeafPass});
+  const Field f = buildField(w, cubes);
+  REQUIRE(f.layout.voxels == 24);
+  CHECK(f.usedTiles() > 0);
+  CHECK(f.storedBricks() > 0);
+  CHECK(f.fullBricks() > 0);
+  // Every voxel of the tiles that hold anything, and their neighbours'.
+  const auto D = f.dims();
+  const int F = f.layout.voxels;
+  int checked = 0, wrong = 0;
+  for (int tz = 0; tz < f.region.size[2]; ++tz) {
+    for (int ty = 0; ty < f.region.size[1]; ++ty) {
+      for (int tx = 0; tx < f.region.size[0]; ++tx) {
+        const int gx = f.region.lo[0] + tx, gy = f.region.lo[1] + ty, gz = f.region.lo[2] + tz;
+        const bool block = w.block(gx, gy, gz) != nullptr;
+        const bool cube = (gx == 4 && gy == 1 && gz == 4) || (gx == 6 && gz == 3 && gy >= 0 && gy <= 2);
+        if (!block && !cube) continue;
+        const Block* b = w.block(gx, gy, gz);
+        const std::vector<Box36> boxes = b ? blockBoxes(*b) : std::vector<Box36>{};
+        // A whole block's every other voxel: they're all the same.
+        const int every = !cube && b && b->count == 1 && b->first().shape == Shape::Full ? 5 : 1;
+        for (int z = 0; z < F; z += every) {
+          for (int y = 0; y < F; y += every) {
+            for (int x = 0; x < F; x += every) {
+              const int vx = tx * F + x, vy = ty * F + y, vz = tz * F + z;
+              ++checked;
+              if (f.solid(vx, vy, vz) != reference(f, boxes, cubes, vx, vy, vz)) ++wrong;
+            }
+          }
+        }
+      }
+    }
+  }
+  CHECK(checked > 100000);
+  CHECK(wrong == 0);
+  // The leaf cell isn't in it; off the region is air.
+  CHECK_FALSE(f.solid(-1, 0, 0));
+  CHECK_FALSE(f.solid(D[0], 0, 0));
+}
+
+TEST_CASE("the field's march skips to the voxel a voxel-by-voxel walk reaches") {
+  for (const std::string name : {"dev_level", "test_b"}) {
+    CAPTURE(name);
+    World w = loadLevel(name);
+    const Field f = buildField(w, {});
+    const auto D = f.dims();
+    std::mt19937 rng(7);
+    std::uniform_real_distribution<double> u(0, 1);
+    int hits = 0, same = 0, rays = 0, fewer = 0;
+    for (int i = 0; i < 3000; ++i) {
+      // From above the field, or anywhere in it, any way.
+      Vec3 o{u(rng) * D[0], i % 2 ? D[1] + 40.0 : u(rng) * D[1], u(rng) * D[2]};
+      Vec3 d{u(rng) * 2 - 1, i % 2 ? -0.2 - u(rng) : u(rng) * 2 - 1, u(rng) * 2 - 1};
+      d = d.normalized();
+      const FieldHit a = marchField(f, o, d, 1e6);
+      const FieldHit b = marchFieldPlain(f, o, d, 1e6);
+      ++rays;
+      if (a.hit == b.hit && (!a.hit || (a.voxel == b.voxel && a.axis == b.axis && std::abs(a.t - b.t) < 1e-6))) ++same;
+      hits += a.hit;
+      fewer += a.steps <= b.steps;
+    }
+    CHECK(same == rays);
+    CHECK(hits > rays / 6);
+    CHECK(fewer == rays);
+  }
+}
+
+TEST_CASE("a march hits the ground where the blocks' tops are") {
+  World w = loadLevel("dev_level");
+  const Field f = buildField(w, {});
+  const int F = f.layout.voxels;
+  // Straight down onto every column's top block: the hit is its top face.
+  int columns = 0, right = 0;
+  for (int tz = 1; tz < f.region.size[2] - 1; ++tz) {
+    for (int tx = 1; tx < f.region.size[0] - 1; ++tx) {
+      const int gx = f.region.lo[0] + tx, gz = f.region.lo[2] + tz;
+      int top = -1000;
+      for (int y = f.region.lo[1] + f.region.size[1] - 1; y >= f.region.lo[1]; --y) {
+        const Block* b = w.block(gx, y, gz);
+        if (b && b->count == 1 && b->first().shape == Shape::Full) {
+          top = y;
+          break;
+        }
+        if (b) break;  // a part: its top isn't the tile's
+      }
+      if (top == -1000) continue;
+      ++columns;
+      const Vec3 o{tx * F + F / 2.0 + 0.3, f.dims()[1] + 10.0, tz * F + F / 2.0 + 0.3};
+      const FieldHit h = marchField(f, o, {0, -1, 0}, 1e6);
+      const double topVoxel = (top - f.region.lo[1] + 1) * F;
+      if (h.hit && h.axis == 1 && std::abs((o.y - h.t) - topVoxel) < 1e-6) ++right;
+    }
+  }
+  CHECK(columns > 50);
+  CHECK(right == columns);
+}
+
+TEST_CASE("an edit rebuilds its tiles as a whole build would") {
+  World w = loadLevel("dev_level");
+  std::vector<ModelBox> cubes{{{24 * 3 - 5, 12, 24 * 2 - 5}, {24 * 3 + 5, 40, 24 * 2 + 5}, 0}};
+  Field f = buildField(w, cubes);
+  const BoxRegion region = f.region;
+  // Blocks taken away, put in (a slope, a slab on steps), and the cube moved.
+  std::vector<std::array<int, 3>> changed;
+  int erased = 0;
+  w.blocks().forEachBlockIn(region.lo[0] + 2, region.lo[0] + 6, region.lo[2] + 2, region.lo[2] + 4,
+                            [&](int x, int y, int z, const Block&) {
+                              if (erased < 6) changed.push_back({x, y, z}), ++erased;
+                            });
+  for (const auto& c : changed) w.blocks().erase(c[0], c[1], c[2]);
+  Part slope;
+  slope.material = 1, slope.shape = Shape::Slope, slope.state = 1, slope.facing = Facing::N;
+  const int y = region.lo[1] + 1;
+  const std::array<int, 3> a{region.lo[0] + 3, y, region.lo[2] + 3}, b{region.lo[0] + 4, y, region.lo[2] + 3};
+  w.blocks().set(a[0], a[1], a[2], Block(slope));
+  Part steps;
+  steps.material = 2, steps.shape = Shape::Steps, steps.facing = Facing::E;
+  Part slab;
+  slab.material = 3, slab.shape = Shape::Slab, slab.at = static_cast<uint8_t>(cellAt(0, 2, 0));
+  const Part pair[] = {steps, slab};
+  w.blocks().set(b[0], b[1], b[2], makeBlock(pair));
+  changed.push_back(a);
+  changed.push_back(b);
+  std::vector<ModelBox> moved{{{24 * 3 - 5, 12, 24 * 2 + 1}, {24 * 3 + 5, 40, 24 * 2 + 11}, 0}};
+  for (const auto& t : modelTilesChanged(cubes, moved)) changed.push_back(t);
+  REQUIRE(updateField(f, w, moved, changed));
+  const Field whole = buildField(w, moved, region);
+  REQUIRE(f.dims() == whole.dims());
+  // Every voxel of the tiles edited and those beside them.
+  const int F = f.layout.voxels;
+  int differ = 0, checked = 0;
+  for (const auto& t : changed) {
+    for (int dz = -1; dz <= 1; ++dz) {
+      for (int dx = -1; dx <= 1; ++dx) {
+        const int lx = t[0] + dx - region.lo[0], ly = t[1] - region.lo[1], lz = t[2] + dz - region.lo[2];
+        if (lx < 0 || lz < 0 || lx >= region.size[0] || lz >= region.size[2] || ly < 0 || ly >= region.size[1]) continue;
+        for (int z = lz * F; z < (lz + 1) * F; ++z) {
+          for (int y = ly * F; y < (ly + 1) * F; ++y) {
+            for (int x = lx * F; x < (lx + 1) * F; ++x) differ += f.solid(x, y, z) != whole.solid(x, y, z), ++checked;
+          }
+        }
+      }
+    }
+  }
+  CHECK(checked > 0);
+  CHECK(differ == 0);
+  CHECK(f.storedBricks() == whole.storedBricks());
+  CHECK(f.fullBricks() == whole.fullBricks());
+  // Off the rim: the region would grow.
+  const std::array<int, 3> past{region.lo[0] + region.size[0] + 3, 0, region.lo[2]};
+  CHECK_FALSE(updateField(f, w, moved, std::span(&past, 1)));
+}
+
+TEST_CASE("a window over a wide world") {
+  World w = loadLevel("test_b");
+  const Field f = buildField(w, {});
+  CHECK(f.region.clipped);
+  CHECK(f.region.size[0] == kBoxLightMaxBlocks);
+  // Moved: built round the new centre.
+  const std::array<int, 2> east{f.region.spanHi[0] - 10, (f.region.spanLo[2] + f.region.spanHi[2]) / 2};
+  const Field g = buildField(w, {}, &east);
+  CHECK(g.region.lo[0] > f.region.lo[0]);
+  CHECK(g.usedTiles() > 0);
+  MESSAGE(fieldSummary(f));
+}

@@ -361,6 +361,18 @@ int run(const Args& args, const Store& store) {
                                    "4 box light, 8 textures, 16 the cards against lights only, 32 shadow edge smoothing, 64 the leaves' faces (none drawn), 128 the leaves' noise and cut-outs, 256 the trees' wood; add them), then read gpuprofile",
                                    CvarSession);
   terrainSkip.onChange([&](Cvar& c) { renderer.setTerrainSkip(static_cast<uint32_t>(c.getInt())); });
+  Cvar& fieldView = cvars.addEnum("field_view", "off", {"off", "voxels", "overlay", "bricks", "steps"},
+                                  "debug view: Tier B's field, a ray a pixel (voxels alone, half over the picture, "
+                                  "each brick a colour, or the march's steps); needs tier b or a",
+                                  CvarSession);
+  fieldView.onChange([&](Cvar& c) {
+    const std::string& v = c.getString();
+    renderer.setFieldView(v == "voxels"    ? FieldView::Voxels
+                          : v == "overlay" ? FieldView::Overlay
+                          : v == "bricks"  ? FieldView::Bricks
+                          : v == "steps"   ? FieldView::Steps
+                                           : FieldView::Off);
+  });
 
   const std::filesystem::path configFile = store.dir() / "config.cfg";
   if (std::filesystem::exists(configFile)) console.execFile(configFile);
@@ -523,6 +535,11 @@ int run(const Args& args, const Store& store) {
                      [&](const CommandArgs& a, CommandOutput& out) {
                        if (a.size() != 1) return out.fail("usage: boxlight_stats");
                        out.print(renderer.boxLightStats());
+                     });
+  console.addCommand("field", "field", "Tier B's field: its window, tiles, bricks, memory and build time",
+                     [&](const CommandArgs& a, CommandOutput& out) {
+                       if (a.size() != 1) return out.fail("usage: field");
+                       out.print(renderer.fieldSummary());
                      });
   console.addCommand("boxlight_bench", "boxlight_bench off|sun|sky",
                      "walks the box light's sun (or sky and sun) every frame, so gpuprofile's terrain time includes them",

@@ -32,3 +32,4 @@ smoke.frag   smoke.slang     fsMain  fragment
 leaves.vert  leaves.slang    vsMain  vertex
 leaves.frag  leaves.slang    fsMain  fragment
 leaves.light leaflight.slang lightMain compute
+field.view   field.slang     viewMain compute

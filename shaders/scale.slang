@@ -11,3 +11,9 @@
 [vk::constant_id(4)] const float kGridMetres = 0.5;       // a Grid cell's side
 [vk::constant_id(5)] const float kPixelsPerMetre = 16.0;  // sprite pixels a metre
 [vk::constant_id(6)] const int kTexelCount = 24;         // kTexels as an integer
+// The field (render/field.h FieldLayout): voxels a tile, a brick's side in
+// voxels, bricks along a tile, u32s of a tile's brick mask.
+[vk::constant_id(7)] const int kFieldVoxels = 24;
+[vk::constant_id(8)] const int kFieldBrick = 8;
+[vk::constant_id(9)] const int kFieldBricks = 3;
+[vk::constant_id(10)] const int kFieldWords = 1;

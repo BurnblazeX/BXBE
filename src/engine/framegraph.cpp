@@ -25,6 +25,9 @@ AccessInfo info(Access a) {
       return {VK_IMAGE_LAYOUT_GENERAL, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_WRITE_BIT, true};
     case Access::ComputeRead:
       return {VK_IMAGE_LAYOUT_GENERAL, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_READ_BIT, false};
+    case Access::ComputeReadWrite:
+      return {VK_IMAGE_LAYOUT_GENERAL, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+              VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT, true};
     case Access::FragmentSample:
       return {VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
               VK_ACCESS_SHADER_READ_BIT, false};
@@ -249,6 +252,7 @@ void FrameGraph::recordOffscreen(VkCommandBuffer cmd, uint32_t frame, double tim
   chosen_.clear();
   for (const PassDesc& p : passes_) {
     if (p.module.empty() || modules.active(p.module)) {
+      if (p.when && !p.when()) continue;
       chosen_.push_back({&p, &p.uses, &p.record, false});
     } else if (p.fallback && (!p.fallbackWhen || p.fallbackWhen())) {
       chosen_.push_back({&p, &p.fallbackUses, &p.fallback, true});

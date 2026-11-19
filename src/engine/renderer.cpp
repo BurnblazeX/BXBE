@@ -37,6 +37,16 @@ class BoxLightModule : public Module {
   ModuleNeeds needs() const override { return {{"terrain"}}; }
 };
 
+class FieldModule : public Module {
+ public:
+  std::string_view name() const override { return "field"; }
+  std::string_view help() const override {
+    return "Tier B's field: the world as voxels (occupancy in bricks) round the player, what the rays will march";
+  }
+  std::string_view fallback() const override { return "no field (nothing marches it yet)"; }
+  ModuleNeeds needs() const override { return {{"terrain"}, Tier::B, {}}; }
+};
+
 struct PushConstants {
   float time;
   uint32_t width;
@@ -66,6 +76,7 @@ Renderer::Renderer(ModuleRegistry& modules, RecordFn uiPass)
   modules_.add(std::make_unique<TestPatternModule>());
   modules_.add(std::make_unique<TerrainModule>());
   modules_.add(std::make_unique<BoxLightModule>());
+  modules_.add(std::make_unique<FieldModule>());
 
   scene_ = graph_.addImage("scene", VK_FORMAT_R16G16B16A16_SFLOAT,
                            VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT |
@@ -102,6 +113,16 @@ Renderer::Renderer(ModuleRegistry& modules, RecordFn uiPass)
   terrain.uses = {{scene_, Access::ColourWrite}};
   terrain.record = [this](VkCommandBuffer cmd, const PassContext& ctx) { terrain_.record(cmd, ctx.extent); };
   graph_.addPass(std::move(terrain));
+
+  // The field's debug view, over the terrain, only while it's on.
+  PassDesc fieldView;
+  fieldView.name = "field view";
+  fieldView.module = "field";
+  fieldView.stage = Stage::Offscreen;
+  fieldView.uses = {{scene_, Access::ComputeReadWrite}};
+  fieldView.record = [this](VkCommandBuffer cmd, const PassContext& ctx) { field_.record(cmd, ctx.extent); };
+  fieldView.when = [this] { return field_.viewing(); };
+  graph_.addPass(std::move(fieldView));
 
   PassDesc output;
   output.name = "output";
@@ -147,6 +168,7 @@ bool Renderer::create(Gpu& gpu, const RenderTarget& swapchain, const ShaderLibra
   cache_.create(dev, gpu.caps, pipelineCacheFile(storeDir, gpu.caps));
   if (!graph_.createGpu(gpu, RenderTarget::kFramesInFlight)) return false;
   if (!terrain_.create(gpu)) return false;
+  if (!field_.create(gpu)) return false;
 
   // Layouts, the sampler and the descriptor sets; pipelines come after.
   VkDescriptorSetLayoutBinding storage{0, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
@@ -201,7 +223,8 @@ bool Renderer::create(Gpu& gpu, const RenderTarget& swapchain, const ShaderLibra
   if (!graph_.resize(scaled(targetExtent_), targetExtent_)) return false;
   writeDescriptors();
   shaderGeneration_ = shaders_.generation();
-  jobs_ = {[this] { return buildPattern(); }, [this] { return buildOutput(); }, [this] { return buildTerrain(); }};
+  jobs_ = {[this] { return buildPattern(); }, [this] { return buildOutput(); }, [this] { return buildTerrain(); },
+           [this] { return buildField(); }};
   warmed_ = 0;
   if (!cache_.warm()) {
     log::info("pipelines: building {} for this GPU (first launch or a new driver)", jobs_.size());
@@ -217,10 +240,12 @@ bool Renderer::buildPipelines() {
   const bool pattern = buildPattern();
   const bool output = buildOutput();
   const bool terrain = buildTerrain();
-  return pattern && output && terrain;
+  const bool field = buildField();
+  return pattern && output && terrain && field;
 }
 
 bool Renderer::buildTerrain() { return terrain_.buildPipeline(shaders_, cache_); }
+bool Renderer::buildField() { return field_.buildPipeline(shaders_, cache_); }
 
 // Each pipeline is built beside the old one; one that fails to build (a bad
 // hot-reloaded shader) leaves the old one running.
@@ -339,6 +364,7 @@ void Renderer::writeDescriptors() {
   writes[1].pImageInfo = &sampled;
   vkUpdateDescriptorSets(gpu_->device, 2, writes, 0, nullptr);
   terrain_.resize(graph_.extent(), graph_.view(scene_));
+  field_.resize(graph_.view(scene_));
   imageGeneration_ = graph_.imageGeneration();
 }
 
@@ -357,6 +383,7 @@ void Renderer::destroy() {
   if (p_->nearest) vkDestroySampler(dev, p_->nearest, nullptr);
   *p_ = Passes{};
   terrain_.destroy();
+  field_.destroy();
   graph_.destroyGpu();
   cache_.destroy();
   shaders_.destroy();
@@ -394,11 +421,18 @@ void Renderer::setScene(const World* world, const TerrainFrame& frame) {
   TerrainFrame f = frame;
   f.boxLight = f.boxLight && modules_.active("boxlight");
   terrain_.setFrame(f);
+  field_.setWorld(world);
+  field_.setFrame(f.viewProjection, f.focus);
 }
 
 void Renderer::update(bool watchShaders) {
   if (!gpu_) return;
   terrain_.update();
+  if (modules_.active("field")) {
+    field_.update();
+  } else {
+    field_.release();
+  }
   if (watchShaders) shaders_.poll();
   if (shaders_.generation() != shaderGeneration_) {
     vkDeviceWaitIdle(gpu_->device);

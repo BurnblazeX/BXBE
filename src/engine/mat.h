@@ -6,6 +6,7 @@
 // products, so no layout convention has to agree between C++ and Slang.
 #include <array>
 #include <cmath>
+#include <utility>
 
 #include "engine/vec.h"
 
@@ -39,6 +40,36 @@ struct Mat4 {
     return r;
   }
 };
+
+// The inverse (identity for a singular matrix), worked in doubles.
+inline Mat4 inverse(const Mat4& a) {
+  double m[4][8];
+  for (int r = 0; r < 4; ++r) {
+    for (int c = 0; c < 4; ++c) m[r][c] = a.m[r][c], m[r][c + 4] = r == c ? 1 : 0;
+  }
+  for (int c = 0; c < 4; ++c) {
+    int pivot = c;
+    for (int r = c + 1; r < 4; ++r) {
+      if (std::abs(m[r][c]) > std::abs(m[pivot][c])) pivot = r;
+    }
+    if (std::abs(m[pivot][c]) < 1e-30) return Mat4::identity();
+    if (pivot != c) {
+      for (int k = 0; k < 8; ++k) std::swap(m[c][k], m[pivot][k]);
+    }
+    const double s = 1 / m[c][c];
+    for (int k = 0; k < 8; ++k) m[c][k] *= s;
+    for (int r = 0; r < 4; ++r) {
+      if (r == c || m[r][c] == 0) continue;
+      const double f = m[r][c];
+      for (int k = 0; k < 8; ++k) m[r][k] -= f * m[c][k];
+    }
+  }
+  Mat4 out;
+  for (int r = 0; r < 4; ++r) {
+    for (int c = 0; c < 4; ++c) out.m[r][c] = static_cast<float>(m[r][c + 4]);
+  }
+  return out;
+}
 
 // A right-handed view from eye toward target, y up.
 inline Mat4 lookAt(const Vec3& eye, const Vec3& target, const Vec3& up = {0, 1, 0}) {

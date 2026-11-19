@@ -3,8 +3,9 @@
 // --- The renderer: the frame graph, its passes, shaders and the cache ---
 //
 // The frame: the terrain (the `terrain` module, render/terrain.h) draws the
-// world into the scene image, the output pass copies it to the screen, and
-// the dev UI draws on top. The test pattern (a compute pass, the
+// world into the scene image, the field's debug view (the `field` module,
+// Tier B, render/field_pass.h) marches over it when it's on, the output pass
+// copies it to the screen, and the dev UI draws on top. The test pattern (a compute pass, the
 // `testpattern` module, off by default) can fill the scene instead; with
 // both off, the scene is cleared.
 // Everything GPU-side is made in create() and freed in destroy(), so a tier
@@ -17,6 +18,7 @@
 #include <vector>
 
 #include "engine/framegraph.h"
+#include "engine/render/field_pass.h"
 #include "engine/render/terrain.h"
 #include "engine/pipecache.h"
 #include "engine/shaders.h"
@@ -56,7 +58,14 @@ class Renderer {
   void setSprites(const SpriteSet* set, uint64_t generation) { terrain_.setSprites(set, generation); }
   void setSmoke(const SmokeClouds* smoke, double now) { terrain_.setSmoke(smoke, now); }
   void setLights(const Lights* lights) { terrain_.setLights(lights); }
-  void setModels(const ModelPlacements* placed, const ModelLibrary* library) { terrain_.setModels(placed, library); }
+  void setModels(const ModelPlacements* placed, const ModelLibrary* library) {
+    terrain_.setModels(placed, library);
+    field_.setModels(placed);
+  }
+  // Tier B's field (the `field` module, render/field_pass.h): its debug view, and what it holds.
+  void setFieldView(FieldView view) { field_.setView(view); }
+  std::string fieldSummary() const { return field_.summary(); }
+  const Field* field() const { return field_.field(); }
   uint32_t modelFaces() const { return terrain_.modelFaces(); }
   void setInterior(const InteriorFrame& interior) { terrain_.setInterior(interior); }
   uint32_t smokeCubes() const { return terrain_.smokeCubes(); }
@@ -88,12 +97,14 @@ class Renderer {
   bool buildPattern();
   bool buildOutput();
   bool buildTerrain();
+  bool buildField();
   void writeDescriptors();
 
   ModuleRegistry& modules_;
   FrameGraph graph_;
   ImageHandle scene_;
   TerrainPass terrain_;
+  FieldPass field_;
   ShaderLibrary shaders_;
   PipelineCache cache_;
   std::unique_ptr<Passes> p_;

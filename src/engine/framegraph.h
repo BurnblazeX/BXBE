@@ -28,7 +28,7 @@ class Gpu;
 class ModuleRegistry;
 
 enum class Stage { Offscreen, Swapchain };
-enum class Access { ComputeWrite, ComputeRead, FragmentSample, TransferWrite, ColourWrite };
+enum class Access { ComputeWrite, ComputeRead, ComputeReadWrite, FragmentSample, TransferWrite, ColourWrite };
 
 struct ImageHandle {
   uint32_t index = UINT32_MAX;
@@ -51,6 +51,7 @@ struct PassDesc {
   Uses fallbackUses;
   RecordFn fallback;  // in its place when the module is off; empty: nothing
   std::function<bool()> fallbackWhen;  // when set, the fallback runs only while this says so
+  std::function<bool()> when;          // when set, the pass (not its fallback) runs only while this says so
 };
 
 class FrameGraph {

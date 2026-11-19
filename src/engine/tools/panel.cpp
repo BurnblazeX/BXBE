@@ -28,6 +28,7 @@ SidePanel::SidePanel(Host& host, Editor& editor, const Cvar& phone) : host_(host
     cvarControl(cvars, "debug_path", "path");
     cvarControl(cvars, "debug_hitboxes", "hitboxes");
     cvarControl(cvars, "debug_occupancy", "occupancy");
+    cvarControl(cvars, "field_view", "field (tier b)");
   });
   addDebugSection("View", [&cvars] {
     cvarControl(cvars, "tier");
