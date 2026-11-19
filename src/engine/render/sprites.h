@@ -20,13 +20,14 @@
 #include <cstdint>
 #include <filesystem>
 #include <string>
+
+#include "engine/world/scale.h"
 #include <string_view>
 #include <vector>
 
 namespace bxbe {
 
 inline constexpr int kSpriteFrame = 32;                // pixels a side
-inline constexpr double kSpritePixelsPerMetre = 16;   // 24 a 1.5 m block
 
 struct SpriteAnim {
   std::string name;

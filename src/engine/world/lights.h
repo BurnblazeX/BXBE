@@ -36,7 +36,7 @@
 namespace bxbe {
 
 inline constexpr double kFeetPerTile = 5;
-inline constexpr double kMetresPerFoot = kBlockMetres / kFeetPerTile;
+inline constexpr double kMetresPerFoot = 1.5 / kFeetPerTile;  // BoxBlade's 5 ft square: physical, whatever the block
 // A light's level at a point: what D&D calls it.
 enum class LightLevel { Dark, Dim, Bright };
 inline constexpr double kDimLevel = 0.5;  // dim light's share of bright, drawn
@@ -70,7 +70,7 @@ Light torchOn(const World& world, const Cell& tile);
 // 0 north, 1 east, 2 south, 3 west). WebBXB's hold: 1.5 m up, 0.4 ahead, 0.3 to the side.
 inline constexpr double kHeldHeight = 1.5, kHeldForward = 0.4, kHeldSide = 0.3;
 Light torchHeld(const Vec3& feet, int facing);
-inline constexpr double kMoveStep = 1.5 / 24;  // a texel: how far a carried light goes before it's moved
+inline const double& kMoveStep = kModelTexelMetres;  // a texel: how far a carried light goes before it's moved
 inline constexpr double kWalkStep = 0.25;      // a light cell: before the box light walks to it again
 
 class Lights {

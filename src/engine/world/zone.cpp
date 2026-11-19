@@ -47,6 +47,7 @@ JsonValue headerJson(const Level& level) {
   JsonValue h = JsonValue::object();
   h.set("format", kLevelFormat);
   h.set("version", kLevelVersion);
+  if (level.scale && *level.scale != kBoxBladeScale) h.set("scale", scaleJson(*level.scale));
   JsonValue zone = JsonValue::object();
   zone.set("name", level.name ? JsonValue(*level.name) : JsonValue(nullptr));
   zone.set("bounds", boundsJson(level.bounds));
@@ -163,6 +164,10 @@ Level levelFromJson(const JsonValue& doc) {
     level.bounds = boundsFrom(zone->get("bounds"));
     if (const JsonValue* s = zone->get("seaLevel"); s && s->isNumber()) level.seaLevel = s->asNumber();
   }
+  if (const JsonValue* s = doc.get("scale")) {
+    level.scale = scaleFromJson(s);
+    if (!level.scale) throw ZoneError("its world scale can't be read");
+  }
   if (const JsonValue* s = doc.get("spawns"); s && s->isObject()) level.spawns = *s;
   if (const JsonValue* e = doc.get("exits"); e && e->isArray()) level.exits = *e;
   if (const JsonValue* m = doc.get("models"); m && m->isArray()) level.models = *m;
@@ -239,6 +244,7 @@ Level migrateLevel(Level level, const ChunkShape& shape) {
   out.name = level.name;
   out.bounds = level.bounds;
   out.seaLevel = level.seaLevel;
+  out.scale = level.scale;
   out.spawns = level.spawns;
   out.exits = level.exits;
   out.models = level.models;

@@ -54,7 +54,7 @@ std::optional<GridSpot> stepFrom(const World& world, int fromY, double fromLevel
     const std::optional<double> level = spotLevel(world, s);
     if (!level) continue;
     const double d = std::abs(*level - fromLevel);
-    if (d <= kStepBlocks && d < bestD && standableAt(world, s, *level, self)) {
+    if (d <= stepBlocks() && d < bestD && standableAt(world, s, *level, self)) {
       best = s;
       bestD = d;
     }
@@ -199,7 +199,7 @@ class SpotGraph {
       if (d >= 4 && !(whole[kDirs[d][0] < 0 ? 2 : 3] && whole[kDirs[d][1] < 0 ? 0 : 1])) continue;
       for (int ny : {n.y, n.y + 1, n.y - 1}) {
         const std::optional<double> l = openLevel(tx + kDirs[d][0], ny, tz + kDirs[d][1]);
-        if (l && std::abs(*l - level) <= kStepBlocks) {
+        if (l && std::abs(*l - level) <= stepBlocks()) {
           const GridSpot to = spotOf({tx + kDirs[d][0], ny, tz + kDirs[d][1]});
           add(to, n, to);
           whole[d] = true;

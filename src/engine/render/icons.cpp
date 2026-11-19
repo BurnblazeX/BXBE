@@ -121,7 +121,7 @@ IconImage rasterise(std::span<const Tri> tris, std::span<const P3> fit, int size
 
 // The art's pixel for texel t of face d (shaders/terrain.slang artPixel).
 std::array<int, 2> artPixel(int tx, int ty, int d) {
-  constexpr int last = kTextureTexels - 1;
+  const int last = kTextureTexels - 1;
   switch (d) {
     case 0: return {last - ty, last - tx};
     case 1: return {ty, last - tx};
@@ -156,7 +156,7 @@ IconImage renderPartIcon(const Part& part, const TerrainArt& art, int size) {
     }
   }
   // The whole tile, whatever the shape takes of it.
-  constexpr double h = kBlockMetres / 2;
+  const double h = kBlockMetres / 2;
   std::vector<P3> fit;
   for (int c = 0; c < 8; ++c) fit.push_back({c & 1 ? h : -h, c & 2 ? h : -h, c & 4 ? h : -h});
   return rasterise(tris, fit, size, [&](int source, double s, double t) -> Rgba {

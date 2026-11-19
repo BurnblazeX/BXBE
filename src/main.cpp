@@ -71,6 +71,7 @@ struct Args {
   std::optional<Tier> tier;
   std::optional<std::string_view> store;
   std::optional<std::string_view> assets;  // the art's folder, in place of the usual one
+  WorldScale scale = kGameScale;           // --scale overrides the game's (tests)
 #ifdef NDEBUG
   bool validation = false;
 #else
@@ -137,6 +138,14 @@ std::optional<Args> parseArgs(int argc, char** argv) {
         log::error("--assets takes a directory");
         return std::nullopt;
       }
+    } else if (arg == "--scale") {
+      const auto v = value();
+      const auto s = v ? WorldScale::parse(*v) : std::nullopt;
+      if (!s) {
+        log::error("--scale takes block/grid/art[/shade[/field]]: 1/1/16");
+        return std::nullopt;
+      }
+      a.scale = *s;
     } else if (arg == "--validation") {
       a.validation = true;
     } else if (arg == "--no-validation") {
@@ -967,6 +976,13 @@ int main(int argc, char** argv) {
 #endif
   const Store store(args->store ? utf8Path(*args->store) : defaultStoreDir("BoxBlade", "BXBE"));
   log::open(store.dir() / "bxbe.log");
+  // The world scale, before anything is built from it.
+  if (std::string error; !setWorldScale(args->scale, &error)) {
+    log::error("{}", error);
+    log::close();
+    return 2;
+  }
+  if (args->scale != kBoxBladeScale) log::info("world scale: {}", args->scale.text());
   const int code = run(*args, store);
   // Any return here is a clean exit, a failed start included; only a crash
   // leaves the crash guard's lock behind.

@@ -124,7 +124,7 @@ void DebugViews::refresh() {
   // Grid cell g spans [g, g + 1) x 0.5 m from the floor of tile 0's cell.
   const std::vector<std::array<int, 6>> cells = mergeCells(world_.solids.cells());
   solids_.clear();
-  constexpr double kOff = kBlockMetres / 2;
+  const double kOff = kBlockMetres / 2;
   for (const auto& c : cells) {
     solids_.push_back({Vec3{c[0] * kGridMetres - kOff, c[1] * kGridMetres - kOff, c[2] * kGridMetres - kOff},
                        Vec3{c[3] * kGridMetres - kOff, c[4] * kGridMetres - kOff, c[5] * kGridMetres - kOff}});

@@ -172,7 +172,7 @@ SmokeCloud createSmokeCloud(const World& world, const Cell& tile, const CloudSpe
   c.radius = rh;
   c.centre = {tile.x * kBlockMetres, (tile.y + 0.5) * kBlockMetres, tile.z * kBlockMetres};
   // The box over the emitter: under the block's middle, just above its top.
-  const std::array<int, 3> over{kBoxCells * tile.x, kBoxCells * tile.y + 2, kBoxCells * tile.z};
+  const std::array<int, 3> over{kBoxCells * tile.x, kBoxCells * tile.y + (kBoxCells + 1) / 2, kBoxCells * tile.z};
   c.box = {over[0] + kSmokeBoxFrom, over[1] + kSmokeBoxFrom, over[2] + kSmokeBoxFrom};
   // 1 a block's solid, 3 a block's glass, 2 another cloud's: all walls to the
   // spread, but only a block's face is hidden by it.

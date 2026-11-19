@@ -28,7 +28,7 @@
 
 namespace bxbe {
 
-inline constexpr double kClearance = kGridMetres / 2;  // metres over a spot's surface the body may cross parts
+inline const double& kClearance = kHalfGridMetres;  // metres over a spot's surface the body may cross parts
 
 // The Grid column a world coordinate (metres) is in, and a column's middle.
 inline int gridColumn(double m) { return static_cast<int>(std::floor((m + kBlockMetres / 2) / kGridMetres)); }
@@ -38,7 +38,7 @@ inline int gridTile(int g) { return g >= 0 ? g / kGrid : -((-g + kGrid - 1) / kG
 
 inline Cell spotTile(const GridSpot& s) { return {gridTile(s.x), s.y, gridTile(s.z)}; }
 // A tile's middle column.
-inline GridSpot spotOf(const Cell& tile) { return {tile.x * kGrid + 1, tile.z * kGrid + 1, tile.y}; }
+inline GridSpot spotOf(const Cell& tile) { return {tile.x * kGrid + kGrid / 2, tile.z * kGrid + kGrid / 2, tile.y}; }
 
 // The surface's level over the spot's middle (ground.h's levels), if a part of its tile covers it.
 std::optional<double> spotLevel(const World& world, const GridSpot& s);

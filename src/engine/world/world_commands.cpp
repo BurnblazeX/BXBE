@@ -4,6 +4,8 @@
 #include <format>
 #include <fstream>
 #include <iterator>
+#include <cstdlib>
+#include <algorithm>
 
 #include "engine/world/path.h"
 
@@ -127,6 +129,43 @@ void addWorldCommands(Console& console, World& world, LevelPaths paths) {
                             e.cells[2], e.cells[3], e.cells[4], e.cells[5]));
     }
   });
+  console.addCommand(
+      "fill", "fill <x0> <y0> <z0> <x1> <y1> <z1> <material|air> [shape]",
+      "sets a box of tiles to one part of a material (tests, any world scale), or empties them; no undo",
+      [&world](const CommandArgs& a, CommandOutput& out) {
+        const char* usage = "usage: fill <x0> <y0> <z0> <x1> <y1> <z1> <material|air> [shape]";
+        int c[6] = {};
+        if (a.size() < 8 || a.size() > 9) return out.fail(usage);
+        for (int i = 0; i < 6; ++i) {
+          if (!parseInt(a[1 + i], &c[i])) return out.fail(usage);
+        }
+        std::optional<Block> block;
+        if (a[7] != "air") {
+          Part part;
+          for (size_t i = 0; i < materialCount(); ++i) {
+            if (materialName(static_cast<MaterialId>(i)) == a[7]) part.material = static_cast<MaterialId>(i);
+          }
+          if (part.material == kNoMaterial) return out.fail(std::format("no material {}", a[7]));
+          if (a.size() == 9) {
+            const auto shape = parseShape(a[8]);
+            if (!shape) return out.fail(std::format("no shape {}", a[8]));
+            part.shape = *shape;
+          }
+          block = Block{};
+          block->parts[0] = part;
+          block->count = 1;
+        }
+        const long long n = (std::abs(c[3] - c[0]) + 1LL) * (std::abs(c[4] - c[1]) + 1LL) * (std::abs(c[5] - c[2]) + 1LL);
+        if (n > 1000000) return out.fail(std::format("{} tiles is over a million", n));
+        for (int x = std::min(c[0], c[3]); x <= std::max(c[0], c[3]); ++x) {
+          for (int y = std::max(std::min(c[1], c[4]), kYMin); y <= std::min(std::max(c[1], c[4]), kYMax); ++y) {
+            for (int z = std::min(c[2], c[5]); z <= std::max(c[2], c[5]); ++z) {
+              block ? world.setBlock(x, y, z, *block) : world.eraseBlock(x, y, z);
+            }
+          }
+        }
+        out.print(std::format("{} tiles {}", n, block ? "filled with " + std::string(a[7]) : "emptied"));
+      });
   console.addCommand("stand", "stand <x> <z>", "where a column is stood on: its top standable level and surface",
                      [&world](const CommandArgs& a, CommandOutput& out) {
                        int x = 0, z = 0;

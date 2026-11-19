@@ -75,6 +75,7 @@ add_library(bxbe_engine STATIC
   src/engine/stb.cpp
   src/engine/world/materials.cpp
   src/engine/world/block.cpp
+  src/engine/world/scale.cpp
   src/engine/world/chunks.cpp
   src/engine/world/zone.cpp
   src/engine/world/exits.cpp

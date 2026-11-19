@@ -20,10 +20,9 @@ std::array<int, 2> tangents(const std::array<int, 3>& n) {
 
 int8_t snorm8(float v) { return static_cast<int8_t>(std::lround(std::clamp(v, -1.0f, 1.0f) * 127.0f)); }
 
-uint32_t pack(const std::array<float, 3>& n, const std::array<int, 4>& ao) {
+uint32_t pack(const std::array<float, 3>& n) {
   uint32_t p = 0;
   for (int i = 0; i < 3; ++i) p |= static_cast<uint32_t>(static_cast<uint8_t>(snorm8(n[i]))) << (8 * i);
-  for (int i = 0; i < 4; ++i) p |= static_cast<uint32_t>(ao[i] & 3) << (24 + 2 * i);
   return p;
 }
 
@@ -89,8 +88,8 @@ class Builder {
   void slope(int x, int y, int z, const Part& part) {
     const Facing f = partFacing(part);
     const auto cell = atCell(part.at);
-    const int rise = partState(part) + 1, y0 = cell[1] * 12, y1 = y0 + rise * 12;
-    const int ox = cell[0] * 12, oz = cell[2] * 12;
+    const int rise = slopeRiseCells(part), y0 = cell[1] * gridCell36(), y1 = y0 + rise * gridCell36();
+    const int ox = cell[0] * gridCell36(), oz = cell[2] * gridCell36();
     auto turn = [&](P36 p) -> P36 {
       const int px = p[0], pz = p[2];
       if (f == Facing::W) p = {kTile36 - px, p[1], pz};
@@ -117,7 +116,7 @@ class Builder {
     // The plane: its normal leans back from uphill. AO as a top face.
     {
       const auto [ux, uz] = turnDir(1, 0);
-      const float k = rise / 3.0f, len = std::sqrt(k * k + 1);
+      const float k = static_cast<float>(rise) / static_cast<float>(kGrid), len = std::sqrt(k * k + 1);
       P36 c[4] = {turn({0, y0, 0}), turn({0, y0, kTile36}), turn({kTile36, y1, kTile36}), turn({kTile36, y1, 0})};
       polygon(x, y, z, c, 4, {-k * ux / len, 1 / len, -k * uz / len}, {0, 1, 0});
     }
@@ -147,8 +146,12 @@ class Builder {
   // aoNormal is the axis its voxel AO is read along.
   void polygon(int x, int y, int z, P36* c, int count, const std::array<float, 3>& normal,
                const std::array<int, 3>& aoNormal) {
-    const auto ao = faceCornerAO(world_, x, y, z, aoNormal);
-    const uint32_t packed = pack(normal, ao);
+    // The face's plane along aoNormal: its corners' farthest out (a slope's plane: its top).
+    const int axis = aoNormal[0] ? 0 : aoNormal[1] ? 1 : 2, sign = aoNormal[axis];
+    int plane = sign > 0 ? 0 : kTile36;
+    for (int i = 0; i < count; ++i) plane = sign > 0 ? std::max(plane, c[i][axis]) : std::min(plane, c[i][axis]);
+    const FaceAO ao = faceGridAO(world_, x, y, z, aoNormal, plane, &solid_);
+    const uint32_t packed = pack(normal);
     const auto [t1, t2] = tangents(aoNormal);
     const int d = faceOf(aoNormal);
     const uint32_t look = packLook(art_ ? art_->layerFor(material_, d) : 0, d);
@@ -168,6 +171,7 @@ class Builder {
       v.ab[1] = c[i][t2] / 36.0f;
       v.packed = packed;
       v.look = look;
+      for (int k = 0; k < 4; ++k) v.ao[k] = ao[static_cast<size_t>(k)];
       out_.vertices.push_back(v);
     }
     // Wound counter-clockwise seen from outside: the first triangle's cross
@@ -223,23 +227,96 @@ class Builder {
   std::unordered_map<MaterialId, std::unordered_map<int64_t, std::vector<Box36>>> same_;
   BoxesAt sameAt_ = [this](int x, int y, int z) -> const std::vector<Box36>& { return sameMaterialAt(x, y, z); };
   std::unordered_map<int64_t, std::vector<Box36>> hiding_;
+  SolidCellCache solid_;  // the voxel AO's tiles
   BoxesAt boxesAt_ = [this](int x, int y, int z) -> const std::vector<Box36>& { return opaqueAt(x, y, z); };
 };
 
 }  // namespace
 
-std::array<int, 4> faceCornerAO(const World& world, int x, int y, int z, const std::array<int, 3>& n) {
+FaceAO faceGridAO(const World& world, int x, int y, int z, const std::array<int, 3>& n, int plane36,
+                  SolidCellCache* cache) {
+  const int G = kGrid, cell36 = kTile36 / G;
   const auto [t1, t2] = tangents(n);
-  const int front[3] = {x + n[0], y + n[1], z + n[2]};
-  auto occ = [&](int i, int j) {
-    int p[3] = {front[0], front[1], front[2]};
-    p[t1] += i;
-    p[t2] += j;
-    return world.block(p[0], p[1], p[2]) ? 1 : 0;
+  const int axis = n[0] ? 0 : n[1] ? 1 : 2;
+  const int tile[3] = {x, y, z};
+  // The layer of Grid cells in front of the plane, and the face's first cell along each tangent.
+  const int layer = tile[axis] * G + (plane36 + cell36 / 2) / cell36 - (n[axis] < 0 ? 1 : 0);
+  const int base1 = tile[t1] * G, base2 = tile[t2] * G;
+  // Open air in front (most faces: the ground's tops, outer walls): no cell to read.
+  {
+    int t[3];
+    t[axis] = layer >= 0 ? layer / G : -((-layer + G - 1) / G);
+    bool empty = true;
+    for (int j = -1; j <= 1 && empty; ++j) {
+      for (int i = -1; i <= 1 && empty; ++i) {
+        t[t1] = tile[t1] + i, t[t2] = tile[t2] + j;
+        empty = !world.block(t[0], t[1], t[2]);
+      }
+    }
+    if (empty) {
+      FaceAO open{};
+      for (int k = 0; k < (G + 1) * (G + 1); ++k) open[static_cast<size_t>(k / 16)] |= 3u << (2 * (k % 16));
+      return open;
+    }
+  }
+  // Whether a Grid cell (world Grid coordinates) is taken: the tiles round
+  // the face asked once each.
+  const auto floorDiv = [](int a, int b) { return a >= 0 ? a / b : -((-a + b - 1) / b); };
+  std::array<std::pair<std::array<int, 3>, GridCells>, 9> tiles{};
+  int tileCount = 0;
+  const auto taken = [&](int g1, int g2) {
+    int g[3];
+    g[axis] = layer, g[t1] = g1, g[t2] = g2;
+    std::array<int, 3> t{floorDiv(g[0], G), floorDiv(g[1], G), floorDiv(g[2], G)};
+    const GridCells* cells = nullptr;
+    for (int i = 0; i < tileCount && !cells; ++i) {
+      if (tiles[static_cast<size_t>(i)].first == t) cells = &tiles[static_cast<size_t>(i)].second;
+    }
+    if (!cells) {
+      const auto fill = [&] {
+        GridCells c;
+        if (const Block* b = world.block(t[0], t[1], t[2])) {
+          for (const Part& p : b->view()) c |= partSolidCells(p);
+        }
+        return c;
+      };
+      GridCells c;
+      if (cache) {
+        const int64_t key = (static_cast<int64_t>(t[0] + (1 << 20)) << 42) | (static_cast<int64_t>(t[2] + (1 << 20)) << 21) |
+                            static_cast<int64_t>(t[1] + (1 << 20));
+        const auto it = cache->find(key);
+        c = it != cache->end() ? it->second : cache->emplace(key, fill()).first->second;
+      } else {
+        c = fill();
+      }
+      auto& slot = tiles[static_cast<size_t>(std::min(tileCount, 8))];
+      slot = {t, c};
+      tileCount = std::min(tileCount + 1, 9);
+      cells = &slot.second;
+    }
+    return cells->test(static_cast<size_t>(cellAt(g[0] - t[0] * G, g[1] - t[1] * G, g[2] - t[2] * G))) ? 1 : 0;
   };
-  auto corner = [](int s1, int s2, int c) { return s1 && s2 ? 0 : 3 - (s1 + s2 + c); };
-  const int l = occ(-1, 0), r = occ(1, 0), d = occ(0, -1), u = occ(0, 1);
-  return {corner(l, d, occ(-1, -1)), corner(r, d, occ(1, -1)), corner(l, u, occ(-1, 1)), corner(r, u, occ(1, 1))};
+  // The cells round each corner, (G + 2)² of them; a corner's openness from
+  // its four: the sides and the diagonal of whichever square is open
+  // (classic voxel AO), which comes to the same for every open square.
+  std::array<uint8_t, 64> occ{};
+  const int w = G + 2;
+  for (int j = 0; j < w; ++j) {
+    for (int i = 0; i < w; ++i) occ[static_cast<size_t>(i + w * j)] = static_cast<uint8_t>(taken(base1 + i - 1, base2 + j - 1));
+  }
+  FaceAO out{};
+  for (int j = 0; j <= G; ++j) {
+    for (int i = 0; i <= G; ++i) {
+      const int a = occ[static_cast<size_t>(i + w * j)], b = occ[static_cast<size_t>(i + 1 + w * j)];
+      const int c = occ[static_cast<size_t>(i + w * (j + 1))], d = occ[static_cast<size_t>(i + 1 + w * (j + 1))];
+      const int count = a + b + c + d;
+      // Two taken across from each other are both sides of an open square: shut.
+      const int open = count >= 3 || (count == 2 && a == d) ? 0 : 3 - count;
+      const int k = i + (G + 1) * j;
+      out[static_cast<size_t>(k / 16)] |= static_cast<uint32_t>(open) << (2 * (k % 16));
+    }
+  }
+  return out;
 }
 
 void meshChunk(const World& world, int cx, int cz, TerrainMesh& out, const TerrainArt* art) {
@@ -279,10 +356,5 @@ std::array<float, 3> vertexNormal(uint32_t packed) {
   return n;
 }
 
-std::array<int, 4> vertexAO(uint32_t packed) {
-  std::array<int, 4> ao{};
-  for (int i = 0; i < 4; ++i) ao[i] = static_cast<int>((packed >> (24 + 2 * i)) & 3);
-  return ao;
-}
 
 }  // namespace bxbe

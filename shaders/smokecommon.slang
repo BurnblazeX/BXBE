@@ -9,6 +9,7 @@
 // The cubes drawn (the ones that can be seen) and the light the walks found
 // for each are in two more buffers: shaders/smoke.slang draws them.
 
+#include "scale.slang"
 struct SmokeSlot {
   float4 box;     // xyz the world corner of the box's first cell, w 1 when live
   float4 colour;  // xyz linear, w density (extinction a metre through a full cube)
@@ -26,7 +27,6 @@ struct SmokeClouds {
 [[vk::binding(2, 1)]] StructuredBuffer<float4> smokeCubes;
 
 static const int kSmokeBox = 64;
-static const float kSmokeCube = 0.5;
 static const float kGrowIn = 0.3;
 static const float kEnclosedDelay = 0.25;  // a cube stays seen this long after it's enclosed, rolling out
 static const float kSunBoxes = 8.0;        // cubes of smoke that block the sun whole
@@ -39,7 +39,7 @@ float smokeGrowth(int k, float share) {
 
 // Slot k's smoke at world point p: its growth there, 0 for none.
 float smokeIn(int k, float3 p) {
-  const int3 c = int3(floor((p - clouds.slot[k].box.xyz) / kSmokeCube));
+  const int3 c = int3(floor((p - clouds.slot[k].box.xyz) / kGridMetres));
   if (any(c < 0) || any(c >= kSmokeBox)) return 0.0;
   const uint i = uint(k) * uint(kSmokeBox * kSmokeBox * kSmokeBox) + uint(c.x + kSmokeBox * (c.y + kSmokeBox * c.z));
   const uint v = (smokeAtlas[i >> 2] >> ((i & 3u) * 8u)) & 255u;
@@ -55,7 +55,7 @@ float2 smokeAlong(float3 p, float3 dir, float reach) {
   float2 sum = float2(0.0, 0.0);
   if (clouds.head.y < 0.5) return sum;
   const float3 inv = 1.0 / select(abs(dir) > 1e-6, dir, float3(1e-6, 1e-6, 1e-6));
-  const float step = kSmokeCube * 0.25;
+  const float step = kGridMetres * 0.25;
   for (int k = 0; k < 8; ++k) {
     if (clouds.slot[k].box.w < 0.5) continue;
     const float3 a = (clouds.slot[k].lo.xyz - p) * inv, b = (clouds.slot[k].hi.xyz - p) * inv;
@@ -65,8 +65,8 @@ float2 smokeAlong(float3 p, float3 dir, float reach) {
     if (t1 <= t0) continue;
     float boxes = 0.0;
     for (float t = t0 + step * 0.5; t < t1; t += step) boxes += smokeIn(k, p + dir * t);
-    boxes *= step / kSmokeCube;
-    sum += float2(boxes, boxes * kSmokeCube * clouds.slot[k].colour.w);
+    boxes *= step / kGridMetres;
+    sum += float2(boxes, boxes * kGridMetres * clouds.slot[k].colour.w);
   }
   return sum;
 }

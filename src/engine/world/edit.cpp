@@ -13,9 +13,9 @@ std::optional<Block> withPart(const Block* block, const Part& part, bool modelIn
   if (!partFits(part)) return std::nullopt;
   if (!block || block->count == 0) return makeBlock(std::span<const Part>(&part, 1));
   if (block->count >= kMaxParts - (modelInTile ? 1 : 0)) return std::nullopt;
-  uint32_t taken = 0;
+  GridCells taken;
   for (const Part& p : block->view()) taken |= partCells(p);
-  if (taken & partCells(part)) return std::nullopt;
+  if ((taken & partCells(part)).any()) return std::nullopt;
   std::vector<Part> parts(block->view().begin(), block->view().end());
   parts.push_back(part);
   return makeBlock(parts);
@@ -33,7 +33,7 @@ std::optional<Block> withoutPart(const Block& block, int i) {
 int gridAt(const Part& part, const std::array<int, 3>& g) {
   Part p = part;
   p.at = 0;
-  const std::array<int, 6> b = codeBox(shapeCode(p));  // in thirds
+  const std::array<int, 6> b = partGridBox(p);
   int c[3];
   for (int a = 0; a < 3; ++a) c[a] = std::clamp(g[a], 0, kGrid - (b[2 * a + 1] - b[2 * a]));
   return cellAt(c[0], c[1], c[2]);
@@ -168,9 +168,9 @@ std::optional<WorldHit> raycastWorld(const World& world, const ModelPlacements* 
 // --- Where models are ---
 
 std::vector<std::array<int, 3>> ModelOccupancy::cellsOf(const std::vector<ModelCube>& cubes) {
-  // A tile's centre is 24 texels times its index, its three Grid cells 8 texels each from -12.
-  constexpr int kHalfTile = kModelUnits / 2, kCell = kModelUnits / kGrid;
-  const auto lowCell = [](int t) { return static_cast<int>(std::floor((t + kHalfTile) / static_cast<double>(kCell))); };
+  // A tile's centre is kModelUnits texels times its index, its Grid cells kModelUnits / kGrid each from -half.
+  const int kHalfTile = kModelUnits / 2, kCell = kModelUnits / kGrid;
+  const auto lowCell = [&](int t) { return static_cast<int>(std::floor((t + kHalfTile) / static_cast<double>(kCell))); };
   std::vector<std::array<int, 3>> out;
   for (const ModelCube& c : cubes) {
     if (c.light) continue;

@@ -14,7 +14,7 @@
 [[vk::binding(4, 0)]] Texture2DArray<float4> sheets;
 [[vk::binding(5, 0)]] StructuredBuffer<float4> cards;
 static const float kFrame = 32.0;
-static const float kPixelsPerMetre = 16.0;
+// kPixelsPerMetre: scale.slang
 static const float kCardPi = 3.14159265;
 
 // The sprites' contact AO (WebBXB's createSpriteAOTSL): a soft disc on the

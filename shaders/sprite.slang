@@ -26,7 +26,7 @@ struct Params {
 
 static const float kPi = 3.14159265;
 static const float kFrame = 32.0;           // pixels a side
-static const float kPixelsPerMetre = 16.0;
+// kPixelsPerMetre: scale.slang
 static const float kLean = 0.39269908;      // 22.5 degrees
 static const float kAmbientDiffuse = 0.95;
 

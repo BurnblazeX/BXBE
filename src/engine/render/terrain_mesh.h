@@ -7,11 +7,14 @@
 // drawn as its plane over its span (a ramp, its two side triangles, its
 // uphill side and its floor), never its baked steps.
 //
-// Each vertex carries what the fragment needs for the voxel AO (WebBXB
-// core/voxelao.js): the face's four corner openness values, flat, and where
-// on the block's face the vertex sits (a, b, 0..1 along the face's two
-// tangent axes), so the fragment blends the corners bilinearly at its texel.
-// A slope's plane takes its AO as a top face of its own block.
+// Each vertex carries what the fragment needs for the voxel AO, on the Grid
+// (WebBXB core/voxelao.js did it a block at a time): the openness of every
+// Grid cell corner across the block's face, flat, read from the Grid cells
+// in front of the face's own plane (a slab's top sees the cells over the
+// slab), and where on the block's face the vertex sits (a, b, 0..1 along the
+// face's two tangent axes), so the fragment blends the four corners of the
+// Grid square its texel is in. A slope's plane takes its AO as a top face at
+// the slope's top.
 //
 // And what the fragment needs for the art (render/textures.h): the face's
 // texture layer and which way it faces (d, faces.h's numbering; a slope's
@@ -34,10 +37,11 @@ namespace bxbe {
 struct TerrainVertex {
   float pos[3];
   float ab[2];      // along the face's tangent axes, 0..1 across the block's face
-  uint32_t packed;  // normal xyz as snorm8, then the four corners' AO (2 bits each: 0..3 thirds open)
+  uint32_t packed;  // normal xyz as snorm8
   uint32_t look;    // the texture layer (bits 0-11), the face d (bits 12-14)
+  uint32_t ao[4];   // the face's Grid AO (FaceAO)
 };
-static_assert(sizeof(TerrainVertex) == 28);
+static_assert(sizeof(TerrainVertex) == 44);
 
 inline uint32_t packLook(int layer, int d) { return static_cast<uint32_t>(layer & 0xFFF) | (static_cast<uint32_t>(d) << 12); }
 
@@ -63,9 +67,23 @@ struct TerrainMesh {
 // camera's view direction).
 std::vector<uint32_t> sortedBlendIndices(const TerrainMesh& mesh, const float forward[3]);
 
-// The four corners' openness of a face (0..3 of 3 open): c00, c10, c01, c11,
-// at (a, b) = (0, 0), (1, 0), (0, 1), (1, 1). n: the face's normal, axis-aligned.
-std::array<int, 4> faceCornerAO(const World& world, int x, int y, int z, const std::array<int, 3>& n);
+// A face's voxel AO on the Grid: the openness (0..3 of 3 open) of its
+// (G + 1)² Grid cell corners across block (x, y, z)'s face, corner (i, j) -
+// i along the face's first tangent axis, j its second, from a, b = 0 - two
+// bits at 2k, k = i + (G + 1) j: up to a Grid of 7. n: the face's normal,
+// axis-aligned; plane36: where the face lies along it, in 36ths of the block
+// (36 a whole block's + face, 0 its - face, 12 a third-high slab's top).
+// The Grid cells in front of the plane are read; a cell is taken when a part
+// of its tile fills it (block.h partSolidCells).
+using FaceAO = std::array<uint32_t, 4>;
+// The Grid cells each tile fills, kept while a chunk is meshed (keyed by tile).
+using SolidCellCache = std::unordered_map<int64_t, GridCells>;
+FaceAO faceGridAO(const World& world, int x, int y, int z, const std::array<int, 3>& n, int plane36,
+                  SolidCellCache* cache = nullptr);
+inline int aoCorner(const FaceAO& ao, int i, int j) {
+  const int k = i + (kGrid + 1) * j;
+  return static_cast<int>((ao[static_cast<size_t>(k / 16)] >> (2 * (k % 16))) & 3);
+}
 
 // Appends the chunk's terrain to the mesh. art: the layers and looks; null
 // for none (every face white and solid).
@@ -75,6 +93,5 @@ TerrainMesh meshWorld(const World& world, const TerrainArt* art = nullptr);
 
 // Decoding a packed vertex (the shader does the same).
 std::array<float, 3> vertexNormal(uint32_t packed);
-std::array<int, 4> vertexAO(uint32_t packed);
 
 }  // namespace bxbe

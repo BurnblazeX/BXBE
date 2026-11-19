@@ -16,12 +16,12 @@
 #include <vector>
 
 #include "engine/world/ground.h"
+#include "engine/world/scale.h"
 
 namespace bxbe {
 
-inline constexpr double kGridMetres = kBlockMetres / kGrid;  // 0.5
-inline constexpr double kBodyHalf = kGridMetres / 2;
-inline constexpr double kBodyHeight = kBlockMetres;
+inline const double& kBodyHalf = kHalfGridMetres;
+inline constexpr double kBodyHeight = 1.5;  // metres, whatever the block (plan §3.2: physical)
 
 // A Grid column (0.5 m, global: tile t's are 3t .. 3t + 2) and the level of
 // the tile whose part it stands on: where explore walks (gridwalk.h).

@@ -13,6 +13,8 @@
 //
 // all little-endian. The header holds everything but the blocks:
 //   { format: 'boxblade-level', version: 4,
+//     scale:   { block, grid, art } the world scale it was made at (world/scale.h),
+//              left out when it's BoxBlade's (WebBXB's levels stay byte for byte),
 //     zone:    { name, bounds: [x0, x1, z0, z1] inclusive, seaLevel } ('region' before v4),
 //     spawns:  { name: [x, y, z] },
 //     exits:   [{ cells: [x0, y0, z0, x1, y1, z1], target, spawn }] (exits.h),
@@ -40,6 +42,7 @@
 
 #include "engine/json.h"
 #include "engine/world/chunks.h"
+#include "engine/world/scale.h"
 
 namespace bxbe {
 
@@ -63,6 +66,7 @@ struct Level {
   std::optional<std::string> name;
   std::optional<Bounds> bounds;
   std::optional<double> seaLevel;
+  std::optional<WorldScale> scale;  // what it was made at; none for BoxBlade's
   JsonValue spawns = JsonValue::object();  // as the file has them
   JsonValue exits = JsonValue::array();
   JsonValue models = JsonValue::array();

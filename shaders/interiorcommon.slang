@@ -6,6 +6,7 @@
 // inside. The draws push the mask's origin (its cell 0, block coordinates)
 // and how dark outside the building goes.
 
+#include "scale.slang"
 [[vk::binding(7, 0)]] StructuredBuffer<uint> liftMask;
 
 static const int3 kMaskDims = int3(64, 32, 64);
@@ -28,7 +29,7 @@ float insideColumn(int2 c) {
 // The share of the building's inside at world point p, blended between
 // column centres, so the dark comes in over a column at the walls.
 float insideAt(float3 p, float3 origin) {
-  const float2 u = p.xz / 1.5 - origin.xz;
+  const float2 u = p.xz / kBlockMetres - origin.xz;
   const int2 b = int2(floor(u));
   const float2 f = u - float2(b);
   return lerp(lerp(insideColumn(b), insideColumn(b + int2(1, 0)), f.x),

@@ -148,26 +148,52 @@ TEST_CASE("a slope is drawn as its plane, leaning back from uphill") {
   }
 }
 
-TEST_CASE("voxel AO: a wall beside a floor darkens the floor's near corners") {
+TEST_CASE("voxel AO on the Grid: a wall darkens the Grid corners beside it") {
   World w;
   for (int x = 0; x < 3; ++x) {
     for (int z = 0; z < 3; ++z) w.setBlock(x, 0, z, blockOf(R"([["grass"]])"));
   }
   w.setBlock(1, 1, 0, blockOf(R"([["marble"]])"));  // north of the middle, one up
-  // The middle's top: its -z corners see the wall, its +z corners nothing.
-  const auto ao = faceCornerAO(w, 1, 0, 1, {0, 1, 0});
-  CHECK(ao == std::array<int, 4>{2, 2, 3, 3});
-  // Into a corner of two walls: fully enclosed there.
+  // The middle's top, a lattice of 4 x 4 Grid corners (i along x, j along z):
+  // the -z edge sees the wall, its ends half as much; the rest is open.
+  auto ao = faceGridAO(w, 1, 0, 1, {0, 1, 0}, kTile36);
+  const int edge[4] = {2, 1, 1, 2};
+  for (int i = 0; i <= kGrid; ++i) {
+    CAPTURE(i);
+    CHECK(aoCorner(ao, i, 0) == edge[i]);
+    for (int j = 1; j <= kGrid; ++j) CHECK(aoCorner(ao, i, j) == 3);
+  }
+  // Into a corner of two walls: shut there.
   w.setBlock(0, 1, 1, blockOf(R"([["marble"]])"));
-  CHECK(faceCornerAO(w, 1, 0, 1, {0, 1, 0})[0] == 0);
-  // The mesh carries them: the middle top's corner (a, b) = (0, 0) is at x, z = 0.75 m.
+  CHECK(aoCorner(faceGridAO(w, 1, 0, 1, {0, 1, 0}, kTile36), 0, 0) == 0);
+  // A slab's top reads the cells just over it, in its own tile: a slab
+  // beside it, a third up, is a wall there; the tile over is empty.
+  World s;
+  s.setBlock(0, 0, 0, blockOf(R"([["grass", "slab"]])"));
+  s.setBlock(1, 0, 0, blockOf(R"([["marble", "slab", null, null, 3]])"));  // one Grid cell up
+  ao = faceGridAO(s, 0, 0, 0, {0, 1, 0}, kTile36 / kGrid);
+  for (int j = 0; j <= kGrid; ++j) CHECK(aoCorner(ao, kGrid, j) < 3);  // the +x edge
+  CHECK(aoCorner(ao, 0, 1) == 3);
+  // Steps fill a cell a step, a slope the cells under its plane: the AO
+  // reads those, not their whole span (block.h partCells is the span).
+  Part steps;
+  steps.shape = Shape::Steps;
+  CHECK(partSolidCells(steps).count() == 6 * 3);  // three steps: 1 + 2 + 3 cells high, 3 deep
+  CHECK(partCells(steps).count() == 27);
+  Part low;
+  low.shape = Shape::Slope;
+  CHECK(partSolidCells(low).count() < 9);  // under a one-cell rise: less than the bottom layer
+  // The mesh carries the lattice: the middle top's vertices, all the same.
   const TerrainMesh m = meshAll(w);
   bool found = false;
   for (const auto& v : m.vertices) {
-    if (v.pos[0] == 0.75f && v.pos[1] == 0.75f && v.pos[2] == 0.75f && v.ab[0] == 0 && v.ab[1] == 0 &&
+    // Its own tile's: pos = (tile - 0.5 + a) x 1.5 along x, b along z.
+    const auto tileOf = [](float p, float t) { return std::lround(p / kBlockMetres + 0.5 - t); };
+    if (v.pos[1] == 0.75f && tileOf(v.pos[0], v.ab[0]) == 1 && tileOf(v.pos[2], v.ab[1]) == 1 &&
         vertexNormal(v.packed)[1] > 0.9f) {
       found = true;
-      CHECK(vertexAO(v.packed) == std::array<int, 4>{0, 2, 2, 3});
+      const FaceAO got{v.ao[0], v.ao[1], v.ao[2], v.ao[3]};
+      CHECK(got == faceGridAO(w, 1, 0, 1, {0, 1, 0}, kTile36));
     }
   }
   CHECK(found);

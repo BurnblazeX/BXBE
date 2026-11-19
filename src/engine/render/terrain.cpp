@@ -1,4 +1,5 @@
 #include "engine/render/terrain.h"
+#include "engine/render/scale_spec.h"
 
 #include <algorithm>
 #include <chrono>
@@ -459,11 +460,12 @@ void TerrainPass::sortBlend() {
 bool TerrainPass::buildPipeline(const ShaderLibrary& shaders, const PipelineCache& cache) {
   VkDevice dev = gpu_->device;
   const VkVertexInputBindingDescription binding{0, sizeof(TerrainVertex), VK_VERTEX_INPUT_RATE_VERTEX};
-  const VkVertexInputAttributeDescription attributes[4] = {
+  const VkVertexInputAttributeDescription attributes[5] = {
       {0, 0, VK_FORMAT_R32G32B32_SFLOAT, offsetof(TerrainVertex, pos)},
       {1, 0, VK_FORMAT_R32G32_SFLOAT, offsetof(TerrainVertex, ab)},
       {2, 0, VK_FORMAT_R32_UINT, offsetof(TerrainVertex, packed)},
-      {3, 0, VK_FORMAT_R32_UINT, offsetof(TerrainVertex, look)}};
+      {3, 0, VK_FORMAT_R32_UINT, offsetof(TerrainVertex, look)},
+      {4, 0, VK_FORMAT_R32G32B32A32_UINT, offsetof(TerrainVertex, ao)}};
   enum class Kind { Solid, Blend, Sprite, Marker, Smoke, Model, ModelBlend, Leaves, Outline, Path };
   // One of the four: the terrain's solid and cut-out faces, its translucent
   // ones (blended, not writing depth), the sprites (no vertex buffer, both
@@ -477,6 +479,7 @@ bool TerrainPass::buildPipeline(const ShaderLibrary& shaders, const PipelineCach
     stages[1].stage = VK_SHADER_STAGE_FRAGMENT_BIT;
     stages[1].module = shaders.module(fs);
     stages[1].pName = "main";
+    stages[0].pSpecializationInfo = stages[1].pSpecializationInfo = scaleSpecialization();
     VkPipelineVertexInputStateCreateInfo vertexInput{VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO};
     if (kind == Kind::Solid || kind == Kind::Blend) {
       vertexInput.vertexBindingDescriptionCount = 1;
@@ -564,6 +567,7 @@ bool TerrainPass::buildPipeline(const ShaderLibrary& shaders, const PipelineCach
     cp.stage.stage = VK_SHADER_STAGE_COMPUTE_BIT;
     cp.stage.module = shaders.module("leaves.light");
     cp.stage.pName = "main";
+    cp.stage.pSpecializationInfo = scaleSpecialization();
     cp.layout = leafLightLayout_;
     VkPipeline built = VK_NULL_HANDLE;
     if (vkCreateComputePipelines(dev, cache.handle(), 1, &cp, nullptr, &built) != VK_SUCCESS) {
@@ -586,6 +590,7 @@ bool TerrainPass::buildPipeline(const ShaderLibrary& shaders, const PipelineCach
     cp.stage.stage = VK_SHADER_STAGE_COMPUTE_BIT;
     cp.stage.module = shaders.module(name);
     cp.stage.pName = "main";
+    cp.stage.pSpecializationInfo = scaleSpecialization();
     cp.layout = walkLayout_;
     VkPipeline built = VK_NULL_HANDLE;
     if (vkCreateComputePipelines(dev, cache.handle(), 1, &cp, nullptr, &built) != VK_SUCCESS) {
@@ -1373,7 +1378,7 @@ void TerrainPass::buildModels(bool atlas) {
   }
   const bool leavesKept = leafy == leavesFor_ && cachedGeneration_ == (library_ ? library_->generation() : 0);
   if (models_ && !leavesKept) {
-    constexpr int kCellUnits = kModelUnits / 3;
+    const int kCellUnits = kModelUnits / kGrid;
     for (const PlacedModel& p : models_->placed) {
       if (p.leaves.empty()) continue;
       // The tree's cells on their lattice, from its first.

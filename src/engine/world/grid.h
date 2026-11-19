@@ -23,10 +23,10 @@
 #include <string>
 
 #include "engine/world/chunks.h"
+#include "engine/world/scale.h"
 
 namespace bxbe {
 
-inline constexpr double kBlockMetres = 1.5;
 inline constexpr int kChunkSize = 12;
 inline constexpr int kGroundY = 0;
 inline constexpr int kYMin = -8;
@@ -35,8 +35,8 @@ inline constexpr int kChunkHeight = kYMax - kYMin + 1;  // 48
 inline constexpr ChunkShape kWorldShape{kChunkSize, kYMin, kChunkHeight};
 
 // --- The BoxGrid ---
-inline constexpr int kBoxCells = 3;
-inline constexpr double kBoxMetres = kBlockMetres / kBoxCells;
+inline const int& kBoxCells = kGrid;              // the BoxGrid is the Grid
+inline const double& kBoxMetres = kGridMetres;
 // The box holding a world coordinate (metres), along one axis.
 inline int boxIndex(double v) { return static_cast<int>(std::floor(v / kBoxMetres + 0.5)); }
 inline double boxCentre(int i) { return i * kBoxMetres; }

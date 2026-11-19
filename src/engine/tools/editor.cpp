@@ -93,7 +93,7 @@ void cellBoxEdges(const std::array<int, 3>& a, const std::array<int, 3>& b, std:
 // it's drawn, not the staircase it's baked as.
 void partEdges(const Part& part, const std::array<int, 3>& cell, std::vector<Segment>& out) {
   const Vec3 base{(cell[0] - 0.5) * kBlockMetres, (cell[1] - 0.5) * kBlockMetres, (cell[2] - 0.5) * kBlockMetres};
-  constexpr double kUnit = kBlockMetres / kTile36;
+  const double kUnit = kBlockMetres / kTile36;
   if (!isSlope(part)) {
     for (const Box36& b : partBoxes(part)) {
       boxEdges(base + Vec3{b[0] * kUnit, b[2] * kUnit, b[4] * kUnit}, base + Vec3{b[1] * kUnit, b[3] * kUnit, b[5] * kUnit},
@@ -273,6 +273,7 @@ std::optional<Editor::Plan> Editor::plan(const Target& t) {
     if (ny <= 0) return std::nullopt;
     p.cell = t.key();
     p.yaw = facing_;
+    p.n = modelCentre();
     return p;
   }
   if (ny > 0) {
@@ -408,7 +409,7 @@ bool Editor::placeAt(const Target& t) {
   if (!p->model) return history_.set(world_, p->cell[0], p->cell[1], p->cell[2], p->block);
   JsonValue row = p->wall ? JsonValue::array({model_, p->cell[0], p->cell[1], p->cell[2], 0, std::string(1, *p->wall)})
                           : JsonValue::array({model_, p->cell[0], p->cell[1], p->cell[2], p->yaw});
-  if (p->n != kModelCentre) {  // the Grid cell only when it isn't the middle (WebBXB serializeLevel)
+  if (p->n != modelCentre()) {  // the Grid cell only when it isn't the middle (WebBXB serializeLevel)
     if (!p->wall) row.push(nullptr);
     row.push(p->n);
   }

@@ -109,7 +109,7 @@ class Editor {
     Part part;
     Block block;
     std::optional<char> wall;
-    int yaw = 0, n = kModelCentre;
+    int yaw = 0, n = -2;  // set by plan()
     PlacedModel placed;
   };
   struct Drag {

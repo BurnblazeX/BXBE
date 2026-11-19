@@ -25,6 +25,8 @@ BXBE is the native rewrite of the BoxBlade engine. The old engine, **WebBXB**, i
 
 - **Tile:** a 1.5 m block cell. **Grid** (BoxGrid): 3×3×3 cells of 0.5 m in a tile.
 - **Texel density:** 24 texels a block in BXBE (6.25 cm); WebBXB was 12.
+- **World scale** (`engine/world/scale.h`, plan §3.2): block metres, Grid (divides 36, up to 6: shapes are built of Grid cells, a slab is one), art texels (a multiple of the Grid) (+ shade, field for Tier B); BoxBlade's 1.5/3/24 is `kGameScale` (game.h) and the default. Set once at startup; `kBlockMetres`, `kGrid`, `kModelUnits`... read it; shaders get it from `shaders/scale.slang` (specialization constants). Physical in metres whatever the block: feet (a foot 0.3 m), Bob's height, reaches.
+- **Voxel AO** (Tier C) is on the Grid: each terrain vertex carries its face's Grid-corner openness (`terrain_mesh.h` FaceAO, read from the cells the parts fill, `partSolidCells`), blended per texel in `terrain.slang`.
 - **Tiers:** Tier A, hardware supported (Tier B on RT cores, plus whatever B can't do); Tier B, software supported (every WebBXB shader, tracing in compute); Tier C, neither supported (box light, voxel AO, no effects); Tier B- (or C+, name open), Tier B cut down for 30 fps on the phone target. They were Hardware, Software and Potato until 2026-11-14; WebBXB's docs still use the old names.
 - **Zone** = what loads behind a loading screen; **region** = storage (32×32 chunks); **area** = camera settings.
 
@@ -45,6 +47,7 @@ BXBE is the native rewrite of the BoxBlade engine. The old engine, **WebBXB**, i
 
 - **Always pass `--store <scratch dir>`** so tests don't touch the user's tier, config or pipeline cache.
 - `bxbe --headless [--size WxH] --frames N --store D +cmd +cmd`: no window; `+` lines run once it's up. Exit code 3 means validation errors.
+- `--scale block/grid/art[/shade/field]` runs at another world scale (`1/1/16`); `python tools/scale_test.py [--exe ...]` runs the scale test (ten scales, Grids 1, 2, 3, 4 and 6, a scene built with `fill`, validation and a sane picture). Levels record their scale when it isn't BoxBlade's: another Grid is refused, another size loads with a warning. `fill <x0 y0 z0 x1 y1 z1> <material|air> [shape]` sets tiles (tests; no undo).
 - `bxbe --hidden ...`: a real window, not shown, with the dev UI; `after N <line>` delays a line by frames, `type <text>` types into the console through SDL.
 - `screenshot <file.png>` (read the PNG to check by eye), `capture <name>` (needs `--renderdoc`), `trace <seconds>` (Tracy, dev builds), `gpuprofile`, `perf [0|1]` (the perf panel: frame time graph, device, tier, GPU passes; cvar `perf_graph`), `perf stats` (the last 3 s: fps, CPU sections, wait, GPU; headless too), `vsync 0` (uncapped: mailbox or immediate), `render_scale` (0.25-1; phones 0.5), `terrain_skip <mask>` (profiling: 1 sprite shadows, 2 glass tint, 4 box light, 8 textures, 16 sprite shadows from lights only, 32 shadow edge smoothing, 64 the leaves' faces, 128 the leaves' noise and cut-outs, 256 the trees' wood; read `gpuprofile`), `modules`, `tiers`, `warmup` (+ `warmup_delay` to see the progress screen).
 - `bxbe-ctl [--port N] [--json] "<line>"` drives a running game (control channel, 127.0.0.1:27350 by default). Headless runs leave it off: `+set control 1` with another `control_port` turns it on.

@@ -4,9 +4,21 @@
 #include <format>
 #include <unordered_map>
 
+#include "engine/log.h"
+
 namespace bxbe {
 
 void World::load(const Level& source, std::optional<std::string> fallbackName) {
+  // Never silently at another scale: another Grid can't be read; another
+  // block size or density loads, shown at the game's.
+  const WorldScale made = source.scale.value_or(kBoxBladeScale), now = worldScale();
+  if (made.grid != now.grid) {
+    throw ZoneError(std::format("it was made at {}, the game is at {}: its Grid doesn't match", made.text(), now.text()));
+  }
+  if (made.block != now.block || made.art != now.art) {
+    log::warn("{}: made at {}, shown at the game's {}", source.name.value_or(fallbackName.value_or("the level")),
+              made.text(), now.text());
+  }
   const Level level = migrateLevel(source, blocks_.shape());
   std::vector<std::optional<Block>> types;
   types.reserve(level.palette.size());
@@ -43,6 +55,9 @@ Level World::save() const {
   Level level;
   level.name = name;
   level.seaLevel = seaLevel;
+  if (const WorldScale& s = worldScale(); s.block != kBoxBladeScale.block || s.grid != kBoxBladeScale.grid || s.art != kBoxBladeScale.art) {
+    level.scale = WorldScale{s.block, s.grid, s.art, s.art, s.art};
+  }
   level.spawns = JsonValue::object();
   for (const Spawn& s : spawns) level.spawns.set(s.name, JsonValue::array({s.at[0], s.at[1], s.at[2]}));
   level.exits = JsonValue::array();

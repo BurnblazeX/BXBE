@@ -1,11 +1,12 @@
 #include "engine/world/block.h"
 
 #include <algorithm>
+#include <memory>
 
 namespace bxbe {
 namespace {
 
-constexpr int kThird = kTile36 / kGrid;  // 12
+constexpr int kWebThird = kTile36 / 3;  // WebBXB's shape code is in thirds (shapeCode)
 
 struct ShapeDef {
   std::string_view name;
@@ -27,8 +28,8 @@ const std::array<ShapeDef, kShapeCount>& shapeDefs() {
 }
 const ShapeDef& def(Shape s) { return shapeDefs()[static_cast<size_t>(s)]; }
 
-// A slope state's rise, in Grid cells.
-int slopeRise(int state) { return state + 1; }
+// A slope state's rise, in Grid cells: low 1, medium 2, high 3, as far as the Grid has cells.
+int slopeRise(int state) { return std::min(state + 1, kGrid); }
 
 // A shape's boxes facing E at Grid cell 0.
 std::vector<Box36> baseBoxes(Shape shape, int state) {
@@ -36,7 +37,9 @@ std::vector<Box36> baseBoxes(Shape shape, int state) {
     return Box36{static_cast<int8_t>(x0), static_cast<int8_t>(x1), static_cast<int8_t>(y0),
                  static_cast<int8_t>(y1), static_cast<int8_t>(z0), static_cast<int8_t>(z1)};
   };
-  constexpr int T = kTile36, G = kThird;
+  // Shapes are in Grid cells (G, in 36ths; n of them a tile): a slab or a
+  // pane is one, steps one a step.
+  const int T = kTile36, G = gridCell36(), n = kGrid;
   switch (shape) {
     case Shape::Full: return {box(0, T, 0, T, 0, T)};
     case Shape::Slab: return {box(0, T, 0, G, 0, T)};
@@ -46,21 +49,29 @@ std::vector<Box36> baseBoxes(Shape shape, int state) {
       // at its downhill edge, so the first, of no height, is left out.
       std::vector<Box36> out;
       const int rise = slopeRise(state);
-      for (int k = 1; k < 12; ++k) out.push_back(box(3 * k, 3 * k + 3, 0, rise * k, 0, T));
+      for (int k = 1; k < 12; ++k) out.push_back(box(3 * k, 3 * k + 3, 0, rise * G * k / 12, 0, T));
       return out;
     }
-    case Shape::Steps:
-      if (state == 1) return {box(G, T, 0, G, 0, T), box(2 * G, T, G, 2 * G, 0, T)};
-      if (state == 2) return {box(0, T, 2 * G, T, 0, T), box(G, T, G, 2 * G, 0, T), box(2 * G, T, 0, G, 0, T)};
-      return {box(0, T, 0, G, 0, T), box(G, T, G, 2 * G, 0, T), box(2 * G, T, 2 * G, T, 0, T)};
+    case Shape::Steps: {
+      // A step a Grid cell: up from the near side (three), the same a cell
+      // in (two), or hanging from the top (flipped). A Grid of one is a block.
+      std::vector<Box36> out;
+      for (int k = state == 1 ? 1 : 0; k < n; ++k) {
+        const int y = state == 2 ? n - 1 - k : state == 1 ? k - 1 : k;
+        out.push_back(box(k * G, T, y * G, (y + 1) * G, 0, T));
+      }
+      if (out.empty()) out.push_back(box(0, T, 0, T, 0, T));
+      return out;
+    }
   }
   return {};
 }
 
 // Every shape, state, facing (N E S W) and Grid cell, made once.
 struct BoxTable {
-  static constexpr int kStates = 3, kFacings = 4, kCells = 27;
+  static constexpr int kStates = 3, kFacings = 4, kCells = kMaxGridCells;
   std::vector<Box36> boxes[kShapeCount][kStates][kFacings][kCells];
+  int grid = kGrid;  // what it was made for: made again if the scale changes (tests)
 
   BoxTable() {
     for (int s = 0; s < kShapeCount; ++s) {
@@ -78,7 +89,7 @@ struct BoxTable {
               if (facing == Facing::W) t = {kTile36 - x1, kTile36 - x0, y0, y1, z0, z1};
               if (facing == Facing::S) t = {z0, z1, y0, y1, x0, x1};
               if (facing == Facing::N) t = {z0, z1, y0, y1, kTile36 - x1, kTile36 - x0};
-              const int off[3] = {cx * kThird, cy * kThird, cz * kThird};
+              const int off[3] = {cx * gridCell36(), cy * gridCell36(), cz * gridCell36()};
               Box36 m{};
               for (int i = 0; i < 6; ++i) m[i] = static_cast<int8_t>(t[i] + off[i / 2]);
               out.push_back(m);
@@ -91,8 +102,9 @@ struct BoxTable {
 };
 
 const BoxTable& boxTable() {
-  static const BoxTable t;
-  return t;
+  static std::unique_ptr<BoxTable> t;
+  if (!t || t->grid != kGrid) t = std::make_unique<BoxTable>();
+  return *t;
 }
 
 // The six spans of thirds a Grid box takes along an axis.
@@ -104,7 +116,7 @@ int spanIndex(int lo, int hi) {
   return -1;
 }
 // Math.round(v36 / 12) for v36 >= 0.
-int toThirds(int v36) { return (v36 + kThird / 2) / kThird; }
+int toThirds(int v36) { return (v36 + kWebThird / 2) / kWebThird; }
 
 }  // namespace
 
@@ -171,12 +183,12 @@ std::span<const Box36> partBoxes(const Part& p) {
   const Shape shape = partShape(p);
   Facing facing = hasFacing(shape) ? partFacing(p) : Facing::E;
   if (def(shape).axis) facing = facing == Facing::W ? Facing::E : facing == Facing::N ? Facing::S : facing;
-  const int at = p.at < 27 ? p.at : 0;
+  const int at = p.at < kGrid * kGrid * kGrid ? p.at : 0;
   return boxTable().boxes[static_cast<int>(shape)][partState(p)][static_cast<int>(facing) - 1][at];
 }
 
 bool partFits(const Part& p) {
-  if (p.at >= 27) return false;
+  if (p.at >= kGrid * kGrid * kGrid) return false;
   for (const Box36& b : partBoxes(p)) {
     for (int8_t c : b) {
       if (c < 0 || c > kTile36) return false;
@@ -193,6 +205,8 @@ std::vector<Box36> blockBoxes(const Block& b) {
   }
   return out;
 }
+
+int slopeRiseCells(const Part& p) { return slopeRise(partState(p)); }
 
 int slopeKind(const Part& p) {
   const int rise = slopeRise(partState(p)), y = atCell(p.at)[1];
@@ -223,7 +237,7 @@ int shapeCode(const Part& p) {
 std::array<int, 6> codeBox(int code) {
   if (code >= kSlopeCodeBase) {
     const auto [rise, y] = kSlopeKinds[static_cast<size_t>((code - kSlopeCodeBase) / 4)];
-    return {0, kGrid, y, y + rise, 0, kGrid};
+    return {0, 3, y, y + rise, 0, 3};
   }
   const auto& x = kSpans[static_cast<size_t>(code % 6)];
   const auto& y = kSpans[static_cast<size_t>(code / 6 % 6)];
@@ -231,21 +245,56 @@ std::array<int, 6> codeBox(int code) {
   return {x[0], x[1], y[0], y[1], z[0], z[1]};
 }
 
-uint32_t partCells(const Part& p) {
-  const auto b = codeBox(shapeCode(p));
-  uint32_t mask = 0;
-  for (int z = b[4]; z < b[5]; ++z) {
-    for (int y = b[2]; y < b[3]; ++y) {
-      for (int x = b[0]; x < b[1]; ++x) mask |= 1u << cellAt(x, y, z);
+std::array<int, 6> partGridBox(const Part& p) {
+  if (isSlope(p)) {
+    const int y = atCell(p.at)[1];
+    return {0, kGrid, y, std::min(y + slopeRise(partState(p)), kGrid), 0, kGrid};
+  }
+  const int g = gridCell36();
+  std::array<int, 6> out{kGrid, 0, kGrid, 0, kGrid, 0};
+  for (const Box36& b : partBoxes(p)) {
+    for (int a = 0; a < 3; ++a) {
+      out[2 * a] = std::min(out[2 * a], b[2 * a] / g);
+      out[2 * a + 1] = std::max(out[2 * a + 1], (b[2 * a + 1] + g - 1) / g);
     }
   }
-  return mask;
+  return out;
+}
+
+GridCells partCells(const Part& p) {
+  const auto b = partGridBox(p);
+  GridCells cells;
+  for (int z = b[4]; z < b[5]; ++z) {
+    for (int y = b[2]; y < b[3]; ++y) {
+      for (int x = b[0]; x < b[1]; ++x) cells.set(static_cast<size_t>(cellAt(x, y, z)));
+    }
+  }
+  return cells;
+}
+
+GridCells partSolidCells(const Part& p) {
+  const int g = gridCell36();
+  GridCells cells;
+  for (const Box36& b : partBoxes(p)) {
+    // The cells whose centres (g/2 + i g, in 36ths) lie inside the box.
+    int lo[3], hi[3];
+    for (int a = 0; a < 3; ++a) {
+      lo[a] = std::max(0, (2 * b[2 * a] - g + 2 * g - 1) / (2 * g));       // first centre >= the box's low side
+      hi[a] = std::min(kGrid, (2 * b[2 * a + 1] - g + 2 * g - 1) / (2 * g));  // first centre >= its high side
+    }
+    for (int z = lo[2]; z < hi[2]; ++z) {
+      for (int y = lo[1]; y < hi[1]; ++y) {
+        for (int x = lo[0]; x < hi[0]; ++x) cells.set(static_cast<size_t>(cellAt(x, y, z)));
+      }
+    }
+  }
+  return cells;
 }
 
 std::array<int, 2> partSpan(const Part& p) {
   if (isSlope(p)) {
     const int y = atCell(p.at)[1];
-    return {y * kThird, (y + slopeRise(partState(p))) * kThird};
+    return {y * gridCell36(), (y + slopeRise(partState(p))) * gridCell36()};
   }
   int lo = kTile36, hi = 0;
   for (const Box36& b : partBoxes(p)) {
@@ -298,7 +347,7 @@ Part partFromRow(const JsonValue& row) {
     const int state = parseState(p.shape, s->asString());
     if (state > 0) p.state = static_cast<uint8_t>(state);
   }
-  if (const JsonValue* a = at(4); a && a->isInteger() && a->asNumber() > 0 && a->asNumber() < 27) {
+  if (const JsonValue* a = at(4); a && a->isInteger() && a->asNumber() > 0 && a->asNumber() < kGrid * kGrid * kGrid) {
     p.at = static_cast<uint8_t>(a->asNumber());
   }
   return canonical(p);

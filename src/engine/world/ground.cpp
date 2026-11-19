@@ -6,7 +6,6 @@
 namespace bxbe {
 namespace {
 
-constexpr double G = 1.0 / kGrid;
 
 // Math.round, as JS rounds: halves up.
 int jsRound(double v) { return static_cast<int>(std::floor(v + 0.5)); }
@@ -31,7 +30,7 @@ double slopeLevel(const Part& part, double fx, double fz) {
   const int rise = partState(part) + 1, y = atCell(part.at)[1];
   const auto [dx, dz] = facingStep(partFacing(part));
   const double u = std::min(1.0, std::max(0.0, (fx - 0.5) * dx + (fz - 0.5) * dz + 0.5));
-  return (y + rise * u) * G;
+  return (y + rise * u) * (1.0 / kGrid);  // times a third, as WebBXB: the golden levels match to the bit
 }
 
 TopPart topPartAt(const Block& block, double fx, double fz) {
@@ -66,9 +65,9 @@ const Part* partAt(const World& world, double wx, double wy, double wz) {
   if (!block) return nullptr;
   const double f[3] = {wx / kBlockMetres - c[0] + 0.5, wy / kBlockMetres - c[1] + 0.5, wz / kBlockMetres - c[2] + 0.5};
   for (const Part& part : block->view()) {
-    const auto b = codeBox(shapeCode(part));
-    if (f[0] >= b[0] / 3.0 && f[0] < b[1] / 3.0 && f[1] >= b[2] / 3.0 && f[1] < b[3] / 3.0 && f[2] >= b[4] / 3.0 &&
-        f[2] < b[5] / 3.0) {
+    const auto b = partGridBox(part);
+    const double g = 1.0 / kGrid;  // times, as WebBXB divided its thirds: the golden tests match to the bit
+    if (f[0] >= b[0] * g && f[0] < b[1] * g && f[1] >= b[2] * g && f[1] < b[3] * g && f[2] >= b[4] * g && f[2] < b[5] * g) {
       return &part;
     }
   }
@@ -82,7 +81,7 @@ bool isSolidAt(const World& world, double wx, double wy, double wz, double slope
   const double fx = wx / kBlockMetres - bx + 0.5, fy = wy / kBlockMetres - by + 0.5, fz = wz / kBlockMetres - bz + 0.5;
   for (const Part& part : block->view()) {
     if (isSlope(part)) {
-      if (fy >= atCell(part.at)[1] * G && fy < slopeLevel(part, fx, fz) - slopeClearance) return true;
+      if (fy >= atCell(part.at)[1] * (1.0 / kGrid) && fy < slopeLevel(part, fx, fz) - slopeClearance) return true;
       continue;
     }
     for (const Box36& b : partBoxes(part)) {
@@ -150,7 +149,7 @@ std::optional<int> stepLevel(const World& world, int x, int y, int z, int nx, in
   for (int ny : {y, y + 1, y - 1}) {
     if (!isStandable(world, nx, ny, nz)) continue;
     const double d = std::abs(edgeLevel(world, nx, ny, nz, -dx, -dz) - from);
-    if (d <= kStepBlocks && d < bestD) {
+    if (d <= stepBlocks() && d < bestD) {
       best = ny;
       bestD = d;
     }

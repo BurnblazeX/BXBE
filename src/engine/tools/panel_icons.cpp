@@ -80,7 +80,7 @@ void PanelIcons::update(DevUi& devui, const TerrainArt& art, uint64_t artGenerat
         materials_.erase(id);
         continue;
       }
-      constexpr size_t kBytes = static_cast<size_t>(kTextureTexels) * kTextureTexels * 4;
+      const size_t kBytes = static_cast<size_t>(kTextureTexels) * kTextureTexels * 4;
       const auto first = art.rgba.begin() + static_cast<std::ptrdiff_t>(layer * kBytes);
       e.image = {kTextureTexels, kTextureTexels, std::vector<uint8_t>(first, first + static_cast<std::ptrdiff_t>(kBytes))};
     }

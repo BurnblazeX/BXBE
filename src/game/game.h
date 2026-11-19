@@ -39,12 +39,17 @@
 #include "engine/tools/panel.h"
 #include "engine/tools/panel_icons.h"
 #include "engine/tools/debug_views.h"
+#include "engine/world/scale.h"
 #include "game/player.h"
 #include "game/spells.h"
 #include "game/torches.h"
 #include "game/interactions.h"
 
 namespace bxbe {
+
+// BoxBlade's world scale (engine/world/scale.h): a 1.5 m block (a D&D 5 ft
+// square), a Grid of 3 (0.5 m), 24 texels a block. The engine's default.
+inline constexpr WorldScale kGameScale = kBoxBladeScale;
 
 class Cvar;
 

@@ -6,6 +6,7 @@
 #include <cmath>
 #include <cstring>
 
+#include "engine/world/edit.h"
 #include "engine/world/world.h"
 #include "golden.h"
 
@@ -190,4 +191,98 @@ TEST_CASE("a large zone: size and speed") {
 #ifdef NDEBUG
   CHECK(decodeMs + loadMs < 1000);
 #endif
+}
+
+// --- The world scale (world/scale.h) ---
+
+namespace {
+// Sets a scale for one test and puts BoxBlade's back.
+struct ScaleFor {
+  explicit ScaleFor(const WorldScale& s) { REQUIRE(setWorldScale(s)); }
+  ~ScaleFor() { setWorldScale(kBoxBladeScale); }
+};
+}  // namespace
+
+TEST_CASE("world scales: parsed, checked, derived") {
+  const auto s = WorldScale::parse("1/1/16");
+  REQUIRE(s);
+  CHECK(s->block == 1);
+  CHECK(s->grid == 1);
+  CHECK(s->art == 16);
+  CHECK(s->shade == 16);
+  CHECK(s->field == 16);
+  CHECK(WorldScale::parse("1.5/3/24/12/48") == WorldScale{1.5, 3, 24, 12, 48});
+  CHECK_FALSE(WorldScale::parse("1.5/3"));
+  CHECK_FALSE(WorldScale::parse("a/3/24"));
+  CHECK(kBoxBladeScale.problem().empty());
+  CHECK(WorldScale{1.5, 2, 24, 24, 24}.problem().empty());        // halves
+  CHECK(WorldScale{1.5, 4, 24, 24, 24}.problem().empty());        // quarters
+  CHECK_FALSE(WorldScale{1.5, 5, 25, 25, 25}.problem().empty());  // 36 doesn't divide by 5
+  CHECK_FALSE(WorldScale{1.5, 9, 36, 36, 36}.problem().empty());  // a part's cell in a byte: up to 6
+  CHECK_FALSE(WorldScale{1.5, 3, 16, 16, 16}.problem().empty());  // a Grid cell of 5.3 texels
+  CHECK_FALSE(WorldScale{1, 1, 64, 24, 64}.problem().empty());    // shading not a whole fraction of the art
+  CHECK_FALSE(setWorldScale(WorldScale{0, 3, 24}));
+  CHECK(worldScale() == kBoxBladeScale);
+  {
+    ScaleFor scale(WorldScale{1, 1, 16, 16, 16});
+    CHECK(kBlockMetres == 1);
+    CHECK(kGridMetres == 1);
+    CHECK(kModelUnits == 16);
+    CHECK(kModelTexelMetres == doctest::Approx(1.0 / 16));
+    CHECK(kSpritePixelsPerMetre == 16);
+  }
+  CHECK(kBlockMetres == 1.5);
+  CHECK(kGridMetres == 0.5);
+}
+
+TEST_CASE("a level records its scale, unless it's BoxBlade's") {
+  const auto zone = golden::bytes(golden::dir() / (std::string(kZones[0]) + ".raw"));
+  World world;
+  world.load(unpackZone(zone));
+  CHECK_FALSE(world.save().scale);  // BoxBlade's: the file as WebBXB writes it
+  Level level = unpackZone(zone);
+  {
+    ScaleFor scale(WorldScale{1, 3, 24, 24, 24});
+    World other;
+    other.load(level);  // another block size loads (with a warning)
+    const Level saved = unpackZone(packZone(other.save()));
+    REQUIRE(saved.scale);
+    CHECK(saved.scale->block == 1);
+    CHECK(saved.scale->grid == 3);
+  }
+  {
+    ScaleFor scale(WorldScale{1.5, 1, 24, 24, 24});
+    World other;
+    CHECK_THROWS_AS(other.load(level), ZoneError);  // another Grid can't be read
+  }
+}
+
+TEST_CASE("shapes are built of Grid cells, whatever the Grid") {
+  for (const int g : {2, 4}) {
+    CAPTURE(g);
+    ScaleFor scale(WorldScale{1.5, g, 24, 24, 24});
+    const int c = kTile36 / g;
+    Part slab;
+    slab.shape = Shape::Slab;
+    slab.at = static_cast<uint8_t>(cellAt(0, 1, 0));
+    CHECK(partSpan(slab) == std::array<int, 2>{c, 2 * c});  // one Grid cell, the second up
+    CHECK(partCells(slab).count() == static_cast<size_t>(g * g));
+    // Slabs stack a cell each, and no more than the Grid has.
+    std::optional<Block> b;
+    for (int y = 0; y < g && y < kMaxParts; ++y) {
+      Part p = slab;
+      p.at = static_cast<uint8_t>(cellAt(0, y, 0));
+      b = withPart(b ? &*b : nullptr, p);
+      REQUIRE(b);
+    }
+    Part steps;
+    steps.shape = Shape::Steps;
+    CHECK(partBoxes(steps).size() == static_cast<size_t>(g));  // a step a cell
+    CHECK(partSpan(steps) == std::array<int, 2>{0, kTile36});
+    Part slope;
+    slope.shape = Shape::Slope;
+    slope.state = 2;  // high: three cells, or the Grid's all
+    CHECK(partSpan(slope)[1] == std::min(3, g) * c);
+  }
+  CHECK(partBoxes(Part{}).size() == 1);  // back at BoxBlade's
 }

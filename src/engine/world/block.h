@@ -25,6 +25,7 @@
 // slope's twelve steps both land on them - so boxes here are whole numbers,
 // and a turned or moved face lands exactly on another's.
 #include <array>
+#include <bitset>
 #include <cstdint>
 #include <optional>
 #include <span>
@@ -33,12 +34,15 @@
 
 #include "engine/json.h"
 #include "engine/world/materials.h"
+#include "engine/world/scale.h"
 
 namespace bxbe {
 
-inline constexpr int kGrid = 3;      // Grid cells along a tile
 inline constexpr int kTile36 = 36;   // a tile in 36ths
 inline constexpr int kMaxParts = 3;  // parts in a tile
+inline constexpr int kMaxGridCells = 6 * 6 * 6;  // a tile's Grid cells at the finest Grid (world/scale.h)
+// A Grid cell of the tile, in 36ths.
+inline int gridCell36() { return kTile36 / kGrid; }
 
 enum class Shape : uint8_t { Full, Slab, Pane, Slope, Steps };
 inline constexpr int kShapeCount = 5;
@@ -50,7 +54,7 @@ struct Part {
   Shape shape = Shape::Full;
   uint8_t state = 0;  // an index into the shape's states; 0 the default
   Facing facing = Facing::None;
-  uint8_t at = 0;     // its Grid cell, x + 3y + 9z
+  uint8_t at = 0;     // its Grid cell, x + Gy + G²z (G = kGrid)
   bool operator==(const Part&) const = default;
 };
 
@@ -112,10 +116,12 @@ std::vector<Box36> blockBoxes(const Block& b);
 // kind is its index (-1 for none of them).
 inline constexpr std::array<std::array<int, 2>, 6> kSlopeKinds = {{{3, 0}, {1, 0}, {1, 1}, {1, 2}, {2, 0}, {2, 1}}};
 int slopeKind(const Part& p);
+// A slope's rise in Grid cells (low 1, medium 2, high 3, at most the Grid's count).
+int slopeRiseCells(const Part& p);
 
 // --- What the rays see of a cell ---
 //
-// A part as one byte: a box on the Grid, its span on each axis one of six
+// WebBXB's byte (its golden tests; a Grid of 3 only): a part: a box on the Grid, its span on each axis one of six
 // (lo, hi) pairs of thirds, x + 6y + 36z (0 the whole tile); or a slope,
 // kSlopeCodeBase + kind * 4 + facing (N 0, E 1, S 2, W 3). The rays take
 // every part as its box: steps and slopes whole over their span.
@@ -123,8 +129,15 @@ inline constexpr int kSlopeCodeBase = 216;
 int shapeCode(const Part& p);
 // The box the rays take for a code, in thirds: x0, x1, y0, y1, z0, z1.
 std::array<int, 6> codeBox(int code);
-// The Grid cells a part takes, as bits x + 3y + 9z: those its ray box covers.
-uint32_t partCells(const Part& p);
+// The box of Grid cells a part covers, any Grid: x0, x1, y0, y1, z0, z1;
+// steps and slopes whole over their span.
+std::array<int, 6> partGridBox(const Part& p);
+// The Grid cells a part takes, as bits cellAt(x, y, z): those its box covers.
+using GridCells = std::bitset<kMaxGridCells>;
+GridCells partCells(const Part& p);
+// The Grid cells a part fills: those whose centre is inside one of its
+// boxes (steps by the step, a slope under its plane). What the voxel AO reads.
+GridCells partSolidCells(const Part& p);
 
 // The vertical span a part or block fills, in 36ths from the cell's floor:
 // its boxes' bounds, or for a slope its plane's top.

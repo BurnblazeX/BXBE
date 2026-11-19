@@ -13,7 +13,7 @@
 namespace bxbe {
 namespace {
 
-constexpr size_t kLayerBytes = static_cast<size_t>(kTextureTexels) * kTextureTexels * 4;
+size_t layerBytes() { return static_cast<size_t>(kTextureTexels) * kTextureTexels * 4; }
 
 std::string utf8(const std::filesystem::path& p) {
   const std::u8string s = p.u8string();
@@ -76,7 +76,7 @@ uint16_t TerrainArt::layerFor(MaterialId id, int d) const {
 
 TerrainArt loadTerrainArt(const std::filesystem::path& dir) {
   TerrainArt art;
-  art.rgba.assign(kLayerBytes, 255);  // layer 0: white
+  art.rgba.assign(layerBytes(), 255);  // layer 0: white
   std::error_code ec;
   if (!std::filesystem::is_directory(dir, ec)) return art;
   // By material, its files by face: "" the sides, "_top", "_bottom". Sorted,

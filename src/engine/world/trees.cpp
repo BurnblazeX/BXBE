@@ -848,8 +848,9 @@ std::vector<LeafQuad> mergeLeafFaces(const std::vector<ShownLeaf>& cells, int ma
 }
 
 Model treeModel(const TreeSpecies& species, const std::string& name, const GrownTree& tree, int barkSize) {
-  constexpr int kScale = kModelUnits / (3 * kTreeCell);  // 24 a block from 12
-  constexpr int kCell = kTreeCell * kScale;             // units a BoxGrid cell
+  // Tree texels (kTreeCell a Grid cell) to model units (kModelUnits / kGrid a Grid cell).
+  const int kCell = kModelUnits / kGrid;  // units a Grid cell
+  const auto toUnits = [&](int v) { return static_cast<int>(std::lround(static_cast<double>(v) * kCell / kTreeCell)); };
   const TreeBoxes boxes = treeBoxes(tree);
   Model m;
   m.name = name;
@@ -865,7 +866,7 @@ Model treeModel(const TreeSpecies& species, const std::string& name, const Grown
   static constexpr int kFaceAxes[6][2] = {{2, 1}, {2, 1}, {0, 2}, {0, 2}, {0, 1}, {0, 1}};
   for (const TreeBox& b : wood) {
     ModelCube c;
-    for (int a = 0; a < 3; ++a) c.min[a] = b[a] * kScale, c.max[a] = b[a + 3] * kScale;
+    for (int a = 0; a < 3; ++a) c.min[a] = toUnits(b[a]), c.max[a] = toUnits(b[a + 3]);
     // The branch's axis: across only for a limb, a box longer along x or z
     // than both other ways; anything squat (the root flare, a joint) or tied
     // grows up, as the trunk does.

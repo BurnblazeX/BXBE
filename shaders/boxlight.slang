@@ -26,6 +26,7 @@
 //         out as lit; a its level) and a buffer (for the room meter). When the
 //         lights or the world change.
 
+#include "scale.slang"
 struct Params {
   int4 dims;   // the region in cells; w the top (local y over the highest solid cell)
   int4 size;   // the region in blocks; w how many surface cells
@@ -443,7 +444,7 @@ void roomMain(uint3 id: SV_DispatchThreadID) {
   const uint at = id.x * kRoomStride;
   if (int(at) >= params.size.w) return;
   const int3 c = cellAt(cells[at]);
-  const int3 b = int3(floor(cellWorld(c) / 1.5 + 0.5));
+  const int3 b = int3(floor(cellWorld(c) / kBlockMetres + 0.5));
   const int3 l = b - int3(params.room0.xyz);
   if (any(l.xz < 0) || any(l.xz >= int2(64, 64)) || b.y < int(params.room0.w) || b.y >= int(params.room1.x)) return;
   if (maskByteAt(64u * 32u * 64u + uint(l.x + 64 * l.z)) == 0u) return;

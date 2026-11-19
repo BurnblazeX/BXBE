@@ -1,4 +1,5 @@
 #pragma once
+#include "scale.slang"
 // --- Reading the box light (included by terrain.slang and sprite.slang) ---
 //
 // render/terrain.h has the layout: light cells, n a block, kept in bricks of

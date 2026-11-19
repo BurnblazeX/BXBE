@@ -9,9 +9,11 @@
 // both irradiance / pi, as three.js counts them, on the art's colour. With
 // the box light off, the sun is unshadowed and the sky open.
 //
-// The voxel AO (WebBXB core/voxelao.js): each face carries its four corners'
-// openness, and is blended between them at the texel - 24 a block - so the
-// shading falls in whole texels like everything else. The box light is read
+// The voxel AO, on the Grid (WebBXB core/voxelao.js did it a block at a
+// time): each face carries the openness of every Grid cell corner across it
+// (render/terrain_mesh.h FaceAO), and the texel blends the four of the Grid
+// square it's in, at its centre, so the shading falls in whole texels like
+// everything else. The box light is read
 // at the texel's centre too, filtered over the light cells round it.
 //
 // Three fragment entries: fsOpaque for opaque art, fsMain for cut-out art (a
@@ -37,6 +39,7 @@
 // was. Faces a lifted block hid (revealed, look bit 15) take the room's
 // ambient. Outside the building darkens.
 
+#include "scale.slang"
 #include "lightread.slang"
 #include "interiorcommon.slang"
 // The room meter (boxlight.slang roomEase): words 4-6 the room's mean light.
@@ -55,8 +58,6 @@ struct Params {
 [[vk::binding(3, 0)]] Texture2DArray<float4> art;
 
 static const float kPi = 3.14159265;
-static const float kTexels = 24.0;           // a block's texels
-static const float kTexelMetres = 1.5 / 24.0;
 static const float kAOMin = 0.45;            // the most enclosed corner
 static const float kAmbientDiffuse = 0.95;   // of three's ambient, what reaches the diffuse layer
 
@@ -67,6 +68,7 @@ struct VertexIn {
   [[vk::location(1)]] float2 ab : TEXCOORD0;
   [[vk::location(2)]] uint packed : TEXCOORD1;
   [[vk::location(3)]] uint look : TEXCOORD2;
+  [[vk::location(4)]] uint4 ao : TEXCOORD3;
 };
 
 struct VertexOut {
@@ -75,7 +77,14 @@ struct VertexOut {
   nointerpolation uint packed : TEXCOORD1;
   float3 world : TEXCOORD2;
   nointerpolation uint look : TEXCOORD3;
+  nointerpolation uint4 ao : TEXCOORD4;
 };
+
+// A Grid corner's openness, 0..1 (render/terrain_mesh.h aoCorner).
+float aoCorner(uint4 ao, int i, int j) {
+  const int k = i + (kGridCells + 1) * j;
+  return float((ao[k >> 4] >> uint(2 * (k & 15))) & 3u) / 3.0;
+}
 
 [shader("vertex")]
 VertexOut vsMain(VertexIn in) {
@@ -86,10 +95,10 @@ VertexOut vsMain(VertexIn in) {
   const float3 t1 = d < 2u ? float3(0, 1, 0) : float3(1, 0, 0);
   const float3 t2 = d < 4u ? float3(0, 0, 1) : float3(0, 1, 0);
   const float3 inward = in.pos - n * 0.02 + (t1 * (0.5 - in.ab.x) + t2 * (0.5 - in.ab.y)) * 0.02;
-  const int3 cell = int3(floor(inward / 1.5 + 0.5));
+  const int3 cell = int3(floor(inward / kBlockMetres + 0.5));
   // Lifted, it shrinks into the cell's centre, and at the end collapses.
   const float lifted = liftAt(cell, params.debug.yzw);
-  const float3 centre = float3(cell) * 1.5;
+  const float3 centre = float3(cell) * kBlockMetres;
   // A face a lifted block hid shows only while the block across it is lifted
   // (WebBXB occlusionRevealTSL); otherwise it collapses, drawing nothing.
   const bool hidden = (in.look & 0x8000u) != 0u && liftAt(cell + int3(n), params.debug.yzw) <= 0.0;
@@ -98,6 +107,7 @@ VertexOut vsMain(VertexIn in) {
   out.position = float4(dot(params.row0, p), dot(params.row1, p), dot(params.row2, p), dot(params.row3, p));
   out.ab = in.ab;
   out.packed = in.packed;
+  out.ao = in.ao;
   out.world = in.pos;
   out.look = in.look;
   return out;
@@ -124,7 +134,7 @@ float3 texelCentre(float3 p, float3 n) {
 // first row to the north (-z). t: the texel along the face's tangent axes
 // (terrain_mesh.h: x faces y then z, y faces x then z, z faces x then y).
 int2 artPixel(int2 t, uint d) {
-  const int last = int(kTexels) - 1;
+  const int last = kTexelCount - 1;
   switch (d) {
     case 0: return int2(last - t.y, last - t.x);  // +x
     case 1: return int2(t.y, last - t.x);         // -x
@@ -160,10 +170,12 @@ float4 shade(VertexOut in) {
   const int2 texel = int2(floor(clamp(in.ab, 0.0, 0.99999) * kTexels));
   const float4 albedo = (skip & kSkipArt) != 0 ? float4(0.8, 0.8, 0.8, 1.0)
                                                  : art.Load(int4(artPixel(texel, (in.look >> 12) & 7u), int(in.look & 0xFFFu), 0));
-  // The corners' openness, in thirds, and the blend at this texel's centre.
-  const float c00 = float((in.packed >> 24) & 3) / 3.0, c10 = float((in.packed >> 26) & 3) / 3.0;
-  const float c01 = float((in.packed >> 28) & 3) / 3.0, c11 = float((in.packed >> 30) & 3) / 3.0;
-  const float2 t = (float2(texel) + 0.5) / kTexels;
+  // The Grid square this texel's centre is in, its corners' openness, and the blend there.
+  const float2 q = (float2(texel) + 0.5) / kTexels * float(kGridCells);
+  const int2 sq = min(int2(floor(q)), int2(kGridCells - 1, kGridCells - 1));
+  const float2 t = q - float2(sq);
+  const float c00 = aoCorner(in.ao, sq.x, sq.y), c10 = aoCorner(in.ao, sq.x + 1, sq.y);
+  const float c01 = aoCorner(in.ao, sq.x, sq.y + 1), c11 = aoCorner(in.ao, sq.x + 1, sq.y + 1);
   const float open = lerp(lerp(c00, c10, t.x), lerp(c01, c11, t.x), t.y);
   const float ao = kAOMin + (1.0 - kAOMin) * open;
   const float contact = cards[0].x > 0.5 ? spriteContact(texelCentre(in.world, n)) : 1.0;  // under a sprite

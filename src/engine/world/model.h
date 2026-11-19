@@ -38,14 +38,13 @@
 #include <vector>
 
 #include "engine/vec.h"
+#include "engine/world/scale.h"
 #include "engine/world/lights.h"
 
 namespace bxbe {
 
 class World;
 
-inline constexpr int kModelUnits = 24;  // units (texels) a block
-inline constexpr double kModelTexelMetres = 1.5 / kModelUnits;
 
 // Face directions, in this order everywhere: +x, -x, +y, -y, +z, -z.
 inline constexpr std::array<std::array<int, 3>, 6> kFaceDirs{{{1, 0, 0}, {-1, 0, 0}, {0, 1, 0}, {0, -1, 0}, {0, 0, 1}, {0, 0, -1}}};
@@ -182,10 +181,12 @@ struct PlacedModel {
   std::vector<ModelLeaf> leaves;
   std::vector<std::array<int, 3>> leafCells;
 };
-inline constexpr int kModelCentre = 10;  // the middle Grid column, at the floor
-
-std::array<int, 3> standOrigin(const World& world, int x, int y, int z, int n = kModelCentre);
-std::array<int, 3> wallOrigin(int x, int y, int z, char wall, int n = kModelCentre);
+// Where a model sits when its row names no Grid cell: the middle column at
+// the floor (10 on a Grid of 3), or on an even Grid, which has none, -1: the
+// tile's centre.
+int modelCentre();
+std::array<int, 3> standOrigin(const World& world, int x, int y, int z, int n = modelCentre());
+std::array<int, 3> wallOrigin(int x, int y, int z, char wall, int n = modelCentre());
 PlacedModel placeModel(const Model& model, const std::array<int, 3>& origin, int yaw);
 
 // The world's model rows ([name, x, y, z, yaw], [name, x, y, z, 0, wall],

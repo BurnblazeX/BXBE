@@ -83,7 +83,7 @@ VertexOut vsMain(uint vertex: SV_VulkanVertexID, uint instance: SV_VulkanInstanc
   const float swell = 0.5 - 0.5 * cos(now * kSpeed - dot(a.xyz, float3(1.1, 1.7, 0.8)) * 2.0);
   const float scale = shown ? smokeGrowth(k, e.x) * life * (1.0 + kWave * swell) : 0.0;
   float3 n;
-  const float3 p = a.xyz + corner(vertex, n) * (kSmokeCube * scale);
+  const float3 p = a.xyz + corner(vertex, n) * (kGridMetres * scale);
   const float4 q = float4(p, 1.0);
   VertexOut out;
   out.position = float4(dot(params.row0, q), dot(params.row1, q), dot(params.row2, q), dot(params.row3, q));

@@ -23,7 +23,7 @@
 
 namespace bxbe {
 
-inline constexpr double kStepBlocks = 1.0 / 3 + 1e-6;
+inline double stepBlocks() { return 1.0 / kGrid + 1e-6; }  // a Grid cell
 
 // A slope part's surface at a point of its cell, as a fraction of the cell's height.
 double slopeLevel(const Part& part, double fx, double fz);

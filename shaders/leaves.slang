@@ -27,6 +27,7 @@
 // face turned from the sun still takes kSss of it). The sky and the lamps
 // light every face evenly.
 
+#include "scale.slang"
 #include "interiorcommon.slang"
 #include "windcommon.slang"
 
@@ -40,7 +41,6 @@ struct Params {
 [[vk::push_constant]] ConstantBuffer<Params> params;
 
 static const float kPi = 3.14159265;
-static const float kTexelMetres = 1.5 / 24.0;
 // The look (WebBXB DEFAULT_LEAVES).
 static const float kSway = 0.06, kSpeed = 1.6, kWaveLength = 6.0, kClump = 4.0;
 static const float kGradient = 0.35, kSss = 0.45, kMs = 0.8, kCutout = 0.65, kHideRadius = 2.5;

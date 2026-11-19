@@ -13,7 +13,7 @@ using namespace bxbe;
 
 namespace {
 
-constexpr double B = kBlockMetres;
+const double B = kBlockMetres;
 constexpr EntityId kP = 1, kQ = 2;
 
 Block grass() { return *blockFromRows(JsonValue::array({JsonValue::array({"grass"})})); }

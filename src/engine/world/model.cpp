@@ -503,25 +503,35 @@ const Model* ModelLibrary::find(std::string_view name) const {
 }
 
 namespace {
-// Grid cell n of a tile (0..26) as its column and level: x + 3 y + 9 z.
-std::array<int, 3> tileCellOf(int n) { return {n % 3, (n / 3) % 3, n / 9}; }
+// Grid cell n of a tile (x + Gy + G²z) as units from the tile's centre
+// along x and z, units up from its floor, and where it is in the tile (0..1
+// along x and z). n < 0 (modelCentre() on an even Grid) is the tile's centre.
+struct CellSpot {
+  int dx = 0, dz = 0, up = 0;
+  double fx = 0.5, fz = 0.5;
+};
+CellSpot cellSpot(int n) {
+  if (n < 0) return {};
+  const int cell = kModelUnits / kGrid;
+  const auto [gx, gy, gz] = atCell(n);
+  return {(2 * gx + 1) * cell / 2 - kModelUnits / 2, (2 * gz + 1) * cell / 2 - kModelUnits / 2, gy * cell,
+          (gx + 0.5) / kGrid, (gz + 0.5) / kGrid};
+}
 }  // namespace
 
+int modelCentre() { return kGrid % 2 ? cellAt(kGrid / 2, 0, kGrid / 2) : -1; }
+
 std::array<int, 3> standOrigin(const World& world, int x, int y, int z, int n) {
-  const auto [gx, gy, gz] = tileCellOf(n);
-  (void)gy;
+  const CellSpot c = cellSpot(n);
   const Block* block = world.block(x, y, z);
-  const double level = block ? y + surfaceOr(block, (gx + 0.5) / 3, (gz + 0.5) / 3)
-                             : surfaceLevel(world, x, y, z);
-  return {x * kModelUnits + (gx - 1) * 8, static_cast<int>(std::lround(level * kModelUnits)) - kModelUnits / 2,
-          z * kModelUnits + (gz - 1) * 8};
+  const double level = block ? y + surfaceOr(block, c.fx, c.fz) : surfaceLevel(world, x, y, z);
+  return {x * kModelUnits + c.dx, static_cast<int>(std::lround(level * kModelUnits)) - kModelUnits / 2, z * kModelUnits + c.dz};
 }
 
 std::array<int, 3> wallOrigin(int x, int y, int z, char wall, int n) {
   const bool alongZ = wall == 'E' || wall == 'W';  // the wall is east or west: n runs along z
-  const auto [gx, gy, gz] = tileCellOf(n);
-  return {x * kModelUnits + (alongZ ? 0 : (gx - 1) * 8), y * kModelUnits - kModelUnits / 2 + gy * 8,
-          z * kModelUnits + (alongZ ? (gz - 1) * 8 : 0)};
+  const CellSpot c = cellSpot(n);
+  return {x * kModelUnits + (alongZ ? 0 : c.dx), y * kModelUnits - kModelUnits / 2 + c.up, z * kModelUnits + (alongZ ? c.dz : 0)};
 }
 
 PlacedModel placeModel(const Model& model, const std::array<int, 3>& origin, int yaw) {
@@ -604,7 +614,7 @@ void ModelPlacements::rebuild(World& world, const ModelLibrary& library) {
       noteMissing(name);
       continue;
     }
-    const int n = r.size() >= 7 && r[6].isNumber() ? static_cast<int>(r[6].asNumber()) : kModelCentre;
+    const int n = r.size() >= 7 && r[6].isNumber() ? static_cast<int>(r[6].asNumber()) : modelCentre();
     std::optional<char> wall;
     if (r.size() >= 6 && r[5].isString() && !r[5].asString().empty() && kWallYaw.contains(r[5].asString()[0])) {
       wall = r[5].asString()[0];
@@ -625,7 +635,7 @@ void ModelPlacements::rebuild(World& world, const ModelLibrary& library) {
            (static_cast<int64_t>(gz) + (1 << 20));
   };
   // World texel t to its Grid cell: a block's centre at 24 x its index, 8 units a cell.
-  auto gridOf = [](int t) { return static_cast<int>(std::floor((t + kModelUnits / 2) / 8.0)); };
+  auto gridOf = [](int t) { return static_cast<int>(std::floor((t + kModelUnits / 2) / static_cast<double>(kModelUnits / kGrid))); };
   std::unordered_set<int64_t> taken;
   for (const PlacedModel& p : placed) {
     for (const ModelCube& c : p.cubes) {
@@ -643,11 +653,11 @@ void ModelPlacements::rebuild(World& world, const ModelLibrary& library) {
   for (const TreeRow& tr : trees) {
     const TreeSpecies& species = *findTreeSpecies(tr.tree.species);
     const Model& bark = library.trees().find("tree_" + tr.tree.species)->second;
-    const std::array<int, 3> origin = standOrigin(world, tr.block[0], tr.block[1], tr.block[2], kModelCentre);
+    const std::array<int, 3> origin = standOrigin(world, tr.block[0], tr.block[1], tr.block[2], cellAt(kGrid / 2, 0, kGrid / 2));  // a cell, so its leaves are on the Grid
     const int yaw = ((tr.yaw % 4) + 4) % 4;
     CubeTransform t = quarterTurn(1, yaw);
     for (int b = 0; b < 3; ++b) t.p[b] += origin[b];
-    constexpr int kCell = kModelUnits / 3;
+    const int kCell = kModelUnits / kGrid;
     auto ask = [&](const std::array<int, 3>& cell) {
       const std::array<int, 3> c{cell[0] * kCell, cell[1] * kCell + kCell / 2, cell[2] * kCell};
       const std::array<int, 3> w = transformBox({c, c}, t).min;
@@ -691,7 +701,7 @@ void ModelPlacements::rebuild(World& world, const ModelLibrary& library) {
     }
     PlacedModel p = placeModel(*model, origin, yaw);
     p.block = tr.block;
-    p.n = kModelCentre;
+    p.n = modelCentre();
     p.row = tr.row;
     addSolids(p);
     placed.push_back(std::move(p));
@@ -715,7 +725,7 @@ std::vector<Light> ModelPlacements::lights() const {
     Light l;
     l.at = sum * (kModelTexelMetres / count);
     l.colour = p.model->lightColour;
-    l.reachFeet = *p.model->lightTiles * kFeetPerTile;
+    l.reachFeet = *p.model->lightTiles * kBlockMetres / kMetresPerFoot;  // n tiles, in feet
     l.brightFeet = l.reachFeet / 2;
     l.tile = {p.block[0], p.block[1], p.block[2]};
     l.kind = p.name;
@@ -730,7 +740,7 @@ std::vector<ModelBox> ModelPlacements::boxes() const {
     for (const ModelCube& c : p.cubes) {
       if (!c.light) out.push_back({c.min, c.max});
     }
-    constexpr int kHalf = kModelUnits / 6;  // half a Grid cell
+    const int kHalf = kModelUnits / (2 * kGrid);  // half a Grid cell
     for (const auto& c : p.leafCells) {
       out.push_back({{c[0] - kHalf, c[1] - kHalf, c[2] - kHalf}, {c[0] + kHalf, c[1] + kHalf, c[2] + kHalf}, kLeafPass});
     }

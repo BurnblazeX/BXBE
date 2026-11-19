@@ -10,6 +10,7 @@
 // shadows too, without the voxel AO; a lightSource cube is drawn unlit. The
 // models shade each other and themselves through the box light's model cells.
 
+#include "scale.slang"
 #include "lightread.slang"
 #include "interiorcommon.slang"
 
@@ -28,7 +29,6 @@ struct Params {
 [[vk::binding(12, 0)]] Texture2DArray<float4> atlas;
 
 static const float kPi = 3.14159265;
-static const float kTexelMetres = 1.5 / 24.0;
 static const float kAmbientDiffuse = 0.95;
 
 #include "cardshadow.slang"

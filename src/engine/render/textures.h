@@ -24,13 +24,15 @@
 #include <cstdint>
 #include <filesystem>
 #include <string>
+
+#include "engine/world/scale.h"
 #include <vector>
 
 #include "engine/world/materials.h"
 
 namespace bxbe {
 
-inline constexpr int kTextureTexels = 24;
+inline const int& kTextureTexels = kModelUnits;  // the world scale's art (world/scale.h)
 inline constexpr const char* kMissingTexture = "missingTexture";  // its file's stem
 
 enum class Look : uint8_t { Opaque, Cutout, Translucent };

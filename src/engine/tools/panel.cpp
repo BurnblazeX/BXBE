@@ -224,7 +224,7 @@ void SidePanel::addCommands(Console& console) {
 }
 
 float materialSwatch() {
-  const float art = 24;  // kTextureTexels
+  const float art = static_cast<float>(kModelUnits);  // the art's texels a block
   return art * std::max(1.0f, std::round(kSwatch * ImGui::GetStyle().FontScaleDpi / art));
 }
 
