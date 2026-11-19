@@ -53,6 +53,7 @@
 #include <array>
 #include <map>
 #include <cstdint>
+#include <future>
 #include <optional>
 #include <string>
 #include <vector>
@@ -187,6 +188,15 @@ class TerrainPass {
   void freeMesh();
   void freeLight();
   bool buildLight();
+  // A build made the light's: uploaded, and walked. carry: a moved window, the
+  // old light's cells it shares copied across (recordCarry) and the rest
+  // walked over frames.
+  bool installLight(BoxLightBuild b, uint64_t revision, bool carry);
+  void recordCarry(VkCommandBuffer cmd);
+  void freeCarry();
+  // The window moved when the player nears its side: a build started off the
+  // main thread, or one finished taken up.
+  void moveWindow(uint64_t revision);
   void recordWalks(VkCommandBuffer cmd);
   void uploadArt();
   void uploadSprites();
@@ -321,6 +331,38 @@ class TerrainPass {
   const World* lightWorld_ = nullptr;
   uint64_t lightRevision_ = 0;
   std::vector<ModelBox> lightModels_;
+  // The window round the player (boxlight.h kBoxLightMaxBlocks) on a world
+  // wider than it: the block whole builds centre it on, the zone it's of, and
+  // a moved window's build off the main thread (of a copy of its blocks).
+  std::optional<std::array<int, 2>> lightCentre_;
+  uint64_t lightLoads_ = UINT64_MAX;
+  struct LightJob {
+    std::future<BoxLightBuild> result;
+    const World* world = nullptr;
+    uint64_t revision = 0, models = 0;
+    std::array<int, 2> centre{};
+  };
+  std::optional<LightJob> lightJob_;
+  // The old light while a moved window's takes over: its images and per-cell
+  // buffers, copied from in the first frame (recorded), freed after it.
+  struct LightCarry {
+    VkImage light = VK_NULL_HANDLE, tint = VK_NULL_HANDLE;
+    VmaAllocation lightMemory = VK_NULL_HANDLE, tintMemory = VK_NULL_HANDLE;
+    VkImageView lightView = VK_NULL_HANDLE, tintView = VK_NULL_HANDLE;
+    std::array<VkBuffer, 4> buffers{};  // sky, sun walked, lamp walked, carded
+    std::array<VmaAllocation, 4> memory{};
+    std::array<int, 3> atlas{1, 1, 1};
+    bool glassy = false, recorded = false;
+    BoxCarry carry;
+  };
+  std::optional<LightCarry> carry_;
+  bool rollSky_ = false;            // the roll walks the sky too (a moved window)
+  uint64_t windowMoves_ = 0;
+  double moveMs_ = 0;               // the last move's build, off the main thread
+  std::vector<uint32_t> zStarts_;   // boxZStarts: the card pass's cells by z
+  // The cells the last card pass may have left shaded (global light cells),
+  // gone over again with this frame's so a shadow that moved off clears.
+  std::optional<std::array<std::array<int, 3>, 2>> cardBox_;
   std::vector<std::pair<std::string, std::array<int, 2>>> atlasAt_;  // each model's texture in the atlas
   // The lights: their list (set 0 binding 9 of the draws, 13 of the walks),
   // their walk, and its texture and per-cell buffer (for the room meter).

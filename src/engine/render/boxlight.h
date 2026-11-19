@@ -45,6 +45,7 @@
 #include <array>
 #include <cstdint>
 #include <functional>
+#include <optional>
 #include <vector>
 
 #include "engine/vec.h"
@@ -59,9 +60,12 @@ struct TerrainArt;
 // Light cells along a block.
 inline constexpr int kLightCells = 6;
 // The lit region's x and z, in blocks: past it a face reads the sun and sky
-// unshadowed. A wider world is cut to this, centred, until the region
-// follows the player (World plan P2).
+// unshadowed. A wider world gets a window this wide round the player (the
+// view's focus), which moves when the player comes within kBoxLightEdge of a
+// side the world goes on past: built again off the main thread, the light of
+// the cells both windows hold carried across, the rest walked over frames.
 inline constexpr int kBoxLightMaxBlocks = 96;
+inline constexpr int kBoxLightEdge = 32;
 inline constexpr int kSkyRays = 13;
 inline constexpr double kSkyReachMetres = 32;  // WebBXB's 64 boxes
 inline constexpr uint32_t kNoBrick = 0xFFFFFFFF;
@@ -78,6 +82,9 @@ struct BoxRegion {
   int n = kLightCells;
   std::array<int, 3> lo{}, size{1, 1, 1}, box0{}, dims{};
   bool clipped = false;
+  // The whole world's blocks with the margin (x and z; y as lo, size): what a
+  // window cut from it can move over.
+  std::array<int, 3> spanLo{}, spanHi{};
   int blocks() const { return size[0] * size[1] * size[2]; }
   int cells() const { return dims[0] * dims[1] * dims[2]; }
   int words() const { return (n * n * n + 31) / 32; }  // u32s of a block's mask
@@ -85,7 +92,14 @@ struct BoxRegion {
   double offset() const { return n % 2 ? 0.0 : 0.5; }
   int block(int x, int y, int z) const { return (z * size[1] + y) * size[0] + x; }
 };
-BoxRegion boxLightRegion(const World& world, int n = kLightCells);
+// centre: the window's middle block (x, z) when the world is wider than
+// kBoxLightMaxBlocks; else the world's middle.
+BoxRegion boxLightRegion(const World& world, int n = kLightCells, const std::array<int, 2>* centre = nullptr);
+// The same world's region with its window centred on another block (kept inside the span).
+BoxRegion boxRegionAt(const BoxRegion& region, const std::array<int, 2>& centre);
+// Where the window goes when the focus (block x, z) is within kBoxLightEdge
+// of a side the world goes on past: centred on it. nullopt: it stays.
+std::optional<std::array<int, 2>> boxRegionMove(const BoxRegion& region, double focusX, double focusZ);
 
 // The bit of cell (i, j, k), each 0..n-1, in its block's mask.
 inline int cellBit(int n, int i, int j, int k) { return i + n * (j + n * k); }
@@ -205,6 +219,34 @@ struct BoxLightBuild {
 // cells round them walked too, so their faces have light.
 BoxLightBuild buildBoxLight(const World& world, int n = kLightCells, const TerrainArt* art = nullptr,
                             const std::vector<ModelBox>* models = nullptr);
+// The same, of a region already chosen (a moved window): the world need only
+// hold the blocks in it and a block round.
+BoxLightBuild buildBoxLight(const World& world, const BoxRegion& region, const TerrainArt* art = nullptr,
+                            const std::vector<ModelBox>* models = nullptr);
+
+// What carries from one build's light to the next's (a moved window): the
+// surface cells both hold, as runs of consecutive indices (from, to, count),
+// and the bricks of the blocks both hold (from, to). Same n.
+struct BoxCarry {
+  std::vector<std::array<uint32_t, 3>> runs;
+  std::vector<std::array<uint32_t, 2>> bricks;
+  uint32_t cells = 0;  // carried
+};
+BoxCarry boxCarry(const BoxRegion& from, const BoxCells& fromCells, const BoxBricks& fromBricks, const BoxRegion& to,
+                  const BoxCells& toCells, const BoxBricks& toBricks);
+
+// Where each local z's surface cells start in the list (dims[2] + 1 of them):
+// the cells of z0..z1 are zStarts[z0] .. zStarts[z1 + 1].
+std::vector<uint32_t> boxZStarts(const BoxRegion& region, const BoxCells& cells);
+
+// The cells (local, inclusive) a sprite's shadow card can shade: its card
+// (upright at the feet, facing the sun, as boxlight.slang cardShades has it,
+// the frame `framePixels` square at kSpritePixelsPerMetre, the feet on pixel
+// row feetRow) swept away from the sun down to the region's floor, a cell
+// more all round (cardMain looks at the neighbours), cut to the region.
+// false: it shades nothing (no sun, the sun overhead, off the region).
+bool cardShadowBox(const BoxRegion& region, const Vec3& feet, double feetRow, double framePixels, const Vec3& sunDir,
+                   std::array<int, 3>& lo, std::array<int, 3>& hi);
 // The build brought up to date after an edit: the blocks (world coordinates)
 // whose parts or model cubes changed are masked again, and the surface cells
 // found again in them and the blocks round them - the same as a whole build

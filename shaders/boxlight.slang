@@ -243,11 +243,13 @@ float3 walk(int3 c, float3 dir, float maxT) {
 [shader("compute")]
 [numthreads(64, 1, 1)]
 void skyMain(uint3 id: SV_DispatchThreadID) {
-  if (int(id.x) >= params.size.w) return;
-  const int3 c = cellAt(cells[id.x]);
+  // glass.w cells from glass.z: all of them, or a moved window's share (terrain.cpp, as the sun's).
+  if (int(id.x) >= params.glass.w) return;
+  const uint i = (uint(params.glass.z) + id.x) % uint(params.size.w);
+  const int3 c = cellAt(cells[i]);
   float sum = 0.0;
   for (int k = 0; k < kSkyRays; ++k) sum += dot(walk(c, kSkyDirs[k], params.sun.w), float3(1.0, 1.0, 1.0)) / 3.0;
-  sky[id.x] = sum / float(kSkyRays);
+  sky[i] = sum / float(kSkyRays);
 }
 
 [shader("compute")]
@@ -289,7 +291,7 @@ bool cardShades(float3 p) {
   if (flat < 1e-3) return false;  // straight overhead, a card has no shadow
   const float3 toward = float3(L.x, 0.0, L.z) / flat;
   const float3 right = float3(toward.z, 0.0, -toward.x);
-  const float frameSide = 32.0, size = frameSide / 16.0;  // a frame's pixels, and its metres at 16 a metre
+  const float frameSide = 32.0, size = frameSide / kPixelsPerMetre;  // a frame's pixels, and its metres
   const int count = int(cards[0].x);
   for (int i = 0; i < count; ++i) {
     const float3 feet = cards[1 + 2 * i].xyz;
@@ -312,6 +314,9 @@ void cardMain(uint3 id: SV_DispatchThreadID) {
   if (int(id.x) >= params.glass.w) return;  // glass.w cells from glass.z, as sunMain
   const uint i = (uint(params.glass.z) + id.x) % uint(params.size.w);
   const int3 c = cellAt(cells[i]);
+  // Only the cells the cards' shadows can reach (render/boxlight.h cardShadowBox,
+  // this frame's and the last pass's): room0.yzw to room1.xyz, local cells.
+  if (any(c < int3(params.room0.yzw)) || any(c > int3(params.room1.xyz))) return;
   const float3 p = cellWorld(c);
   const bool shaded = cardShades(p);
   const uint was = carded[i];

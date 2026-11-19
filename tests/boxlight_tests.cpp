@@ -2,6 +2,11 @@
 #include <doctest/doctest.h>
 
 #include <cmath>
+#include <map>
+#include <numbers>
+#include <optional>
+#include <set>
+#include <span>
 #include <string>
 
 #include "engine/render/boxlight.h"
@@ -431,4 +436,160 @@ TEST_CASE("an edit updates the box light to what a whole build gives") {
   // A block put past the region's edge needs the whole build.
   w.setBlock(r.lo[0] + r.size[0] + 3, 0, 0, Block(Part{materialId("marble")}));
   CHECK_FALSE(updateBoxLight(b, w, {{r.lo[0] + r.size[0] + 3, 0, 0}}, nullptr, &models));
+}
+
+namespace {
+
+// A flat strip of stone, x0..x1 by z0..z1, on y 0.
+World strip(int x0, int x1, int z0, int z1) {
+  World w;
+  for (int z = z0; z <= z1; ++z) {
+    for (int x = x0; x <= x1; ++x) w.setBlock(x, 0, z, Block(Part{materialId("stone")}));
+  }
+  return w;
+}
+
+}  // namespace
+
+TEST_CASE("a world wider than the box light gets a window round the player, moved as the player nears a side") {
+  const World w = strip(-100, 100, 0, 10);
+  const std::array<int, 2> middle{0, 5}, east{60, 5};
+  const BoxRegion r = boxLightRegion(w, kLightCells, &middle);
+  CHECK(r.clipped);
+  CHECK(r.size[0] == kBoxLightMaxBlocks);
+  CHECK(r.lo[0] == -47);
+  CHECK(r.spanLo[0] == -101);
+  CHECK(r.spanHi[0] == 101);
+  CHECK(r.size[2] == 13);  // z fits whole
+  // Kept inside the world: centred on x 60 it stops at the east side.
+  const BoxRegion e = boxLightRegion(w, kLightCells, &east);
+  CHECK(e.lo[0] == 101 - kBoxLightMaxBlocks + 1);
+  CHECK(boxRegionAt(r, east).lo == e.lo);
+  // In the middle it stays; near a side the world goes on past, it moves to the player.
+  CHECK_FALSE(boxRegionMove(r, 0, 5));
+  CHECK_FALSE(boxRegionMove(r, 48 - kBoxLightEdge, 5));
+  const auto moved = boxRegionMove(r, 48 - kBoxLightEdge + 1, 5);
+  REQUIRE(moved);
+  CHECK((*moved)[0] == 48 - kBoxLightEdge + 1);
+  // Against the world's side it can't move further.
+  CHECK_FALSE(boxRegionMove(e, 95, 5));
+  // A world that fits never moves.
+  const World small = strip(0, 20, 0, 20);
+  const BoxRegion s = boxLightRegion(small, kLightCells, &middle);
+  CHECK_FALSE(s.clipped);
+  CHECK_FALSE(boxRegionMove(s, 0, 0));
+}
+
+TEST_CASE("a moved window's build, from a copy of its chunks, carries the cells both windows hold") {
+  World w = strip(-100, 100, 0, 10);
+  for (int x = -90; x <= 90; x += 7) w.setBlock(x, 1, 4, Block(Part{materialId("stone")}));
+  const std::array<int, 2> a{0, 5}, b{30, 5};
+  const BoxLightBuild from = buildBoxLight(w, boxLightRegion(w, kLightCells, &a));
+  const BoxRegion next = boxRegionAt(from.region, b);
+  // What the move builds from: the window's chunks and a block round (TerrainPass::moveWindow).
+  World copy;
+  const int size = w.blocks().shape().size;
+  const int x0 = next.lo[0] - 1, x1 = next.lo[0] + next.size[0], z0 = next.lo[2] - 1, z1 = next.lo[2] + next.size[2];
+  std::vector<std::optional<Block>> palette;
+  w.blocks().forEachChunk([&](int cx, int cz, std::span<const uint16_t> cells, std::span<const Block> types) {
+    if ((cx + 1) * size - 1 < x0 || cx * size > x1 || (cz + 1) * size - 1 < z0 || cz * size > z1) return;
+    palette.assign(types.size(), std::nullopt);
+    for (size_t i = 1; i < types.size(); ++i) palette[i] = types[i];
+    copy.blocks().putChunk(cx, cz, cells, palette);
+  });
+  const BoxLightBuild to = buildBoxLight(copy, next);
+  const BoxLightBuild whole = buildBoxLight(w, next);
+  CHECK(to.cells.cells == whole.cells.cells);
+  CHECK(to.masks.solid == whole.masks.solid);
+  CHECK(to.bricks.of == whole.bricks.of);
+  // Every run maps a cell to the same world cell, and every shared cell is in one.
+  const BoxCarry carry = boxCarry(from.region, from.cells, from.bricks, to.region, to.cells, to.bricks);
+  const auto global = [](const BoxRegion& r, uint32_t v) {
+    const auto c = unpackCell(v);
+    return std::array<int, 3>{c[0] + r.box0[0], c[1] + r.box0[1], c[2] + r.box0[2]};
+  };
+  bool same = true;
+  uint32_t carried = 0;
+  for (const auto& [i, j, n] : carry.runs) {
+    for (uint32_t k = 0; k < n; ++k) same = same && global(from.region, from.cells.cells[i + k]) == global(to.region, to.cells.cells[j + k]);
+    carried += n;
+  }
+  CHECK(same);
+  std::set<std::array<int, 3>> old;
+  for (uint32_t v : from.cells.cells) old.insert(global(from.region, v));
+  uint32_t shared = 0;
+  for (uint32_t v : to.cells.cells) shared += old.contains(global(to.region, v));
+  CHECK(carried == shared);
+  CHECK(carry.cells == shared);
+  CHECK(shared > 0);
+  CHECK(shared < to.cells.cells.size());
+  // Bricks: of the same blocks.
+  std::map<uint32_t, std::array<int, 3>> brickBlock;
+  for (int z = 0; z < from.region.size[2]; ++z)
+    for (int y = 0; y < from.region.size[1]; ++y)
+      for (int x = 0; x < from.region.size[0]; ++x) {
+        const uint32_t k = from.bricks.of[from.region.block(x, y, z)];
+        if (k != kNoBrick) brickBlock[k] = {x + from.region.lo[0], y + from.region.lo[1], z + from.region.lo[2]};
+      }
+  bool bricksSame = !carry.bricks.empty();
+  for (const auto& [i, j] : carry.bricks) {
+    const auto& at = brickBlock[i];
+    bricksSame = bricksSame && to.bricks.of[to.region.block(at[0] - to.region.lo[0], at[1] - to.region.lo[1], at[2] - to.region.lo[2])] == j;
+  }
+  CHECK(bricksSame);
+  // The cells by z: each z's run holds that z only.
+  const auto starts = boxZStarts(to.region, to.cells);
+  REQUIRE(starts.size() == static_cast<size_t>(to.region.dims[2]) + 1);
+  bool rows = starts.back() == to.cells.cells.size();
+  for (int z = 0; z < to.region.dims[2]; ++z) {
+    for (uint32_t i = starts[z]; i < starts[z + 1]; ++i) rows = rows && static_cast<int>(unpackCell(to.cells.cells[i])[2]) == z;
+  }
+  CHECK(rows);
+}
+
+TEST_CASE("a card's shadow box holds every cell it shades, however low the sun") {
+  World w = strip(0, 24, 0, 24);
+  w.setBlock(12, 1, 18, Block(Part{materialId("stone")}));  // a step for the shadow to fall from
+  const BoxRegion r = boxLightRegion(w, kLightCells);
+  const Vec3 feet{12 * kBlockMetres, 0.5 * kBlockMetres, 12 * kBlockMetres};
+  const double feetRow = 31, frame = 32;
+  // boxlight.slang cardShades with the whole frame opaque.
+  const auto shades = [&](const Vec3& p, const Vec3& L) {
+    const double flat = std::hypot(L.x, L.z);
+    const Vec3 toward{L.x / flat, 0, L.z / flat}, right{toward.z, 0, -toward.x};
+    const double size = frame / kSpritePixelsPerMetre;
+    const double t = ((feet.x - p.x) * toward.x + (feet.z - p.z) * toward.z) / flat;
+    if (t <= 0) return false;
+    const double u = ((p.x - feet.x) * right.x + (p.z - feet.z) * right.z) / size + 0.5;
+    const double v = (p.y + L.y * t - feet.y) / size + (frame - feetRow) / frame;
+    return u >= 0 && u < 1 && v >= 0 && v < 1;
+  };
+  for (const double elevation : {80.0, 45.0, 20.0, 6.0, 2.0}) {
+    for (const double heading : {0.0, 0.7, 2.0, 3.9}) {
+      const double e = elevation * std::numbers::pi / 180;
+      const Vec3 L{std::cos(e) * std::cos(heading), std::sin(e), std::cos(e) * std::sin(heading)};
+      std::array<int, 3> lo{}, hi{};
+      REQUIRE(cardShadowBox(r, feet, feetRow, frame, L, lo, hi));
+      int outside = 0, inside = 0;
+      for (int z = 0; z < r.dims[2]; ++z)
+        for (int y = 0; y < r.dims[1]; ++y)
+          for (int x = 0; x < r.dims[0]; ++x) {
+            const double cell = r.cellMetres();
+            const Vec3 p{(x + r.box0[0] + r.offset()) * cell, (y + r.box0[1] + r.offset()) * cell,
+                         (z + r.box0[2] + r.offset()) * cell};
+            if (!shades(p, L)) continue;
+            const bool in = x >= lo[0] && x <= hi[0] && y >= lo[1] && y <= hi[1] && z >= lo[2] && z <= hi[2];
+            (in ? inside : outside)++;
+          }
+      CHECK_MESSAGE(outside == 0, "elevation ", elevation, " heading ", heading);
+      CHECK(inside > 0);
+      if (elevation >= 45) {  // a high sun's box is a small part of the region
+        CHECK((hi[0] - lo[0] + 1) * (hi[2] - lo[2] + 1) * 10 < r.dims[0] * r.dims[2]);
+      }
+    }
+  }
+  // No sun, or straight overhead: no shadow.
+  std::array<int, 3> lo{}, hi{};
+  CHECK_FALSE(cardShadowBox(r, feet, feetRow, frame, Vec3{0.3, -0.5, 0.2}, lo, hi));
+  CHECK_FALSE(cardShadowBox(r, feet, feetRow, frame, Vec3{0, 1, 0}, lo, hi));
 }

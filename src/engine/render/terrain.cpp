@@ -7,6 +7,9 @@
 #include <cmath>
 #include <cstring>
 #include <format>
+#include <span>
+#include <memory>
+#include <future>
 #include <numbers>
 #include <vector>
 
@@ -92,6 +95,14 @@ const double kSunStep = std::cos(0.01);
 // A turn's walks spread over this many frames, so no frame walks every cell.
 // A pass ends long before the sun turns another step (every ~5 s of a 48 minute day).
 constexpr uint32_t kRollFrames = 30;
+// A moved window's walks (the sky's too) spread over this many: its cells
+// carried across meanwhile, the new ones off the view's side.
+constexpr uint32_t kMoveRollFrames = 60;
+// A sprite frame's side in pixels (boxlight.slang cardShades).
+constexpr double kCardFramePixels = 32;
+// The per-cell buffers a moved window copies (recordCarry).
+constexpr VkBufferUsageFlags kCellBufferUsage =
+    VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
 constexpr uint32_t kWalkGroup = 64;  // the kernels' numthreads
 constexpr uint32_t kWalkBindings = 18;  // shaders/boxlight.slang's
 constexpr bool walkImage(uint32_t i) { return i == 3 || i == 6 || i == 12; }  // its storage images
@@ -109,7 +120,9 @@ bool makeLightImage(Gpu* gpu, VkExtent3D extent, VkImage* image, VmaAllocation* 
   ci.arrayLayers = 1;
   ci.samples = VK_SAMPLE_COUNT_1_BIT;
   ci.tiling = VK_IMAGE_TILING_OPTIMAL;
-  ci.usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+  // Copied from too: a moved window carries the cells it shares (TerrainPass::recordCarry).
+  ci.usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT |
+             VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
   VmaAllocationCreateInfo ai{};
   ai.usage = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE;
   if (vmaCreateImage(gpu->allocator, &ci, &ai, image, memory, nullptr) != VK_SUCCESS) {
@@ -484,7 +497,7 @@ bool TerrainPass::buildPipeline(const ShaderLibrary& shaders, const PipelineCach
     if (kind == Kind::Solid || kind == Kind::Blend) {
       vertexInput.vertexBindingDescriptionCount = 1;
       vertexInput.pVertexBindingDescriptions = &binding;
-      vertexInput.vertexAttributeDescriptionCount = 4;
+      vertexInput.vertexAttributeDescriptionCount = 5;
       vertexInput.pVertexAttributeDescriptions = attributes;
     }
     VkPipelineInputAssemblyStateCreateInfo assembly{VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO};
@@ -643,7 +656,16 @@ bool TerrainPass::resize(VkExtent2D extent, VkImageView scene) {
 void TerrainPass::update() {
   // New art (a reload): uploaded, and the mesh and light made again, since
   // the layers and looks (see-through faces, light through glass) may differ.
+  // The old light of a moved window, copied from last frame: done with.
+  if (carry_ && carry_->recorded) {
+    vkDeviceWaitIdle(gpu_->device);
+    freeCarry();
+  }
   if (artGeneration_ != uploadedArt_) {
+    if (lightJob_) {  // it reads the art; the next build is whole anyway
+      lightJob_->result.wait();
+      lightJob_.reset();
+    }
     vkDeviceWaitIdle(gpu_->device);
     uploadedArt_ = artGeneration_;
     uploadArt();
@@ -705,6 +727,7 @@ void TerrainPass::update() {
     }
     if (!buildLight()) freeMesh();  // no light to read: nothing drawn
   }
+  moveWindow(revision);
   if (interior_.liftableRevision != revealedFor_) buildRevealed();
   // The translucent faces again, farthest first, once the camera has turned.
   const Vec3& f = frame_.forward;
@@ -728,7 +751,9 @@ void TerrainPass::update() {
   // over frames, unless everything is walked anyway (a new or changed world).
   const Vec3& s = frame_.sunDir;
   const bool turned = s.x * walkedSun_.x + s.y * walkedSun_.y + s.z * walkedSun_.z < kSunStep;
-  if (walkSun_ || !lightReady_) {
+  if (carry_ && !carry_->recorded) {
+    // A moved window: its light carried across and walked over frames (recordWalks).
+  } else if (walkSun_ || !lightReady_) {
     walkedSun_ = s;
     walkSun_ = true;
     rolling_ = false;
@@ -817,10 +842,20 @@ void modelBlocksChanged(std::vector<ModelBox> before, std::vector<ModelBox> afte
 }  // namespace
 
 bool TerrainPass::buildLight() {
-  freeLight();
   if (!world_) {
+    freeLight();
+    freeCarry();
     lightBuilt_ = false;
     return true;
+  }
+  // A new zone: on a world wider than the window, the window round where the player is.
+  if (world_->loads() != lightLoads_ || lightWorld_ != world_) {
+    lightLoads_ = world_->loads();
+    lightCentre_.reset();
+    if (frame_.focus) {
+      lightCentre_ = std::array<int, 2>{static_cast<int>(std::lround(frame_.focus->x / kBlockMetres)),
+                                        static_cast<int>(std::lround(frame_.focus->z / kBlockMetres))};
+    }
   }
   // After an edit, the last build brought up to date; else built whole.
   const uint64_t revision = world_->blocks().revision();
@@ -834,7 +869,37 @@ bool TerrainPass::buildLight() {
     b = lightBuild_;
     updated = updateBoxLight(b, *world_, changed, art_, &modelBoxes_);
   }
-  if (!updated) b = buildBoxLight(*world_, kLightCells, art_, &modelBoxes_);
+  if (!updated) {
+    const auto t0 = std::chrono::steady_clock::now();
+    b = buildBoxLight(*world_, boxLightRegion(*world_, kLightCells, lightCentre_ ? &*lightCentre_ : nullptr), art_,
+                      &modelBoxes_);
+    b.ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+  }
+  return installLight(std::move(b), revision, false);
+}
+
+bool TerrainPass::installLight(BoxLightBuild b, uint64_t revision, bool carry) {
+  // A moved window: the old light kept to copy its shared cells from, with
+  // what maps them (its cells and bricks to the new build's).
+  freeCarry();
+  std::optional<LightCarry> keep;
+  if (carry && light_ && lightReady_ && lightBuilt_ && cellCount_ && brickCount_ == lightBuild_.bricks.count) {
+    LightCarry c;
+    c.light = light_, c.lightMemory = lightMemory_, c.lightView = lightView_;
+    c.tint = tint_, c.tintMemory = tintMemory_, c.tintView = tintView_;
+    c.buffers = {skyBuffer_, sunWalkedBuffer_, lampWalkedBuffer_, cardedBuffer_};
+    c.memory = {skyMemory_, sunWalkedMemory_, lampWalkedMemory_, cardedMemory_};
+    c.atlas = atlasBricks_;
+    c.glassy = glassy_;
+    c.carry = boxCarry(region_, lightBuild_.cells, lightBuild_.bricks, b.region, b.cells, b.bricks);
+    light_ = tint_ = VK_NULL_HANDLE;
+    lightMemory_ = tintMemory_ = VK_NULL_HANDLE;
+    lightView_ = tintView_ = VK_NULL_HANDLE;
+    skyBuffer_ = sunWalkedBuffer_ = lampWalkedBuffer_ = cardedBuffer_ = VK_NULL_HANDLE;
+    skyMemory_ = sunWalkedMemory_ = lampWalkedMemory_ = cardedMemory_ = VK_NULL_HANDLE;
+    keep = std::move(c);
+  }
+  freeLight();
   lightBuild_ = b;
   lightBuilt_ = true;
   lightFull_ = false;
@@ -862,9 +927,9 @@ bool TerrainPass::buildLight() {
     b.bricks.of.assign(b.bricks.of.size(), kNoBrick);
     b.bricks.count = 0;
   }
-  if (b.region.clipped) {
-    log::info("box light: the world is wider than {} x {} blocks; past them the sun goes unshadowed",
-              b.region.size[0], b.region.size[2]);
+  if (b.region.clipped && !keep) {
+    log::info("box light: the world is wider than {} x {} blocks: a window round the player", b.region.size[0],
+              b.region.size[2]);
   }
   const VkExtent3D extent{static_cast<uint32_t>(atlas[0] * side), static_cast<uint32_t>(atlas[1] * side),
                           static_cast<uint32_t>(atlas[2] * side)};
@@ -899,8 +964,7 @@ bool TerrainPass::buildLight() {
                   b.masks.solid.data(), &blockBuffer_, &blockMemory_) ||
       !makeBuffer(gpu_->allocator, cells * sizeof(uint32_t), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, cellData.data(),
                   &cellBuffer_, &cellMemory_) ||
-      !makeBuffer(gpu_->allocator, cells * sizeof(float), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, sky.data(), &skyBuffer_,
-                  &skyMemory_) ||
+      !makeBuffer(gpu_->allocator, cells * sizeof(float), kCellBufferUsage, sky.data(), &skyBuffer_, &skyMemory_) ||
       !makeBuffer(gpu_->allocator, b.bricks.of.size() * sizeof(uint32_t), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
                   b.bricks.of.data(), &brickBuffer_, &brickMemory_) ||
       !makeBuffer(gpu_->allocator, solidBits.size() * sizeof(uint32_t), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
@@ -918,13 +982,13 @@ bool TerrainPass::buildLight() {
   {
     VkBufferCreateInfo bi{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
     bi.size = cells * sizeof(uint32_t);
-    bi.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
+    bi.usage = kCellBufferUsage;
     VmaAllocationCreateInfo ai{};
     ai.usage = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE;
     if (vmaCreateBuffer(gpu_->allocator, &bi, &ai, &sunWalkedBuffer_, &sunWalkedMemory_, nullptr) != VK_SUCCESS ||
         vmaCreateBuffer(gpu_->allocator, &bi, &ai, &lampWalkedBuffer_, &lampWalkedMemory_, nullptr) != VK_SUCCESS ||
-        !makeBuffer(gpu_->allocator, cells * sizeof(uint32_t), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
-                    std::vector<uint32_t>(cells, 0).data(), &cardedBuffer_, &cardedMemory_)) {
+        !makeBuffer(gpu_->allocator, cells * sizeof(uint32_t), kCellBufferUsage, std::vector<uint32_t>(cells, 0).data(),
+                    &cardedBuffer_, &cardedMemory_)) {
       log::error("box light: can't allocate the sun's walks ({} cells)", cells);
       freeLight();
       return false;
@@ -1001,9 +1065,17 @@ bool TerrainPass::buildLight() {
   brickCount_ = b.bricks.count;
   top_ = b.cells.top;
   buildMs_ = b.ms;
-  walkSky_ = walkSun_ = true;
+  zStarts_ = boxZStarts(b.region, b.cells);
+  // A moved window: carried and walked over frames (recordWalks); else walked whole.
+  carry_ = std::move(keep);
+  if (carry_ && open) freeCarry();
+  walkSky_ = walkSun_ = !carry_;
+  rolling_ = rollSky_ = false;
   lightReady_ = false;
-  sunWalks_ = 0;
+  if (!carry_) {
+    sunWalks_ = 0;
+    cardBox_.reset();  // the cards' cells start unshaded
+  }
   // The lights' texture: full size when there are lights (and cells to light), a texel until then.
   if (!makeLampImage(!open && cellCount_ && lights_ && !lights_->empty()) && !makeLampImage(false)) {
     freeLight();
@@ -1013,6 +1085,149 @@ bool TerrainPass::buildLight() {
   lampGrowFailed_ = false;
   log::info("{}", boxLightStats());
   return true;
+}
+
+void TerrainPass::freeCarry() {
+  if (!carry_) return;
+  LightCarry& c = *carry_;
+  if (c.lightView) vkDestroyImageView(gpu_->device, c.lightView, nullptr);
+  if (c.light) vmaDestroyImage(gpu_->allocator, c.light, c.lightMemory);
+  if (c.tintView) vkDestroyImageView(gpu_->device, c.tintView, nullptr);
+  if (c.tint) vmaDestroyImage(gpu_->allocator, c.tint, c.tintMemory);
+  for (size_t i = 0; i < c.buffers.size(); ++i) {
+    if (c.buffers[i]) vmaDestroyBuffer(gpu_->allocator, c.buffers[i], c.memory[i]);
+  }
+  carry_.reset();
+}
+
+void TerrainPass::recordCarry(VkCommandBuffer cmd) {
+  const LightCarry& c = *carry_;
+  const VkImageSubresourceRange range{VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+  // The old light's last writes and reads done before it's copied from; the
+  // new images cleared (a cell not carried reads as none till it's walked).
+  std::vector<VkImageMemoryBarrier> bars;
+  const auto bar = [&](VkImage image, VkImageLayout from, VkAccessFlags src, VkAccessFlags dst) {
+    VkImageMemoryBarrier b{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
+    b.oldLayout = from;
+    b.newLayout = VK_IMAGE_LAYOUT_GENERAL;
+    b.srcAccessMask = src;
+    b.dstAccessMask = dst;
+    b.srcQueueFamilyIndex = b.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    b.image = image;
+    b.subresourceRange = range;
+    bars.push_back(b);
+  };
+  bar(c.light, VK_IMAGE_LAYOUT_GENERAL, VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT);
+  bar(c.tint, VK_IMAGE_LAYOUT_GENERAL, VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT);
+  bar(light_, VK_IMAGE_LAYOUT_UNDEFINED, 0, VK_ACCESS_TRANSFER_WRITE_BIT);
+  bar(tint_, VK_IMAGE_LAYOUT_UNDEFINED, 0, VK_ACCESS_TRANSFER_WRITE_BIT);
+  VkMemoryBarrier cellsIn{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+  cellsIn.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+  cellsIn.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
+  vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
+                       VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 1, &cellsIn, 0, nullptr, static_cast<uint32_t>(bars.size()),
+                       bars.data());
+  const VkClearColorValue zero{};
+  vkCmdClearColorImage(cmd, light_, VK_IMAGE_LAYOUT_GENERAL, &zero, 1, &range);
+  vkCmdClearColorImage(cmd, tint_, VK_IMAGE_LAYOUT_GENERAL, &zero, 1, &range);
+  // The new walks' buffers start at nothing (sky and carded are made zeroed).
+  vkCmdFillBuffer(cmd, sunWalkedBuffer_, 0, VK_WHOLE_SIZE, 0);
+  vkCmdFillBuffer(cmd, lampWalkedBuffer_, 0, VK_WHOLE_SIZE, 0);
+  VkMemoryBarrier cleared{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+  cleared.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+  cleared.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+  vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 1, &cleared, 0, nullptr, 0,
+                       nullptr);
+  // Each shared block's brick, border and all (its neighbours are the same blocks).
+  const int side = region_.n + 2;
+  const auto origin = [&](uint32_t brick, const std::array<int, 3>& atlas) {
+    const uint32_t X = static_cast<uint32_t>(atlas[0]), Y = static_cast<uint32_t>(atlas[1]);
+    return VkOffset3D{static_cast<int32_t>(brick % X) * side, static_cast<int32_t>((brick / X) % Y) * side,
+                      static_cast<int32_t>(brick / (X * Y)) * side};
+  };
+  std::vector<VkImageCopy> copies;
+  copies.reserve(c.carry.bricks.size());
+  for (const auto& [from, to] : c.carry.bricks) {
+    VkImageCopy k{};
+    k.srcSubresource = k.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+    k.srcOffset = origin(from, c.atlas);
+    k.dstOffset = origin(to, atlasBricks_);
+    k.extent = {static_cast<uint32_t>(side), static_cast<uint32_t>(side), static_cast<uint32_t>(side)};
+    copies.push_back(k);
+  }
+  if (!copies.empty()) {
+    vkCmdCopyImage(cmd, c.light, VK_IMAGE_LAYOUT_GENERAL, light_, VK_IMAGE_LAYOUT_GENERAL,
+                   static_cast<uint32_t>(copies.size()), copies.data());
+    if (c.glassy && glassy_) {  // both full size: the sun's colour through glass
+      vkCmdCopyImage(cmd, c.tint, VK_IMAGE_LAYOUT_GENERAL, tint_, VK_IMAGE_LAYOUT_GENERAL,
+                     static_cast<uint32_t>(copies.size()), copies.data());
+    }
+  }
+  // The shared surface cells' walks: the sky, the sun, the lights, the cards' shade.
+  std::vector<VkBufferCopy> runs;
+  runs.reserve(c.carry.runs.size());
+  for (const auto& [from, to, count] : c.carry.runs) runs.push_back({from * 4ull, to * 4ull, count * 4ull});
+  if (!runs.empty()) {
+    const VkBuffer into[4] = {skyBuffer_, sunWalkedBuffer_, lampWalkedBuffer_, cardedBuffer_};
+    for (size_t i = 0; i < 4; ++i) {
+      vkCmdCopyBuffer(cmd, c.buffers[i], into[i], static_cast<uint32_t>(runs.size()), runs.data());
+    }
+  }
+  VkMemoryBarrier done{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+  done.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+  done.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
+  vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                       VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, 0, 1, &done, 0,
+                       nullptr, 0, nullptr);
+}
+
+void TerrainPass::moveWindow(uint64_t revision) {
+  // A build finished: taken up if the world, its blocks and models are still
+  // what it was of (else dropped; the next frame starts another).
+  if (lightJob_ && lightJob_->result.wait_for(std::chrono::seconds(0)) == std::future_status::ready) {
+    BoxLightBuild b = lightJob_->result.get();
+    const LightJob& job = *lightJob_;
+    const bool fresh = lightBuilt_ && light_ && world_ == job.world && lightWorld_ == world_ &&
+                       revision == job.revision && lightRevision_ == job.revision && modelsBuilt_ == job.models;
+    const std::array<int, 2> centre = job.centre;
+    lightJob_.reset();
+    if (fresh) {
+      vkDeviceWaitIdle(gpu_->device);  // the descriptors are written again
+      lightCentre_ = centre;
+      ++windowMoves_;
+      moveMs_ = b.ms;
+      if (!installLight(std::move(b), revision, true)) freeMesh();
+    }
+    return;
+  }
+  if (lightJob_ || !lightBuilt_ || !light_ || !frame_.focus || !region_.clipped || lightWorld_ != world_ ||
+      lightRevision_ != revision || modelsBuilt_ != (models_ ? models_->revision : 0)) {
+    return;
+  }
+  const auto centre = boxRegionMove(region_, frame_.focus->x / kBlockMetres, frame_.focus->z / kBlockMetres);
+  if (!centre) return;
+  const BoxRegion next = boxRegionAt(region_, *centre);
+  // The build reads a copy of the window's chunks (and a block round), so the
+  // world can change meanwhile; whole chunks, as they're stored.
+  auto blocks = std::make_shared<World>();
+  const int size = world_->blocks().shape().size;
+  const int x0 = next.lo[0] - 1, x1 = next.lo[0] + next.size[0], z0 = next.lo[2] - 1, z1 = next.lo[2] + next.size[2];
+  std::vector<std::optional<Block>> palette;
+  world_->blocks().forEachChunk([&](int cx, int cz, std::span<const uint16_t> cells, std::span<const Block> types) {
+    if ((cx + 1) * size - 1 < x0 || cx * size > x1 || (cz + 1) * size - 1 < z0 || cz * size > z1) return;
+    palette.assign(types.size(), std::nullopt);
+    for (size_t i = 1; i < types.size(); ++i) palette[i] = types[i];
+    blocks->blocks().putChunk(cx, cz, cells, palette);
+  });
+  LightJob job;
+  job.world = world_;
+  job.revision = revision;
+  job.models = modelsBuilt_;
+  job.centre = *centre;
+  job.result = std::async(std::launch::async, [blocks, next, art = art_, models = modelBoxes_]() {
+    return buildBoxLight(*blocks, next, art, &models);
+  });
+  lightJob_ = std::move(job);
 }
 
 void TerrainPass::recordWalks(VkCommandBuffer cmd) {
@@ -1031,6 +1246,16 @@ void TerrainPass::recordWalks(VkCommandBuffer cmd) {
     }
     vkCmdPipelineBarrier(cmd, srcStage, dstStage, 0, 0, nullptr, 0, nullptr, 2, b);
   };
+  // A moved window: the old light's shared cells copied across, the light
+  // ready at once, and every cell walked again (sky and sun) over frames.
+  if (carry_ && !carry_->recorded) {
+    recordCarry(cmd);
+    carry_->recorded = true;
+    lightReady_ = true;
+    rolling_ = rollSky_ = true;
+    rollCursor_ = 0;
+    walkedSun_ = frame_.sunDir;
+  }
   const WalkPush push = walkPushFor(region_, top_, cellCount_, walkedSun_, atlasBricks_, glassy_, walkTints_, smokeCount_);
   const uint32_t groups = (cellCount_ + kWalkGroup - 1) / kWalkGroup;
   constexpr VkPipelineStageFlags kReaders = VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT;
@@ -1073,12 +1298,17 @@ void TerrainPass::recordWalks(VkCommandBuffer cmd) {
   // A turning sun's share of the cells: walked and laid with this frame's sun.
   rollCount_ = 0;
   if (rolling_ && !walkSun_ && cellCount_) {
+    const uint32_t frames = rollSky_ ? kMoveRollFrames : kRollFrames;
     const uint32_t n = std::min(cellCount_ - std::min(rollCursor_, cellCount_),
-                                std::max(kWalkGroup, (cellCount_ + kRollFrames - 1) / kRollFrames));
+                                std::max(kWalkGroup, (cellCount_ + frames - 1) / frames));
     WalkPush p = walkPushFor(region_, top_, cellCount_, frame_.sunDir, atlasBricks_, glassy_, walkTints_, smokeCount_);
     p.glass[2] = static_cast<int32_t>(rollCursor_);
     p.glass[3] = static_cast<int32_t>(n);
     vkCmdPushConstants(cmd, walkLayout_, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(p), &p);
+    if (rollSky_) {  // a moved window: the sky's walks too, before compose reads them
+      vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, skyPipeline_);
+      vkCmdDispatch(cmd, (n + kWalkGroup - 1) / kWalkGroup, 1, 1);
+    }
     vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, sunPipeline_);
     vkCmdDispatch(cmd, (n + kWalkGroup - 1) / kWalkGroup, 1, 1);
     VkMemoryBarrier mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
@@ -1091,7 +1321,7 @@ void TerrainPass::recordWalks(VkCommandBuffer cmd) {
     rollFrom_ = rollCursor_;
     rollCount_ = n;
     rollCursor_ += n;
-    if (rollCursor_ >= cellCount_) rolling_ = false;
+    if (rollCursor_ >= cellCount_) rolling_ = rollSky_ = false;
     vkCmdPushConstants(cmd, walkLayout_, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(push), &push);
   }
   // All of it after a walk; only the smoke growing, this frame's share of a tick's worth.
@@ -1626,7 +1856,12 @@ std::string TerrainPass::boxLightStats() const {
       cardPasses_, cardCells_, leafFacesLit_,
       glassy_ ? ", glass tints the sun" : "",
       lampCount_ ? std::format(", {} light{}", lampCount_, lampCount_ == 1 ? "" : "s") : "",
-      region_.clipped ? " (the world is wider: cut to the middle)" : "");
+      region_.clipped ? std::format("; the world is wider: a window of blocks x {}..{}, z {}..{}, moved {} times{}",
+                                    region_.lo[0], region_.lo[0] + region_.size[0] - 1, region_.lo[2],
+                                    region_.lo[2] + region_.size[2] - 1, windowMoves_,
+                                    windowMoves_ ? std::format(" (the last built in {:.0f} ms, off the main thread)", moveMs_)
+                                                 : std::string{})
+                      : std::string{});
 }
 
 void TerrainPass::record(VkCommandBuffer cmd, VkExtent2D extent) {
@@ -1752,18 +1987,68 @@ void TerrainPass::record(VkCommandBuffer cmd, VkExtent2D extent) {
     if (cardsDirty_ || cards != lastCards_) cardsMovedAt_ = now;
     // Every cell while they move and for the fade after (the shadows easing).
     const bool cardsAll = cardsDirty_ || cards != lastCards_ || now - cardsMovedAt_ <= kCardFade + 0.05;
+    // Only the cells the shadows can reach: each card swept away from the sun
+    // to the floor (boxlight.h cardShadowBox), however long the shadow, with
+    // the last pass's box so a shadow moved off its cells clears. Global light
+    // cells, so a moved window keeps it.
+    using CellBox = std::array<std::array<int, 3>, 2>;
+    std::optional<CellBox> shadows;
+    const auto grow = [](std::optional<CellBox>& box, const std::array<int, 3>& lo, const std::array<int, 3>& hi) {
+      if (!box) {
+        box = CellBox{lo, hi};
+        return;
+      }
+      for (int a = 0; a < 3; ++a) (*box)[0][a] = std::min((*box)[0][a], lo[a]), (*box)[1][a] = std::max((*box)[1][a], hi[a]);
+    };
+    if (light_) {
+      for (size_t i = 0; i < count; ++i) {
+        std::array<int, 3> lo{}, hi{};
+        if (!cardShadowBox(region_, frame_.sprites[i].feet, spriteFeetRow_, kCardFramePixels, frame_.sunDir, lo, hi)) continue;
+        for (int a = 0; a < 3; ++a) lo[a] += region_.box0[a], hi[a] += region_.box0[a];
+        grow(shadows, lo, hi);
+      }
+    }
+    std::optional<CellBox> box = shadows;
+    if (cardBox_) grow(box, (*cardBox_)[0], (*cardBox_)[1]);
     if (cardPipeline_ && light_ && lightReady_ && cellCount_ && (cardsAll || rollCount_)) {
-      VkMemoryBarrier mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
-      mb.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
-      mb.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
-      vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-                           VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &mb, 0, nullptr, 0, nullptr);
-      WalkPush push = walkPushFor(region_, top_, cellCount_, frame_.sunDir, atlasBricks_, glassy_, walkTints_, smokeCount_);
-      const uint32_t n = cardsAll ? cellCount_ : rollCount_;
-      ++cardPasses_;
-      cardCells_ += n;
-      push.glass[2] = static_cast<int32_t>(cardsAll ? 0 : rollFrom_);
-      push.glass[3] = static_cast<int32_t>(n);
+      // The box's z rows are one run of the cells (they ascend by z): that run,
+      // or its share of a rolled slice; the shader skips the rest of the box's outside.
+      std::array<int, 3> lo{}, hi{};
+      uint32_t from = 0, n = 0;
+      if (box) {
+        bool any = true;
+        for (int a = 0; a < 3; ++a) {
+          lo[a] = std::max(0, (*box)[0][a] - region_.box0[a]);
+          hi[a] = std::min(region_.dims[a] - 1, (*box)[1][a] - region_.box0[a]);
+          any = any && lo[a] <= hi[a];
+        }
+        if (any && zStarts_.size() == static_cast<size_t>(region_.dims[2]) + 1) {
+          from = zStarts_[lo[2]];
+          uint32_t to = zStarts_[hi[2] + 1];
+          if (!cardsAll) from = std::max(from, rollFrom_), to = std::min(to, rollFrom_ + rollCount_);
+          n = to > from ? to - from : 0;
+        }
+      }
+      // The cells left shaded: this pass's box when it went over all of the
+      // last one's, else (a rolled slice) both.
+      cardBox_ = cardsAll ? shadows : box;
+      lastCards_ = cards;
+      cardsDirty_ = false;
+      if (n) {
+        VkMemoryBarrier mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+        mb.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+        mb.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
+        vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                             VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &mb, 0, nullptr, 0, nullptr);
+        WalkPush push = walkPushFor(region_, top_, cellCount_, frame_.sunDir, atlasBricks_, glassy_, walkTints_, smokeCount_);
+        ++cardPasses_;
+        cardCells_ += n;
+        push.glass[2] = static_cast<int32_t>(from);
+        push.glass[3] = static_cast<int32_t>(n);
+        for (int a = 0; a < 3; ++a) {
+          push.room0[1 + a] = static_cast<float>(lo[a]);
+          push.room1[a] = static_cast<float>(hi[a]);
+      }
       // The fade's share this frame (cardMain; room0 isn't read there otherwise). A
       // rolled slice (the sun's walks laid again) shades at once.
       push.room0[0] = cardsAll ? static_cast<float>(std::clamp(now - cardPassAt_, 0.0, kCardFade / 2) / kCardFade) : 1.0f;
@@ -1777,8 +2062,7 @@ void TerrainPass::record(VkCommandBuffer cmd, VkExtent2D extent) {
       mb.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
       vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, 0, 1, &mb, 0,
                            nullptr, 0, nullptr);
-      lastCards_ = cards;
-      cardsDirty_ = false;
+      }
     }
   }
   VkClearValue clears[2]{};
@@ -2009,6 +2293,11 @@ void TerrainPass::freeLight() {
 
 void TerrainPass::destroy() {
   if (!gpu_) return;
+  if (lightJob_) {
+    lightJob_->result.wait();
+    lightJob_.reset();
+  }
+  freeCarry();
   VkDevice dev = gpu_->device;
   freeTarget();
   freeMesh();

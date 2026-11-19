@@ -172,7 +172,9 @@ float4 shade(VertexOut in) {
                                                  : art.Load(int4(artPixel(texel, (in.look >> 12) & 7u), int(in.look & 0xFFFu), 0));
   // The Grid square this texel's centre is in, its corners' openness, and the blend there.
   const float2 q = (float2(texel) + 0.5) / kTexels * float(kGridCells);
-  const int2 sq = min(int2(floor(q)), int2(kGridCells - 1, kGridCells - 1));
+  // Per component: a vector of spec constants would be an invalid OpConstantComposite.
+  const int top = kGridCells - 1;
+  const int2 sq = int2(min(int(floor(q.x)), top), min(int(floor(q.y)), top));
   const float2 t = q - float2(sq);
   const float c00 = aoCorner(in.ao, sq.x, sq.y), c10 = aoCorner(in.ao, sq.x + 1, sq.y);
   const float c01 = aoCorner(in.ao, sq.x, sq.y + 1), c11 = aoCorner(in.ao, sq.x + 1, sq.y + 1);

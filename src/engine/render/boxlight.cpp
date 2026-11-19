@@ -82,7 +82,49 @@ Vec3 skyDir(int k) {
   return {std::cos(e) * std::cos(a), std::sin(e), std::cos(e) * std::sin(a)};
 }
 
-BoxRegion boxLightRegion(const World& world, int n) {
+namespace {
+
+// The window's lo along an axis: centred on c (or the span's middle), kept in the span.
+int windowLo(int a, int b, int count, const int* c) {
+  const int lo = c ? *c - (count - 1) / 2 : jsRound((a + b) / 2.0 - (count - 1) / 2.0);
+  return c ? std::clamp(lo, a, b - count + 1) : lo;
+}
+
+void finishRegion(BoxRegion& r) {
+  for (int a = 0; a < 3; ++a) {
+    r.box0[a] = r.n * r.lo[a] - r.n / 2;
+    r.dims[a] = r.size[a] * r.n;
+  }
+  r.clipped = r.size[0] < r.spanHi[0] - r.spanLo[0] + 1 || r.size[2] < r.spanHi[2] - r.spanLo[2] + 1;
+}
+
+}  // namespace
+
+BoxRegion boxRegionAt(const BoxRegion& region, const std::array<int, 2>& centre) {
+  BoxRegion r = region;
+  r.lo[0] = windowLo(r.spanLo[0], r.spanHi[0], r.size[0], &centre[0]);
+  r.lo[2] = windowLo(r.spanLo[2], r.spanHi[2], r.size[2], &centre[1]);
+  finishRegion(r);
+  return r;
+}
+
+std::optional<std::array<int, 2>> boxRegionMove(const BoxRegion& region, double focusX, double focusZ) {
+  if (!region.clipped) return std::nullopt;
+  const double f[2] = {focusX, focusZ};
+  bool move = false;
+  for (int k = 0; k < 2; ++k) {
+    const int a = k * 2;
+    const int lo = region.lo[a], hi = region.lo[a] + region.size[a] - 1;
+    if ((f[k] - lo < kBoxLightEdge && lo > region.spanLo[a]) || (hi - f[k] < kBoxLightEdge && hi < region.spanHi[a])) move = true;
+  }
+  if (!move) return std::nullopt;
+  const std::array<int, 2> centre{jsRound(focusX), jsRound(focusZ)};
+  const BoxRegion next = boxRegionAt(region, centre);
+  if (next.lo == region.lo) return std::nullopt;  // against the span's sides already
+  return centre;
+}
+
+BoxRegion boxLightRegion(const World& world, int n, const std::array<int, 2>* centre) {
   int x0 = std::numeric_limits<int>::max(), z0 = x0, y0 = x0;
   int x1 = std::numeric_limits<int>::min(), z1 = x1, y1 = x1;
   world.blocks().forEachBlock([&](int x, int y, int z, const Block&) {
@@ -93,23 +135,18 @@ BoxRegion boxLightRegion(const World& world, int n) {
   if (x0 > x1) x0 = z0 = x1 = z1 = 0;
   if (y0 > y1) y0 = y1 = 0;
   const int ly = std::max(kYMin, y0 - 1), hy = std::min(kYMax + 1, y1 + 1);
-  // Wider than the most: centred on the world.
-  const auto fit = [](int a, int b, int* lo, int* count) {
-    a -= 1, b += 1;
-    *count = std::min(b - a + 1, kBoxLightMaxBlocks);
-    *lo = jsRound((a + b) / 2.0 - (*count - 1) / 2.0);
-  };
+  // Wider than the most: a window, round the centre given, else the world's middle.
   BoxRegion r;
   r.n = n;
-  fit(x0, x1, &r.lo[0], &r.size[0]);
-  fit(z0, z1, &r.lo[2], &r.size[2]);
+  r.spanLo = {x0 - 1, ly, z0 - 1};
+  r.spanHi = {x1 + 1, hy, z1 + 1};
+  for (int a : {0, 2}) {
+    r.size[a] = std::min(r.spanHi[a] - r.spanLo[a] + 1, kBoxLightMaxBlocks);
+    r.lo[a] = windowLo(r.spanLo[a], r.spanHi[a], r.size[a], centre ? &(*centre)[a / 2] : nullptr);
+  }
   r.lo[1] = ly;
   r.size[1] = hy - ly + 1;
-  for (int a = 0; a < 3; ++a) {
-    r.box0[a] = n * r.lo[a] - n / 2;
-    r.dims[a] = r.size[a] * n;
-  }
-  r.clipped = r.size[0] < x1 - x0 + 3 || r.size[2] < z1 - z0 + 3;
+  finishRegion(r);
   return r;
 }
 
@@ -677,8 +714,16 @@ bool updateBoxLight(BoxLightBuild& b, const World& world, const std::vector<std:
 
 BoxLightBuild buildBoxLight(const World& world, int n, const TerrainArt* art, const std::vector<ModelBox>* models) {
   const auto t0 = std::chrono::steady_clock::now();
+  BoxLightBuild b = buildBoxLight(world, boxLightRegion(world, n), art, models);
+  b.ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+  return b;
+}
+
+BoxLightBuild buildBoxLight(const World& world, const BoxRegion& region, const TerrainArt* art,
+                            const std::vector<ModelBox>* models) {
+  const auto t0 = std::chrono::steady_clock::now();
   BoxLightBuild b;
-  b.region = boxLightRegion(world, n);
+  b.region = region;
   b.masks = buildBoxMasks(b.region, world, art);
   // The cells a model's faces read: those round each cube, a cell out.
   if (models) {
@@ -689,6 +734,99 @@ BoxLightBuild buildBoxLight(const World& world, int n, const TerrainArt* art, co
   b.bricks = buildBoxBricks(b.region, b.cells);
   b.ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
   return b;
+}
+
+BoxCarry boxCarry(const BoxRegion& from, const BoxCells& fromCells, const BoxBricks& fromBricks, const BoxRegion& to,
+                  const BoxCells& toCells, const BoxBricks& toBricks) {
+  BoxCarry out;
+  if (from.n != to.n) return out;
+  // Both lists ascend by (z, y, x) local, and a shift keeps that order: one
+  // merge in world cells (local + box0).
+  const auto global = [](const BoxRegion& r, uint32_t v) {
+    const auto c = unpackCell(v);
+    return std::array<int, 3>{c[2] + r.box0[2], c[1] + r.box0[1], c[0] + r.box0[0]};  // z, y, x: the order
+  };
+  size_t i = 0, j = 0;
+  const size_t ni = fromCells.cells.size(), nj = toCells.cells.size();
+  while (i < ni && j < nj) {
+    const auto a = global(from, fromCells.cells[i]), b = global(to, toCells.cells[j]);
+    if (a < b) {
+      ++i;
+    } else if (b < a) {
+      ++j;
+    } else {
+      auto& runs = out.runs;
+      if (!runs.empty() && runs.back()[0] + runs.back()[2] == i && runs.back()[1] + runs.back()[2] == j) {
+        ++runs.back()[2];
+      } else {
+        runs.push_back({static_cast<uint32_t>(i), static_cast<uint32_t>(j), 1});
+      }
+      ++out.cells;
+      ++i, ++j;
+    }
+  }
+  // The blocks both hold, with a brick in each.
+  int lo[3], hi[3];
+  for (int a = 0; a < 3; ++a) {
+    lo[a] = std::max(from.lo[a], to.lo[a]);
+    hi[a] = std::min(from.lo[a] + from.size[a], to.lo[a] + to.size[a]) - 1;
+    if (lo[a] > hi[a]) return out;
+  }
+  for (int z = lo[2]; z <= hi[2]; ++z) {
+    for (int y = lo[1]; y <= hi[1]; ++y) {
+      for (int x = lo[0]; x <= hi[0]; ++x) {
+        const uint32_t a = fromBricks.of[from.block(x - from.lo[0], y - from.lo[1], z - from.lo[2])];
+        const uint32_t b = toBricks.of[to.block(x - to.lo[0], y - to.lo[1], z - to.lo[2])];
+        if (a != kNoBrick && b != kNoBrick) out.bricks.push_back({a, b});
+      }
+    }
+  }
+  return out;
+}
+
+std::vector<uint32_t> boxZStarts(const BoxRegion& region, const BoxCells& cells) {
+  std::vector<uint32_t> starts(static_cast<size_t>(region.dims[2]) + 1, static_cast<uint32_t>(cells.cells.size()));
+  size_t at = 0;
+  for (int z = 0; z <= region.dims[2]; ++z) {
+    while (at < cells.cells.size() && static_cast<int>(cells.cells[at] >> 20) < z) ++at;
+    starts[z] = static_cast<uint32_t>(at);
+  }
+  return starts;
+}
+
+bool cardShadowBox(const BoxRegion& region, const Vec3& feet, double feetRow, double framePixels, const Vec3& sunDir,
+                   std::array<int, 3>& lo, std::array<int, 3>& hi) {
+  const double flat = std::hypot(sunDir.x, sunDir.z);
+  if (sunDir.y <= 0 || flat < 1e-3) return false;  // as cardShades: no sun, or overhead
+  const Vec3 toward{sunDir.x / flat, 0, sunDir.z / flat};
+  const Vec3 right{toward.z, 0, -toward.x};
+  const double size = framePixels / kSpritePixelsPerMetre;
+  const double bottom = feet.y - (framePixels - feetRow) / kSpritePixelsPerMetre, top = bottom + size;
+  // Local cell c's centre is at (c + box0 + offset) x cell metres.
+  const double cell = region.cellMetres();
+  const double floorY = (-0.5 + region.box0[1] + region.offset()) * cell;
+  double mn[3] = {1e30, 1e30, 1e30}, mx[3] = {-1e30, -1e30, -1e30};
+  const auto take = [&](const Vec3& p) {
+    const double v[3] = {p.x, p.y, p.z};
+    for (int a = 0; a < 3; ++a) mn[a] = std::min(mn[a], v[a]), mx[a] = std::max(mx[a], v[a]);
+  };
+  // Each corner of the card, and where the sun's ray through it meets the
+  // floor; a low sun's reach is cut at the region's width (no cells past it).
+  const double reach = std::hypot(region.dims[0], region.dims[2]) * cell;
+  for (const double u : {-0.5, 0.5}) {
+    for (const double y : {bottom, top}) {
+      const Vec3 q{feet.x + right.x * u * size, y, feet.z + right.z * u * size};
+      take(q);
+      const double t = std::max(0.0, std::min((y - floorY) / sunDir.y, reach / flat));
+      take({q.x - sunDir.x * t, q.y - sunDir.y * t, q.z - sunDir.z * t});
+    }
+  }
+  for (int a = 0; a < 3; ++a) {
+    lo[a] = std::max(0, static_cast<int>(std::floor(mn[a] / cell - region.box0[a] - region.offset())) - 1);
+    hi[a] = std::min(region.dims[a] - 1, static_cast<int>(std::ceil(mx[a] / cell - region.box0[a] - region.offset())) + 1);
+    if (lo[a] > hi[a]) return false;
+  }
+  return true;
 }
 
 }  // namespace bxbe
