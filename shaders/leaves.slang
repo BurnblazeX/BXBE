@@ -30,6 +30,7 @@
 #include "scale.slang"
 #include "interiorcommon.slang"
 #include "windcommon.slang"
+#include "skycommon.slang"
 
 struct Params {
   float4 row0, row1, row2, row3;  // the view-projection, by row
@@ -154,8 +155,9 @@ float4 fsMain(VertexOut in, bool front: SV_IsFrontFace) : SV_Target {
   const float3 glow = T * (1.0 - T) * kMs;
   const float wrap = kSss + (1.0 - kSss) * max(dot(ns, params.sun.xyz), 0.0);
   const float even = 0.8 + 0.2 * ns.y;
-  const float3 sun = params.sun.w * ((T - glow) * wrap + glow);
-  const float ambient = params.light.x * lerp(params.light.y, 1.0, in.sky.a) * even;
+  const float3 sun = skyLight(params.sun.w) * ((T - glow) * wrap + glow);
+  // A crown is a volume: the ambient's mean, a little more from above.
+  const float3 ambient = skyIrradianceMean() * (lerp(params.light.y, 1.0, in.sky.a) * even);
   const float3 c = albedo * (sun + ambient + in.sky.rgb * even) / kPi;
-  return float4(c * outsideShade(in.world, params.debug.yzw, params.light.w), 1.0);
+  return float4(skyAerial(c * outsideShade(in.world, params.debug.yzw, params.light.w), in.world), 1.0);
 }

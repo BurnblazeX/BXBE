@@ -25,7 +25,6 @@
 #include <array>
 #include <algorithm>
 #include <charconv>
-#include <chrono>
 #include <ctime>
 #include <deque>
 #include <format>
@@ -356,7 +355,7 @@ int run(const Args& args, const Store& store) {
   Cvar& renderScale = cvars.addFloat("render_scale", kTouch ? 0.5 : 1.0, 0.25, 1.0,
                                      "the scene's resolution, a fraction of the screen's a side (0.5: a texel 2 x 2 pixels)");
   renderScale.onChange([&](Cvar& c) { renderer.setRenderScale(c.getFloat()); });
-  Cvar& terrainSkip = cvars.addInt("terrain_skip", 0, 0, 511,
+  Cvar& terrainSkip = cvars.addInt("terrain_skip", 0, 0, 4095,
                                    "profiling: leave out parts of the terrain's shading (1 sprite shadows, 2 glass tint, "
                                    "4 box light, 8 textures, 16 the cards against lights only, 32 shadow edge smoothing, 64 the leaves' faces (none drawn), 128 the leaves' noise and cut-outs, 256 the trees' wood; add them), then read gpuprofile",
                                    CvarSession);
@@ -365,6 +364,49 @@ int run(const Args& args, const Store& store) {
                                   "debug view: Tier B's field, a ray a pixel (voxels alone, half over the picture, "
                                   "each brick a colour, or the march's steps); needs tier b or a",
                                   CvarSession);
+  // Tone mapping (Tier B and up): AgX's look and the exposure (WebBXB's defaults).
+  Cvar& agxLook = cvars.addEnum("agx_look", "punchy", {"punchy", "base", "custom"},
+                                "AgX's look: punchy (contrast 1.1, saturation 1.05), base (1, 1), custom (the sliders)");
+  Cvar& agxContrast = cvars.addFloat("agx_contrast", 1.1, 0.5, 2.0, "AgX's contrast (its power)");
+  Cvar& agxSaturation = cvars.addFloat("agx_saturation", 1.05, 0.0, 2.0, "AgX's saturation");
+  auto agxChanged = [&](Cvar&) { renderer.setAgX(agxContrast.getFloat(), agxSaturation.getFloat()); };
+  agxContrast.onChange(agxChanged);
+  agxSaturation.onChange(agxChanged);
+  agxLook.onChange([&](Cvar& c) {
+    if (c.getString() == "punchy") agxContrast.set("1.1"), agxSaturation.set("1.05");
+    if (c.getString() == "base") agxContrast.set("1"), agxSaturation.set("1");
+  });
+  Cvar& exposureFixed = cvars.addFloat("exposure", 0.0, -8.0, 8.0, "the exposure in EV when auto exposure is off");
+  Cvar& exposureBias = cvars.addFloat("exposure_bias", -0.5, -4.0, 4.0, "auto exposure: EV added to the metered");
+  Cvar& exposureMin = cvars.addFloat("exposure_min", -2.0, -8.0, 0.0, "auto exposure: the darkest it goes (EV)");
+  Cvar& exposureMax = cvars.addFloat("exposure_max", 5.0, 0.0, 10.0, "auto exposure: the brightest it goes (EV)");
+  Cvar& exposureDark = cvars.addFloat("exposure_dark", 1.5, 0.0, 10.0, "auto exposure: seconds to adapt into the dark");
+  Cvar& exposureLight = cvars.addFloat("exposure_light", 0.5, 0.0, 10.0, "auto exposure: seconds to adapt into the light");
+  auto exposureChanged = [&](Cvar&) {
+    renderer.setExposure({exposureFixed.getFloat(), exposureBias.getFloat(), exposureMin.getFloat(), exposureMax.getFloat(),
+                          exposureDark.getFloat(), exposureLight.getFloat()});
+  };
+  for (Cvar* c : {&exposureFixed, &exposureBias, &exposureMin, &exposureMax, &exposureDark, &exposureLight}) {
+    c->onChange(exposureChanged);
+  }
+  Cvar& sunShadow = cvars.addEnum("sun_shadow", "cone", {"cone", "rays", "hard"},
+                                  "Tier B's sun: cone (WebBXB's), rays (9, a 3 x 3 grid over the sun's disc and the texel, all a tick), hard (one ray)");
+  Cvar& sunSize = cvars.addFloat("sun_size", 0.12, 0.0, 0.5,
+                                 "Tier B's sun: its angular diameter in radians, how fast the penumbra widens (a style knob)");
+  auto sunChanged = [&](Cvar&) {
+    const std::string& v = sunShadow.getString();
+    renderer.setSun(v == "cone" ? SunShadow::Cone : v == "hard" ? SunShadow::Hard : SunShadow::Rays, sunSize.getFloat());
+  };
+  sunShadow.onChange(sunChanged);
+  sunSize.onChange(sunChanged);
+  Cvar& sunMap = cvars.addEnum("sun_map", "8", {"off", "hard", "4", "6", "8"},
+                               "Tier B's far sun shadow, past the field (a depth map from the sun, WebBXB's): off (the "
+                               "march goes all the way), hard (one tap), or softened over a grid this wide at most");
+  auto sunMapChanged = [&](Cvar&) {
+    const std::string& v = sunMap.getString();
+    renderer.setSunMap(v == "off" ? -1 : v == "hard" ? 0 : std::stoi(v));
+  };
+  sunMap.onChange(sunMapChanged);
   fieldView.onChange([&](Cvar& c) {
     const std::string& v = c.getString();
     renderer.setFieldView(v == "voxels"    ? FieldView::Voxels
@@ -536,9 +578,19 @@ int run(const Args& args, const Store& store) {
                        if (a.size() != 1) return out.fail("usage: boxlight_stats");
                        out.print(renderer.boxLightStats());
                      });
-  console.addCommand("field", "field", "Tier B's field: its window, tiles, bricks, memory and build time",
+  console.addCommand("sunmap", "sunmap", "Tier B's sun map: its size, texels, softening, reach and redraws",
+                     [&](const CommandArgs&, CommandOutput& out) { out.print(renderer.sunMapSummary()); });
+  console.addCommand("texelcache", "texelcache", "Tier B's texel cache: its visible-texel table",
+                     [&](const CommandArgs&, CommandOutput& out) { out.print(renderer.texelCacheSummary()); });
+  console.addCommand("field", "field [ray <px> <py>]",
+                     "Tier B's field: its window, tiles, bricks, memory and build time; ray: what the CPU march of "
+                     "that scene pixel's ray hits",
                      [&](const CommandArgs& a, CommandOutput& out) {
-                       if (a.size() != 1) return out.fail("usage: field");
+                       double px = 0, py = 0;
+                       if (a.size() == 4 && a[1] == "ray" && parseNumber(a[2], &px) && parseNumber(a[3], &py)) {
+                         return out.print(renderer.fieldProbe(px, py));
+                       }
+                       if (a.size() != 1) return out.fail("usage: field [ray <px> <py>]");
                        out.print(renderer.fieldSummary());
                      });
   console.addCommand("boxlight_bench", "boxlight_bench off|sun|sky",
@@ -890,7 +942,7 @@ int run(const Args& args, const Store& store) {
         for (const auto& t : renderer.timings()) {
           if (t.name != "gpu" && !t.name.ends_with(" (off)")) perfInfo.passes.emplace_back(t.name, t.ms);
         }
-        devui.drawPerfGraph(perfGraph, perfInfo, perfSize.getFloat());
+        devui.drawPerfGraph(perfGraph, perfInfo, static_cast<float>(perfSize.getFloat()));
       }
     }
     lap(PerfGraph::Ui);
@@ -944,9 +996,9 @@ int run(const Args& args, const Store& store) {
       if (perfHint.active()) {
         double cpu = 0;
         for (double v : sectionMs) cpu += v;
-        const auto now = std::chrono::duration_cast<std::chrono::nanoseconds>(
+        const auto nowNs = std::chrono::duration_cast<std::chrono::nanoseconds>(
                              std::chrono::steady_clock::now().time_since_epoch()).count();
-        perfHint.report(cpu, renderer.lastGpuMs(), now - static_cast<int64_t>((cpu + wait) * 1e6));
+        perfHint.report(cpu, renderer.lastGpuMs(), nowNs - static_cast<int64_t>((cpu + wait) * 1e6));
       }
     }
     switch (result) {

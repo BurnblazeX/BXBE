@@ -2,8 +2,9 @@
 //
 // A ray a pixel from the camera through the field (fieldcommon.slang), over
 // the scene the terrain drew:
-//   1 voxels   the field alone, each voxel's face shaded by its side, a
-//              checker on the voxels; the scene dimmed where the rays miss
+//   1 voxels   the field alone, each voxel's face shaded by its side and
+//              tinted by its tile level (a hue a level), a checker on
+//              the voxels; the scene dimmed where the rays miss
 //   2 overlay  the same, half over the scene: where they disagree shows
 //   3 bricks   each stored brick a colour of its own, full bricks grey, a
 //              dark voxel line along each brick's low edges
@@ -53,7 +54,7 @@ void viewMain(uint3 id: SV_DispatchThreadID) {
   const float3 nearP = nearH.xyz / nearH.w, farP = farH.xyz / farH.w;
   const float3 d = normalize(farP - nearP);
   const float3 o = (nearP - params.origin.xyz) / params.origin.w;
-  const FieldHit h = fieldMarch(o, d, 1.0e6, params.extent.z, params.tiles.xyz);
+  const FieldHit h = fieldMarch(o, d, 1.0e6, params.extent.z, params.tiles.xyz, 0.0);  // leaves: not stopped
 
   const float3 seen = scene[id.xy].rgb;
   const int mode = params.tiles.w;
@@ -79,8 +80,14 @@ void viewMain(uint3 id: SV_DispatchThreadID) {
         if (a != h.axis && inBrick[a] == 0) edge = true;
       }
       if (edge) base *= 0.45;
-    } else if (((h.voxel.x + h.voxel.y + h.voxel.z) & 1) != 0) {
-      base *= 0.86;
+    } else {
+      // Tinted by the tile level the voxel is in (a hue a level, the golden
+      // angle apart), so what stands on the ground (a chair's seat) doesn't
+      // melt into it seen from above.
+      const float hue = frac(float(h.voxel.y / kFieldVoxels) * 0.618034) * 6.0;
+      const float3 rgb = saturate(float3(abs(hue - 3.0) - 1.0, 2.0 - abs(hue - 2.0), 2.0 - abs(hue - 4.0)));
+      base = lerp(float3(0.74, 0.72, 0.68), rgb, 0.3);
+      if (((h.voxel.x + h.voxel.y + h.voxel.z) & 1) != 0) base *= 0.86;
     }
     colour = base * side;
     if (mode == 2) colour = lerp(seen, colour, 0.5);

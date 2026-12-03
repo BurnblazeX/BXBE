@@ -51,6 +51,7 @@ struct DeviceCaps {
   bool shaderInt16 = false;
   bool shaderInt64 = false;
   bool storageImageWriteWithoutFormat = false;
+  bool fragmentStoresAndAtomics = false;  // fragment shaders may write storage buffers
 
   // Limits.
   uint32_t subgroupSize = 0;

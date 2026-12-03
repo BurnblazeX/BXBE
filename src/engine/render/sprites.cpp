@@ -1,6 +1,7 @@
 #include "engine/render/sprites.h"
 
 #include <algorithm>
+#include <cmath>
 #include <format>
 #include <fstream>
 #include <iterator>
@@ -104,6 +105,66 @@ const SpriteAnim* SpriteSet::anim(std::string_view n) const {
   return nullptr;
 }
 
+// A frame's 1D squared distance transform (Felzenszwalb and Huttenlocher):
+// f in, d out, n long; doubles, so the "none" sentinel keeps its q squared.
+static void distance1d(const double* f, double* d, int n, int* v, double* z) {
+  int k = 0;
+  v[0] = 0;
+  z[0] = -1e300, z[1] = 1e300;
+  for (int q = 1; q < n; ++q) {
+    double s = ((f[q] + q * q) - (f[v[k]] + v[k] * v[k])) / (2.0 * q - 2.0 * v[k]);
+    while (s <= z[k]) {
+      --k;
+      s = ((f[q] + q * q) - (f[v[k]] + v[k] * v[k])) / (2.0 * q - 2.0 * v[k]);
+    }
+    ++k;
+    v[k] = q, z[k] = s, z[k + 1] = 1e300;
+  }
+  k = 0;
+  for (int q = 0; q < n; ++q) {
+    while (z[k + 1] < q) ++k;
+    d[q] = static_cast<double>(q - v[k]) * (q - v[k]) + f[v[k]];
+  }
+}
+
+// SpriteSet::dist: each frame on its own, exact Euclidean (two 1D passes).
+static void silhouetteDistances(SpriteSet& set) {
+  constexpr int F = kSpriteFrame;
+  constexpr double kNone = 1e12;
+  set.dist.assign(static_cast<size_t>(set.width) * set.height * set.layers, 255);
+  double g[F * F], col[F], out[F], z[F + 1];
+  int v[F];
+  for (int l = 0; l < set.layers; ++l) {
+    const uint8_t* rgba = &set.rgba[static_cast<size_t>(l) * set.width * set.height * 4];
+    uint8_t* dist = &set.dist[static_cast<size_t>(l) * set.width * set.height];
+    for (int fy = 0; fy + F <= set.height; fy += F) {
+      for (int fx = 0; fx + F <= set.width; fx += F) {
+        bool any = false;
+        for (int y = 0; y < F; ++y) {
+          for (int x = 0; x < F; ++x) {
+            const bool solid = rgba[(static_cast<size_t>(fy + y) * set.width + fx + x) * 4 + 3] >= 128;
+            g[y * F + x] = solid ? 0.0 : kNone;
+            any = any || solid;
+          }
+        }
+        if (!any) continue;  // left at 255
+        for (int x = 0; x < F; ++x) {  // down the columns, then along the rows
+          for (int y = 0; y < F; ++y) col[y] = g[y * F + x];
+          distance1d(col, out, F, v, z);
+          for (int y = 0; y < F; ++y) g[y * F + x] = out[y];
+        }
+        for (int y = 0; y < F; ++y) {
+          distance1d(&g[y * F], out, F, v, z);
+          for (int x = 0; x < F; ++x) {
+            dist[static_cast<size_t>(fy + y) * set.width + fx + x] =
+                static_cast<uint8_t>(std::min(255.0, std::round(std::sqrt(out[x]) * 4.0)));
+          }
+        }
+      }
+    }
+  }
+}
+
 SpriteSet loadSpriteSet(const std::filesystem::path& characterDir) {
   SpriteSet set;
   const std::u8string name = characterDir.filename().u8string();
@@ -142,6 +203,7 @@ SpriteSet loadSpriteSet(const std::filesystem::path& characterDir) {
     }
     set.anims.push_back(a);
   }
+  silhouetteDistances(set);
   std::map<std::string, double> rates;
   for (const AnimFps& d : kDefaultAnimFps) rates[d.name] = d.fps;
   readRates(characterDir.parent_path() / "animations.json", &rates, &set.problems);

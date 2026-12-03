@@ -2,6 +2,11 @@
 
 #include <SDL3/SDL.h>
 
+#include <algorithm>
+#include <cmath>
+
+#include <chrono>
+
 #include "engine/gpu.h"
 #include "engine/log.h"
 #include "engine/module.h"
@@ -34,7 +39,34 @@ class BoxLightModule : public Module {
     return "the terrain's sun shadows and sky, worked out per BoxGrid box (0.5 m)";
   }
   std::string_view fallback() const override { return "the sun unshadowed, the sky open"; }
-  ModuleNeeds needs() const override { return {{"terrain"}}; }
+  ModuleNeeds needs() const override { return {{"terrain"}, Tier::C, {}, Tier::C}; }  // Tier B's field replaces it
+};
+
+class VoxelAOModule : public Module {
+ public:
+  std::string_view name() const override { return "voxelao"; }
+  std::string_view help() const override { return "the terrain's corners darkened by the Grid cells round them (Tier C)"; }
+  std::string_view fallback() const override { return "no ambient occlusion"; }
+  ModuleNeeds needs() const override { return {{"terrain"}, Tier::C, {}, Tier::C}; }  // Tier B's GI replaces it
+};
+
+class ToneMapModule : public Module {
+ public:
+  std::string_view name() const override { return "tonemap"; }
+  std::string_view help() const override { return "AgX tone mapping and the exposure (WebBXB's, Punchy by default)"; }
+  std::string_view fallback() const override { return "the scene as it is"; }
+  ModuleNeeds needs() const override { return {{}, Tier::B, {}}; }
+};
+
+class AutoExposureModule : public Module {
+ public:
+  std::string_view name() const override { return "autoexposure"; }
+  std::string_view help() const override {
+    return "auto exposure: the scene's mean log luminance metered on a 64 x 64 grid, eased toward middle grey";
+  }
+  std::string_view fallback() const override { return "the fixed exposure (cvar exposure)"; }
+  ModuleNeeds needs() const override { return {{"tonemap"}, Tier::B, {}}; }
+  bool onByDefault() const override { return false; }
 };
 
 class FieldModule : public Module {
@@ -45,6 +77,26 @@ class FieldModule : public Module {
   }
   std::string_view fallback() const override { return "no field (nothing marches it yet)"; }
   ModuleNeeds needs() const override { return {{"terrain"}, Tier::B, {}}; }
+};
+
+class TexelCacheModule : public Module {
+ public:
+  std::string_view name() const override { return "texelcache"; }
+  std::string_view help() const override { return "Tier B's visible-texel table: shade visible texels once per frame"; }
+  std::string_view fallback() const override { return "every pixel shaded"; }
+  ModuleNeeds needs() const override {
+    return {{"terrain"}, Tier::B, {{"fragment storage writes", [](const DeviceCaps& c) { return c.fragmentStoresAndAtomics; }}}};
+  }
+};
+
+class FieldSunModule : public Module {
+ public:
+  std::string_view name() const override { return "fieldsun"; }
+  std::string_view help() const override {
+    return "Tier B's sun shadows: marched through the field at each texel, soft over the sun's disc";
+  }
+  std::string_view fallback() const override { return "the box light's sun"; }
+  ModuleNeeds needs() const override { return {{"field"}, Tier::B, {}}; }
 };
 
 struct PushConstants {
@@ -69,6 +121,16 @@ struct Renderer::Passes {
   VkPipeline output = VK_NULL_HANDLE;
   VkDescriptorSet outputSet = VK_NULL_HANDLE;
   VkSampler nearest = VK_NULL_HANDLE;
+
+  // Auto exposure's meter: the scene (storage image) and a host-visible sum per frame slot.
+  VkDescriptorSetLayout meterSetLayout = VK_NULL_HANDLE;
+  VkPipelineLayout meterLayout = VK_NULL_HANDLE;
+  VkPipeline meter = VK_NULL_HANDLE;
+  VkDescriptorPool meterPool = VK_NULL_HANDLE;
+  VkDescriptorSet meterSet = VK_NULL_HANDLE;
+  VkBuffer meterBuffer = VK_NULL_HANDLE;
+  VmaAllocation meterMemory = VK_NULL_HANDLE;
+  uint32_t* meterWords = nullptr;
 };
 
 Renderer::Renderer(ModuleRegistry& modules, RecordFn uiPass)
@@ -76,7 +138,12 @@ Renderer::Renderer(ModuleRegistry& modules, RecordFn uiPass)
   modules_.add(std::make_unique<TestPatternModule>());
   modules_.add(std::make_unique<TerrainModule>());
   modules_.add(std::make_unique<BoxLightModule>());
+  modules_.add(std::make_unique<VoxelAOModule>());
   modules_.add(std::make_unique<FieldModule>());
+  modules_.add(std::make_unique<FieldSunModule>());
+  modules_.add(std::make_unique<TexelCacheModule>());
+  modules_.add(std::make_unique<ToneMapModule>());
+  modules_.add(std::make_unique<AutoExposureModule>());
 
   scene_ = graph_.addImage("scene", VK_FORMAT_R16G16B16A16_SFLOAT,
                            VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT |
@@ -124,6 +191,33 @@ Renderer::Renderer(ModuleRegistry& modules, RecordFn uiPass)
   fieldView.when = [this] { return field_.viewing(); };
   graph_.addPass(std::move(fieldView));
 
+  // Auto exposure's meter (shaders/exposure.slang): this frame slot's sum, read when it comes round.
+  PassDesc meter;
+  meter.name = "exposure meter";
+  meter.module = "autoexposure";
+  meter.stage = Stage::Offscreen;
+  meter.uses = {{scene_, Access::ComputeRead}};
+  meter.record = [this](VkCommandBuffer cmd, const PassContext& ctx) {
+    if (!p_->meter || !p_->meterBuffer) return;
+    vkCmdFillBuffer(cmd, p_->meterBuffer, ctx.frame * 8ull, 8, 0u);
+    VkMemoryBarrier mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+    mb.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+    mb.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
+    vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &mb, 0, nullptr, 0,
+                         nullptr);
+    vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, p_->meter);
+    vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, p_->meterLayout, 0, 1, &p_->meterSet, 0, nullptr);
+    const uint32_t push[4] = {ctx.extent.width, ctx.extent.height, ctx.frame, 0};
+    vkCmdPushConstants(cmd, p_->meterLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof push, push);
+    vkCmdDispatch(cmd, 8, 8, 1);
+    mb.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+    mb.dstAccessMask = VK_ACCESS_HOST_READ_BIT;
+    vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_HOST_BIT, 0, 1, &mb, 0, nullptr, 0,
+                         nullptr);
+    meterPending_[ctx.frame] = true;
+  };
+  graph_.addPass(std::move(meter));
+
   PassDesc output;
   output.name = "output";
   output.stage = Stage::Swapchain;
@@ -133,12 +227,17 @@ Renderer::Renderer(ModuleRegistry& modules, RecordFn uiPass)
     const VkExtent2D image = quarterTurns_ % 2 ? VkExtent2D{ctx.extent.height, ctx.extent.width} : ctx.extent;
     const VkViewport viewport{0, 0, static_cast<float>(image.width), static_cast<float>(image.height), 0, 1};
     const VkRect2D scissor{{0, 0}, image};
-    const int32_t turns = quarterTurns_;
+    // The tone map (shaders/output.slang): Tier B and up; Tier C as it is.
+    struct {
+      int32_t turns, mode;
+      float exposure, power, saturation;
+    } push{quarterTurns_, modules_.active("tonemap") ? 1 : 0, static_cast<float>(std::exp2(exposureEV_)),
+           static_cast<float>(agxPower_), static_cast<float>(agxSaturation_)};
     vkCmdSetViewport(cmd, 0, 1, &viewport);
     vkCmdSetScissor(cmd, 0, 1, &scissor);
     vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, p_->output);
     vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, p_->outputLayout, 0, 1, &p_->outputSet, 0, nullptr);
-    vkCmdPushConstants(cmd, p_->outputLayout, VK_SHADER_STAGE_VERTEX_BIT, 0, sizeof(turns), &turns);
+    vkCmdPushConstants(cmd, p_->outputLayout, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof push, &push);
     vkCmdDraw(cmd, 3, 1, 0, 0);
   };
   graph_.addPass(std::move(output));
@@ -189,7 +288,7 @@ bool Renderer::create(Gpu& gpu, const RenderTarget& swapchain, const ShaderLibra
   pl.pPushConstantRanges = &push;
   if (vkCreatePipelineLayout(dev, &pl, nullptr, &p_->patternLayout) != VK_SUCCESS) return false;
   pl.pSetLayouts = &p_->outputSetLayout;
-  const VkPushConstantRange turnPush{VK_SHADER_STAGE_VERTEX_BIT, 0, sizeof(int32_t)};
+  const VkPushConstantRange turnPush{VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, 5 * sizeof(int32_t)};
   pl.pPushConstantRanges = &turnPush;
   if (vkCreatePipelineLayout(dev, &pl, nullptr, &p_->outputLayout) != VK_SUCCESS) return false;
 
@@ -217,13 +316,15 @@ bool Renderer::create(Gpu& gpu, const RenderTarget& swapchain, const ShaderLibra
   p_->patternSet = sets[0];
   p_->outputSet = sets[1];
 
+  if (!createMeter()) return false;
   renderPass_ = swapchain.renderPass();
   targetExtent_ = swapchain.extent();
   quarterTurns_ = swapchain.quarterTurns();
   if (!graph_.resize(scaled(targetExtent_), targetExtent_)) return false;
   writeDescriptors();
   shaderGeneration_ = shaders_.generation();
-  jobs_ = {[this] { return buildPattern(); }, [this] { return buildOutput(); }, [this] { return buildTerrain(); },
+  jobs_ = {[this] { return buildPattern(); }, [this] { return buildOutput(); }, [this] { return buildMeter(); },
+           [this] { return buildTerrain(); },
            [this] { return buildField(); }};
   warmed_ = 0;
   if (!cache_.warm()) {
@@ -238,7 +339,7 @@ bool Renderer::create(Gpu& gpu, const RenderTarget& swapchain, const ShaderLibra
 
 bool Renderer::buildPipelines() {
   const bool pattern = buildPattern();
-  const bool output = buildOutput();
+  const bool output = buildOutput() && buildMeter();
   const bool terrain = buildTerrain();
   const bool field = buildField();
   return pattern && output && terrain && field;
@@ -365,6 +466,16 @@ void Renderer::writeDescriptors() {
   vkUpdateDescriptorSets(gpu_->device, 2, writes, 0, nullptr);
   terrain_.resize(graph_.extent(), graph_.view(scene_));
   field_.resize(graph_.view(scene_));
+  if (p_->meterSet) {
+    const VkDescriptorImageInfo image{VK_NULL_HANDLE, graph_.view(scene_), VK_IMAGE_LAYOUT_GENERAL};
+    VkWriteDescriptorSet w{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
+    w.dstSet = p_->meterSet;
+    w.dstBinding = 0;
+    w.descriptorCount = 1;
+    w.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
+    w.pImageInfo = &image;
+    vkUpdateDescriptorSets(gpu_->device, 1, &w, 0, nullptr);
+  }
   imageGeneration_ = graph_.imageGeneration();
 }
 
@@ -381,6 +492,11 @@ void Renderer::destroy() {
   if (p_->outputSetLayout) vkDestroyDescriptorSetLayout(dev, p_->outputSetLayout, nullptr);
   if (p_->pool) vkDestroyDescriptorPool(dev, p_->pool, nullptr);
   if (p_->nearest) vkDestroySampler(dev, p_->nearest, nullptr);
+  if (p_->meter) vkDestroyPipeline(dev, p_->meter, nullptr);
+  if (p_->meterLayout) vkDestroyPipelineLayout(dev, p_->meterLayout, nullptr);
+  if (p_->meterSetLayout) vkDestroyDescriptorSetLayout(dev, p_->meterSetLayout, nullptr);
+  if (p_->meterPool) vkDestroyDescriptorPool(dev, p_->meterPool, nullptr);
+  if (p_->meterBuffer) vmaDestroyBuffer(gpu_->allocator, p_->meterBuffer, p_->meterMemory);
   *p_ = Passes{};
   terrain_.destroy();
   field_.destroy();
@@ -420,6 +536,7 @@ void Renderer::setScene(const World* world, const TerrainFrame& frame) {
   terrain_.setWorld(world);
   TerrainFrame f = frame;
   f.boxLight = f.boxLight && modules_.active("boxlight");
+  f.voxelAO = modules_.active("voxelao");
   terrain_.setFrame(f);
   field_.setWorld(world);
   field_.setFrame(f.viewProjection, f.focus);
@@ -427,12 +544,15 @@ void Renderer::setScene(const World* world, const TerrainFrame& frame) {
 
 void Renderer::update(bool watchShaders) {
   if (!gpu_) return;
+  terrain_.setTexelCache(modules_.active("texelcache"));
   terrain_.update();
   if (modules_.active("field")) {
     field_.update();
   } else {
     field_.release();
   }
+  const bool fieldSun = modules_.active("fieldsun") && field_.tilesBuffer();
+  terrain_.setField(fieldSun ? field_.tilesBuffer() : VK_NULL_HANDLE, fieldSun ? field_.bricksBuffer() : VK_NULL_HANDLE);
   if (watchShaders) shaders_.poll();
   if (shaders_.generation() != shaderGeneration_) {
     vkDeviceWaitIdle(gpu_->device);
@@ -447,8 +567,102 @@ bool Renderer::reloadShaders() {
   return ok;
 }
 
+// Auto exposure (WebBXB core/exposure.js): this slot's meter from its last
+// use (its fence has passed), the target EV, and the ease toward it.
+void Renderer::updateExposure(uint32_t frame) {
+  const uint64_t now = SDL_GetTicksNS();
+  const double dt = exposureAt_ ? static_cast<double>(now - exposureAt_) / 1e9 : 0.0;
+  exposureAt_ = now;
+  if (!modules_.active("autoexposure") || !p_->meterWords) {
+    exposureEV_ = exposure_.fixed;
+    return;
+  }
+  if (frame < meterPending_.size() && meterPending_[frame]) {
+    meterPending_[frame] = false;
+    vmaInvalidateAllocation(gpu_->allocator, p_->meterMemory, 0, VK_WHOLE_SIZE);
+    const uint32_t sum = p_->meterWords[frame * 2], count = p_->meterWords[frame * 2 + 1];
+    if (count) {
+      const double meanLog2 = static_cast<double>(sum) / count / 256.0 - 16.0;
+      exposureTarget_ = std::clamp(std::log2(0.18) - meanLog2 + exposure_.bias, exposure_.minEV, exposure_.maxEV);
+      metered_ = true;
+    }
+  }
+  if (!metered_) {
+    exposureEV_ = exposure_.fixed;
+    return;
+  }
+  const double tau = exposureTarget_ > exposureEV_ ? exposure_.brighten : exposure_.darken;
+  exposureEV_ = tau > 0 ? exposureEV_ + (exposureTarget_ - exposureEV_) * (1 - std::exp(-std::max(0.0, dt) / tau))
+                        : exposureTarget_;
+}
+
+bool Renderer::createMeter() {
+  VkDevice dev = gpu_->device;
+  const VkDescriptorSetLayoutBinding b[2] = {{0, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
+                                             {1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr}};
+  VkDescriptorSetLayoutCreateInfo dsl{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
+  dsl.bindingCount = 2;
+  dsl.pBindings = b;
+  if (vkCreateDescriptorSetLayout(dev, &dsl, nullptr, &p_->meterSetLayout) != VK_SUCCESS) return false;
+  const VkPushConstantRange push{VK_SHADER_STAGE_COMPUTE_BIT, 0, 16};
+  VkPipelineLayoutCreateInfo pl{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
+  pl.setLayoutCount = 1;
+  pl.pSetLayouts = &p_->meterSetLayout;
+  pl.pushConstantRangeCount = 1;
+  pl.pPushConstantRanges = &push;
+  if (vkCreatePipelineLayout(dev, &pl, nullptr, &p_->meterLayout) != VK_SUCCESS) return false;
+  const VkDescriptorPoolSize sizes[] = {{VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1}, {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1}};
+  VkDescriptorPoolCreateInfo dp{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
+  dp.maxSets = 1;
+  dp.poolSizeCount = 2;
+  dp.pPoolSizes = sizes;
+  if (vkCreateDescriptorPool(dev, &dp, nullptr, &p_->meterPool) != VK_SUCCESS) return false;
+  VkDescriptorSetAllocateInfo da{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
+  da.descriptorPool = p_->meterPool;
+  da.descriptorSetCount = 1;
+  da.pSetLayouts = &p_->meterSetLayout;
+  if (vkAllocateDescriptorSets(dev, &da, &p_->meterSet) != VK_SUCCESS) return false;
+  VkBufferCreateInfo bi{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
+  bi.size = 8 * RenderTarget::kFramesInFlight;
+  bi.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+  VmaAllocationCreateInfo ai{};
+  ai.usage = VMA_MEMORY_USAGE_AUTO;
+  ai.flags = VMA_ALLOCATION_CREATE_HOST_ACCESS_RANDOM_BIT | VMA_ALLOCATION_CREATE_MAPPED_BIT;
+  VmaAllocationInfo info{};
+  if (vmaCreateBuffer(gpu_->allocator, &bi, &ai, &p_->meterBuffer, &p_->meterMemory, &info) != VK_SUCCESS) return false;
+  p_->meterWords = static_cast<uint32_t*>(info.pMappedData);
+  meterPending_.assign(RenderTarget::kFramesInFlight, false);
+  const VkDescriptorBufferInfo buffer{p_->meterBuffer, 0, VK_WHOLE_SIZE};
+  VkWriteDescriptorSet w{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
+  w.dstSet = p_->meterSet;
+  w.dstBinding = 1;
+  w.descriptorCount = 1;
+  w.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+  w.pBufferInfo = &buffer;
+  vkUpdateDescriptorSets(dev, 1, &w, 0, nullptr);
+  return true;
+}
+
+bool Renderer::buildMeter() {
+  VkComputePipelineCreateInfo cp{VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO};
+  cp.stage = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO};
+  cp.stage.stage = VK_SHADER_STAGE_COMPUTE_BIT;
+  cp.stage.module = shaders_.module("exposure.meter");
+  cp.stage.pName = "main";
+  cp.layout = p_->meterLayout;
+  VkPipeline built = VK_NULL_HANDLE;
+  if (!cp.stage.module || vkCreateComputePipelines(gpu_->device, cache_.handle(), 1, &cp, nullptr, &built) != VK_SUCCESS) {
+    log::error("the exposure meter's pipeline didn't build");
+    return p_->meter != VK_NULL_HANDLE;
+  }
+  if (p_->meter) vkDestroyPipeline(gpu_->device, p_->meter, nullptr);
+  p_->meter = built;
+  return true;
+}
+
 void Renderer::recordOffscreen(VkCommandBuffer cmd, uint32_t frame) {
   if (!ready()) return;  // warming up: the progress screen only
+  updateExposure(frame);
   const double time = static_cast<double>(SDL_GetTicksNS() - startNs_) / 1e9;
   graph_.recordOffscreen(cmd, frame, time, modules_);
 }

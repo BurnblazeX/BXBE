@@ -174,6 +174,7 @@ DeviceCaps probeDevice(VkPhysicalDevice pd, VkSurfaceKHR surface) {
   c.shaderInt16 = features.features.shaderInt16;
   c.shaderInt64 = features.features.shaderInt64;
   c.storageImageWriteWithoutFormat = features.features.shaderStorageImageWriteWithoutFormat;
+  c.fragmentStoresAndAtomics = features.features.fragmentStoresAndAtomics;
   return c;
 }
 
@@ -218,6 +219,7 @@ std::string DeviceCaps::toJson() const {
       {"shaderInt16", shaderInt16},
       {"shaderInt64", shaderInt64},
       {"storageImageWriteWithoutFormat", storageImageWriteWithoutFormat},
+      {"fragmentStoresAndAtomics", fragmentStoresAndAtomics},
   };
   for (size_t i = 0; i < std::size(flags); ++i) {
     j += std::format("    \"{}\": {}{}\n", flags[i].first, jsonBool(flags[i].second), i + 1 < std::size(flags) ? "," : "");

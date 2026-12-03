@@ -43,6 +43,12 @@
 // with a cell of their neighbours' all round, so the filter never needs
 // another brick. A buffer holds each block's brick.
 //
+// The texel cache (Tier B, terrain_cache.cpp, shaders/texelcache.slang): the
+// visible-texel table. A key pass writes each pixel's texel key and depth, a
+// kernel lists each texel once in a table, a shade pass has each texel's
+// claiming pixel shade it, and the main pass (loading that depth) reads each
+// pixel's colour from its slot.
+//
 // The lights (world/lights.h): a third kernel walks every surface cell to
 // the lights in reach when they or the world change, into a texture laid out
 // as the box light's (made full size once there's a light; a texel until
@@ -61,6 +67,7 @@
 #include "engine/mat.h"
 #include "engine/render/boxlight.h"
 #include "engine/render/image_array.h"
+#include "engine/render/skylight.h"
 #include "engine/vec.h"
 
 namespace bxbe {
@@ -137,12 +144,15 @@ struct TerrainFrame {
   Vec3 pathColour{0.27, 0.79, 0.89};  // pale cyan (8EE6F2), linear
   double pathWidth = 0.08, pathAlpha = 0.85;
   Vec3 sunDir{0, 1, 0};  // toward the sun
+  int64_t tick = 0;       // the world's ticks so far: the texel cache's sun fires a ray a tick
   double sun = 1.2;       // the sun's light (WebBXB's DirectionalLight)
   double ambient = 0.6;   // the ambient's (its AmbientLight)
   double skyFloor = 0.1;  // the ambient left where a box sees no sky
   double lampLight = 1.2; // bright light's irradiance (dim is kDimLevel of it)
   bool boxLight = true;   // off: the sun unshadowed, the sky open
-  Vec3 sky{0.47, 0.66, 0.85};  // the clear colour, linear
+  bool voxelAO = true;    // the corners' Grid AO (Tier C)
+  SkyFrame sky;                // the sky's light, its view and the aerial (render/skylight.h)
+  Vec3 eye;                    // the camera, metres (the aerial perspective)
   Vec3 wind{1, 0, 0};          // the way the wind blows (xz, unit) ...
   double windStrength = 1;     // ... and how hard (world.h World::Wind)
   std::optional<Vec3> focus;   // the player, where the trees' crowns thin round the view of them
@@ -173,6 +183,18 @@ class TerrainPass {
   void setWalkEveryFrame(int which) { walkEveryFrame_ = which; }
   // For profiling: parts of the shading left out (shaders/terrain.slang kSkip*).
   void setSkip(uint32_t mask) { skip_ = mask; }
+  // Tier B's field (render/field_pass.h): its two buffers, the sun marched
+  // through them; null for the box light's sun. The pipelines are built again
+  // when it turns on or off.
+  void setField(VkBuffer tiles, VkBuffer bricks);
+  // The texel cache (Tier B's `texelcache`): on or off.
+  void setTexelCache(bool on);
+  std::string cacheSummary() const;
+  // Tier B's far sun shadow (terrain_sunmap.cpp): side -1 off, 0 one hard
+  // tap, else the softening grid's widest (4, 6, 8); reach, metres the
+  // field's march goes before the map takes over.
+  void setSunMap(int side);
+  std::string sunMapSummary() const;
   // Before recording: remeshes and uploads if the world changed.
   void update();
   void record(VkCommandBuffer cmd, VkExtent2D extent);
@@ -185,7 +207,24 @@ class TerrainPass {
 
  private:
   void freeTarget();
+  void writeField();
+  bool createCachePass();
+  bool makeCacheTarget(VkExtent2D extent);
+  bool makeKeyFramebuffer();
+  bool buildInsertPipeline(const ShaderLibrary& shaders, const PipelineCache& cache);
+  void destroyCache();
+  void recordCache(VkCommandBuffer cmd, VkExtent2D extent, const void* push, uint32_t pushSize, VkShaderStageFlags stages);
+  void beginSteps(VkCommandBuffer cmd);
+  void endSteps(VkCommandBuffer cmd);
+  void freeCacheTarget();
+  void updateCacheTarget();
   void freeMesh();
+  bool createSunMap();
+  bool makeSunMapImage(uint32_t size);
+  void freeSunMapImage();
+  void destroySunMap();
+  void writeSunMap();
+  void recordSunMap(VkCommandBuffer cmd);
   void freeLight();
   bool buildLight();
   // A build made the light's: uploaded, and walked. carry: a moved window, the
@@ -203,6 +242,11 @@ class TerrainPass {
   void sortBlend();
   void sortModelBlend();  // the translucent model faces, farthest first, into their buffer
   void writeImages();
+  // terrain_sky.cpp: the sky's parameters (binding 19), its view (20), its draw.
+  bool createSky();
+  void destroySky();
+  void recordSkyUploads(VkCommandBuffer cmd);
+  void recordSkyDraw(VkCommandBuffer cmd);
   // terrain_smoke.cpp
   bool createSmoke();
   void destroySmoke();
@@ -236,6 +280,7 @@ class TerrainPass {
   uint64_t artGeneration_ = 0, spriteGeneration_ = 0;
   uint64_t uploadedArt_ = UINT64_MAX, uploadedSprites_ = UINT64_MAX;
   ImageArray albedo_, sheets_;
+  ImageArray sheetDist_;  // the sheets' silhouette distances (SpriteSet::dist), binding 23
   int spriteFeetRow_ = 32;
   float spriteHalfWidth_ = 16;  // pixels
   // The box light: its texture, what the walks read, and their pipelines.
@@ -244,6 +289,21 @@ class TerrainPass {
   VkDescriptorSet drawSet_ = VK_NULL_HANDLE, walkSet_ = VK_NULL_HANDLE;
   VkSampler linear_ = VK_NULL_HANDLE;
   VkPipelineLayout walkLayout_ = VK_NULL_HANDLE;
+  // The sky (terrain_sky.cpp): its parameters, its view and the staging ring
+  // it's copied through (a slot a frame in flight and one more).
+  static constexpr uint32_t kSkyStagingSlots = 3;
+  VkBuffer skyParams_ = VK_NULL_HANDLE;
+  VmaAllocation skyParamsMemory_ = VK_NULL_HANDLE;
+  VkImage skyView_ = VK_NULL_HANDLE;
+  VmaAllocation skyViewMemory_ = VK_NULL_HANDLE;
+  VkImageView skyViewView_ = VK_NULL_HANDLE;
+  VkBuffer skyStaging_ = VK_NULL_HANDLE;
+  VmaAllocation skyStagingMemory_ = VK_NULL_HANDLE;
+  void* skyStagingMapped_ = nullptr;
+  uint32_t skyStagingSlot_ = 0;
+  uint64_t skyViewGeneration_ = UINT64_MAX;
+  bool skyViewReady_ = false;  // in its read layout (it's undefined until the first copy)
+  VkPipeline skyDrawPipeline_ = VK_NULL_HANDLE;
   VkPipeline skyPipeline_ = VK_NULL_HANDLE, sunPipeline_ = VK_NULL_HANDLE, composePipeline_ = VK_NULL_HANDLE;
   VkPipeline smokeLightPipeline_ = VK_NULL_HANDLE;
   VkBuffer sunWalkedBuffer_ = VK_NULL_HANDLE;  // per surface cell: the sun walk, kept for the smoke
@@ -263,6 +323,49 @@ class TerrainPass {
   std::array<std::array<float, 6>, 8> smokeBounds_{};  // each slot's tight bounds, min then max
   uint64_t smokeListRevision_ = 0, smokeWalkedRevision_ = 0;
   bool smokeListLifted_ = false;  // the list drew the pressed cubes: a roof was lifted
+  // The field's buffers (or a dummy), and the pipelines' variant.
+  VkBuffer fieldTiles_ = VK_NULL_HANDLE, fieldBricks_ = VK_NULL_HANDLE;
+  VkBuffer fieldDummy_ = VK_NULL_HANDLE;
+  VmaAllocation fieldDummyMemory_ = VK_NULL_HANDLE;
+  bool fieldSun_ = false, builtFieldSun_ = false;
+  const ShaderLibrary* shaders_ = nullptr;
+  const PipelineCache* cache_ = nullptr;
+  // The texel cache.
+  struct CacheImage {
+    VkImage image = VK_NULL_HANDLE;
+    VmaAllocation memory = VK_NULL_HANDLE;
+    VkImageView view = VK_NULL_HANDLE;
+  };
+  CacheImage keyImage_;
+  VkRenderPass keyRenderPass_ = VK_NULL_HANDLE, shadeRenderPass_ = VK_NULL_HANDLE, loadRenderPass_ = VK_NULL_HANDLE;
+  VkFramebuffer keyFramebuffer_ = VK_NULL_HANDLE, shadeFramebuffer_ = VK_NULL_HANDLE;
+  VkBuffer table_ = VK_NULL_HANDLE, pixelSlots_ = VK_NULL_HANDLE;
+  VmaAllocation tableMemory_ = VK_NULL_HANDLE, pixelSlotMemory_ = VK_NULL_HANDLE;
+  uint32_t slots_ = 0;
+  VkExtent2D cacheExtent_{}, sceneExtent_{};
+  bool cacheWanted_ = false, builtCache_ = false;
+  VkDescriptorSetLayout insertSetLayout_ = VK_NULL_HANDLE;
+  VkPipelineLayout insertLayout_ = VK_NULL_HANDLE;
+  VkDescriptorPool insertPool_ = VK_NULL_HANDLE;
+  VkDescriptorSet insertSet_ = VK_NULL_HANDLE;
+  VkPipeline insertPipeline_ = VK_NULL_HANDLE, evictPipeline_ = VK_NULL_HANDLE;
+  bool tableFresh_ = false;     // the table just made: zeroed before its first use
+  uint32_t cacheFrame_ = 0;     // frames recorded: when a slot was last seen
+  int64_t lastTick_ = 0;        // the world tick the sun's rays last fired for
+  bool sunSeen_ = false;
+  Vec3 lastSun_{0, 1, 0};       // last frame's sun: a jump restarts the rays
+  // The field's sun a listed texel (shaders/texelsun.slang).
+  VkBuffer list_ = VK_NULL_HANDLE;
+  VmaAllocation listMemory_ = VK_NULL_HANDLE;
+  VkDescriptorSetLayout sunSetLayout_ = VK_NULL_HANDLE;
+  VkPipelineLayout sunLayout_ = VK_NULL_HANDLE;
+  VkDescriptorSet sunSet_ = VK_NULL_HANDLE;
+  VkPipeline argsPipeline_ = VK_NULL_HANDLE, texelSunPipeline_ = VK_NULL_HANDLE, texelBlendPipeline_ = VK_NULL_HANDLE;
+  VkQueryPool stepQueries_ = VK_NULL_HANDLE;  // profiling: the cache's steps
+  bool stepsWritten_ = false;
+  double stepMs_[6] = {};  // before the cache, its keys, insert, shade, sun; the main pass
+  VkPipeline keyPipeline_ = VK_NULL_HANDLE, keyCutPipeline_ = VK_NULL_HANDLE, keyModelPipeline_ = VK_NULL_HANDLE;
+  VkPipeline shadePipeline_ = VK_NULL_HANDLE, shadeModelPipeline_ = VK_NULL_HANDLE, readPipeline_ = VK_NULL_HANDLE;
   // Interiors: the lift mask (set 0, binding 7) and the faces lifted blocks hide.
   InteriorFrame interior_;
   VkBuffer liftBuffer_ = VK_NULL_HANDLE;
@@ -438,6 +541,25 @@ class TerrainPass {
   Vec3 sortedFor_{0, 0, 0};
   const World* meshedWorld_ = nullptr;
   uint64_t meshedRevision_ = UINT64_MAX;
+  Vec3 meshLo_{0, 0, 0}, meshHi_{0, 0, 0};  // the mesh's bounds, metres
+  // The sun map (terrain_sunmap.cpp; shaders/fieldcommon.slang sunMapParams).
+  static constexpr size_t kSunMapWords = 32;
+  VkRenderPass sunMapRenderPass_ = VK_NULL_HANDLE;
+  VkSampler sunMapSampler_ = VK_NULL_HANDLE;
+  VkPipeline sunMapPipeline_ = VK_NULL_HANDLE, sunMapModelPipeline_ = VK_NULL_HANDLE;
+  CacheImage sunMapColour_, sunMapDepth_;
+  VkFramebuffer sunMapFramebuffer_ = VK_NULL_HANDLE;
+  VkBuffer sunMapParams_ = VK_NULL_HANDLE;
+  VmaAllocation sunMapParamsMemory_ = VK_NULL_HANDLE;
+  std::array<uint32_t, kSunMapWords> sunMapWords_{};
+  uint32_t sunMapSize_ = 0, sunMapDraws_ = 0;
+  int sunMapSide_ = 8;
+  bool sunMapOn_ = false, sunMapCleared_ = false, sunMapDirty_ = true;
+  Vec3 sunMapSun_{0, -2, 0}, sunMapLo_{0, 0, 0}, sunMapHi_{0, 0, 0};
+  std::array<double, 2> sunMapCentre_{};
+  const World* sunMapWorld_ = nullptr;
+  uint64_t sunMapMesh_ = UINT64_MAX, sunMapModels_ = UINT64_MAX;
+  uint64_t sunMapBoundsMesh_ = UINT64_MAX, sunMapBoundsModels_ = UINT64_MAX;
 };
 
 }  // namespace bxbe

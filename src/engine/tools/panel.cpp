@@ -37,7 +37,38 @@ SidePanel::SidePanel(Host& host, Editor& editor, const Cvar& phone) : host_(host
     cvarControl(cvars, "perf_graph", "perf panel");
     cvarControl(cvars, "devui_theme", "panel theme");
   });
-  addDebugSection("Light", [&cvars] { cvarControl(cvars, "boxlight", "box light"); });
+  addDebugSection("Light", [&cvars] {
+    cvarControl(cvars, "boxlight", "box light");
+    cvarControl(cvars, "sun_shadow", "sun shadow (tier b)");
+    cvarControl(cvars, "sun_size", "sun size (rad)", true);
+    cvarControl(cvars, "sun_map", "far sun shadow (tier b)");
+  });
+  addDebugSection("Tone mapping", [&cvars] {
+    cvarControl(cvars, "tonemap", "tone mapping (agx)");
+    cvarControl(cvars, "agx_look", "AgX look");
+    cvarControl(cvars, "agx_contrast", "AgX contrast", true);
+    cvarControl(cvars, "agx_saturation", "AgX saturation", true);
+    cvarControl(cvars, "autoexposure", "auto exposure");
+    cvarControl(cvars, "exposure", "fixed exposure (EV)", true);
+    cvarControl(cvars, "exposure_bias", "auto: bias (EV)", true);
+    cvarControl(cvars, "exposure_min", "auto: darkest (EV)", true);
+    cvarControl(cvars, "exposure_max", "auto: brightest (EV)", true);
+    cvarControl(cvars, "exposure_dark", "auto: into the dark (s)", true);
+    cvarControl(cvars, "exposure_light", "auto: into the light (s)", true);
+  });
+  addDebugSection("Sky", [&cvars] {  // render/skylight.h
+    cvarControl(cvars, "sky_brightness", "brightness", true);
+    cvarControl(cvars, "sky_rayleigh", "Rayleigh (blue)", true);
+    cvarControl(cvars, "sky_mie", "Mie (haze, glow)", true);
+    cvarControl(cvars, "sky_mie_g", "Mie's lobe", true);
+    cvarControl(cvars, "sky_ozone", "ozone (twilight)", true);
+    cvarControl(cvars, "sky_albedo", "ground albedo", true);
+    cvarControl(cvars, "sky_ambient", "ambient gain", true);
+    cvarControl(cvars, "aerial_density", "aerial density", true);
+    cvarControl(cvars, "moon_light", "moon's light", true);
+    cvarControl(cvars, "moon_blue", "moon's blue", true);
+    cvarControl(cvars, "night_sky", "night sky floor", true);
+  });
 }
 
 void SidePanel::addDebugSection(const std::string& name, std::function<void()> draw, bool open) {

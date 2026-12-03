@@ -5,16 +5,20 @@
 #include <chrono>
 #include <cmath>
 #include <format>
+#include <climits>
 #include <limits>
 #include <unordered_map>
 #include <unordered_set>
 
 #include "engine/world/block.h"
+#include "engine/world/materials.h"
 #include "engine/world/world.h"
 
 namespace bxbe {
 
 double FieldLayout::voxelMetres() const { return kBlockMetres / voxels; }
+
+double sunPenumbraCapVoxels(double voxelMetres) { return std::min(kSunPenumbraCap / voxelMetres, kFieldBand - 1.0); }
 
 FieldLayout fieldLayout(int voxels) {
   FieldLayout l;
@@ -23,8 +27,11 @@ FieldLayout fieldLayout(int voxels) {
   while (l.voxels % l.bricks) ++l.bricks;
   l.brick = l.voxels / l.bricks;
   l.words = (l.tileBricks() + 31) / 32;
+  l.leafWords = (kGrid * kGrid * kGrid + 31) / 32;
   return l;
 }
+
+double leafExtinction() { return -std::log(kLeafPass) / (kBlockMetres / kLightCells); }
 
 FieldLayout fieldLayout() { return fieldLayout(worldScale().field); }
 
@@ -94,17 +101,18 @@ class TileBuilder {
   }
 
   // Tile (local) from its boxes; whole: a part fills it.
-  void build(int lx, int ly, int lz, std::span<const VoxBox> boxes, bool whole) {
+  void build(int lx, int ly, int lz, std::span<const VoxBox> boxes, bool whole, std::span<const uint32_t> leaves) {
     const int n = L_.bricks, nb = L_.tileBricks(), b = L_.brick, W = L_.words;
     uint32_t* entry = &f_.tiles[static_cast<size_t>(f_.region.block(lx, ly, lz)) * L_.stride()];
     // What it had: its stored bricks, given back (reused if the new ones fit).
     uint32_t oldCount = 0;
     for (int w = 0; w < W; ++w) oldCount += std::popcount(entry[1 + w]);
     const uint32_t oldFirst = entry[0];
-    std::fill(entry, entry + L_.stride(), 0u);
+    std::fill(entry, entry + L_.distFirstAt(), 0u);  // the band's words stay (buildBand redoes them)
     entry[0] = kNoBricks;
     uint32_t* stored = entry + 1;
     uint32_t* full = entry + 1 + W;
+    std::copy(leaves.begin(), leaves.end(), entry + 1 + 2 * W);
     std::vector<uint32_t> keep;
     if (whole) {
       setBits(full, 0, nb);
@@ -179,7 +187,6 @@ std::unordered_map<int64_t, std::vector<const ModelBox*>> cubesByTile(const BoxR
                                                                      const std::unordered_set<int64_t>* only) {
   std::unordered_map<int64_t, std::vector<const ModelBox*>> out;
   for (const ModelBox& m : models) {
-    if (m.medium > 0) continue;  // leaves: not in the field yet
     const auto t = cubeTiles(m);
     for (int z = std::max(t[4], r.lo[2]); z <= std::min(t[5], r.lo[2] + r.size[2] - 1); ++z) {
       for (int y = std::max(t[2], r.lo[1]); y <= std::min(t[3], r.lo[1] + r.size[1] - 1); ++y) {
@@ -200,15 +207,36 @@ void buildTile(TileBuilder& tb, const Field& f, const World& world, int x, int y
   boxes.clear();
   bool whole = false;
   if (const Block* block = world.block(x, y, z)) {
-    for (const Box36& b : blockBoxes(*block)) {
-      if (b[0] <= 0 && b[2] <= 0 && b[4] <= 0 && b[1] >= kTile36 && b[3] >= kTile36 && b[5] >= kTile36) whole = true;
-      boxes.push_back(partVoxels(b, F));
+    for (const Part& p : block->view()) {
+      if (isGlassMaterial(p.material) || isTranslucentMaterial(p.material)) continue;  // light passes
+      for (const Box36& b : partBoxes(p)) {
+        if (b[0] <= 0 && b[2] <= 0 && b[4] <= 0 && b[1] >= kTile36 && b[3] >= kTile36 && b[5] >= kTile36) whole = true;
+        boxes.push_back(partVoxels(b, F));
+      }
     }
   }
-  if (cubes && !whole) {
-    for (const ModelBox* m : *cubes) boxes.push_back(cubeVoxels(*m, {x, y, z}, F));
+  uint32_t leaves[8] = {};
+  if (cubes) {
+    const int g = kModelUnits / kGrid;  // a Grid cell's texels
+    for (const ModelBox* m : *cubes) {
+      if (m->medium <= 0) {
+        if (!whole) boxes.push_back(cubeVoxels(*m, {x, y, z}, F));
+        continue;
+      }
+      // A leaf cell: the Grid cell of this tile its centre is in.
+      int c[3];
+      const int tile[3] = {x, y, z};
+      bool in = true;
+      for (int a = 0; a < 3; ++a) {
+        const int centre = (m->min[a] + m->max[a]) / 2 - (kModelUnits * tile[a] - kModelUnits / 2);
+        c[a] = centre >= 0 ? centre / g : -1;
+        in = in && c[a] >= 0 && c[a] < kGrid;
+      }
+      if (in) setBit(leaves, cellAt(c[0], c[1], c[2]));
+    }
   }
-  tb.build(x - f.region.lo[0], y - f.region.lo[1], z - f.region.lo[2], boxes, whole);
+  tb.build(x - f.region.lo[0], y - f.region.lo[1], z - f.region.lo[2], boxes, whole,
+           std::span<const uint32_t>(leaves, static_cast<size_t>(f.layout.leafWords)));
 }
 
 bool inside(const BoxRegion& r, int x, int y, int z) {
@@ -258,13 +286,47 @@ uint32_t Field::usedTiles() const {
   uint32_t n = 0;
   for (size_t t = 0; t < tiles.size(); t += layout.stride()) {
     bool any = false;
-    for (int w = 0; w < 2 * layout.words; ++w) any = any || tiles[t + 1 + w];
+    for (int w = 0; w < 2 * layout.words + layout.leafWords; ++w) any = any || tiles[t + 1 + w];
     n += any;
   }
   return n;
 }
 
+void Field::findTop(int lx, int lz) {
+  int32_t top = -1;
+  for (int y = region.size[1] - 1; y >= 0 && top < 0; --y) {
+    const uint32_t* e = &tiles[static_cast<size_t>(region.block(lx, y, lz)) * layout.stride()];
+    for (int w = 0; w < 2 * layout.words + layout.leafWords; ++w) {
+      if (e[1 + w]) top = y;
+    }
+    for (int w = 0; w < layout.words; ++w) {
+      if (e[layout.distMaskAt() + w]) top = y;  // the band over the top: the cone reads it
+    }
+  }
+  tops[static_cast<size_t>(lz * region.size[0] + lx)] = top;
+}
+
+void Field::findGroupTop(int gx, int gz) {
+  int32_t top = -1;
+  for (int z = gz * kFieldGroup; z < std::min((gz + 1) * kFieldGroup, region.size[2]); ++z) {
+    for (int x = gx * kFieldGroup; x < std::min((gx + 1) * kFieldGroup, region.size[0]); ++x) {
+      top = std::max(top, tops[static_cast<size_t>(z * region.size[0] + x)]);
+    }
+  }
+  groupTops[static_cast<size_t>(gz * groupsX() + gx)] = top;
+}
+
+bool Field::leafy(int x, int y, int z) const {
+  const auto D = dims();
+  if (x < 0 || y < 0 || z < 0 || x >= D[0] || y >= D[1] || z >= D[2]) return false;
+  const int F = layout.voxels, gs = F / kGrid;
+  const uint32_t* entry = &tiles[static_cast<size_t>(region.block(x / F, y / F, z / F)) * layout.stride()];
+  return bit(entry + 1 + 2 * layout.words, cellAt(x % F / gs, y % F / gs, z % F / gs));
+}
+
 namespace {
+
+constexpr double kPassGone = 1e-3;  // leaves let so little through the march stops
 
 // The march's set-up: the ray clipped to the region, its first voxel.
 struct MarchStart {
@@ -316,7 +378,7 @@ void leaveBox(const double o[3], const double d[3], const double inv[3], const i
 
 }  // namespace
 
-FieldHit marchField(const Field& f, const Vec3& origin, const Vec3& dir, double maxT, int maxSteps) {
+FieldHit marchField(const Field& f, const Vec3& origin, const Vec3& dir, double maxT, int maxSteps, double coneR) {
   const double o[3] = {origin.x, origin.y, origin.z}, d[3] = {dir.x, dir.y, dir.z};
   const double inv[3] = {d[0] ? 1 / d[0] : 0, d[1] ? 1 / d[1] : 0, d[2] ? 1 / d[2] : 0};
   const auto D = f.dims();
@@ -324,6 +386,11 @@ FieldHit marchField(const Field& f, const Vec3& origin, const Vec3& dir, double 
   MarchStart s = marchStart(D, o, d, maxT);
   if (!s.ok) return h;
   const int F = f.layout.voxels, b = f.layout.brick, n = f.layout.bricks, W = f.layout.words, S = f.layout.stride();
+  const int LW = f.layout.leafWords, gs = F / kGrid;
+  const double k = leafExtinction() * f.layout.voxelMetres();  // a voxel's length of leaves
+  const bool cone = coneR > 0;
+  const double capR = sunPenumbraCapVoxels(f.layout.voxelMetres());  // the penumbra's widest, voxels
+  const int DM = f.layout.distMaskAt();
   double t = s.t;
   std::array<int, 3> v = s.v;
   int axis = s.axis;
@@ -331,41 +398,100 @@ FieldHit marchField(const Field& f, const Vec3& origin, const Vec3& dir, double 
     if (t > maxT || v[0] < 0 || v[1] < 0 || v[2] < 0 || v[0] >= D[0] || v[1] >= D[1] || v[2] >= D[2]) return h;
     const int tile[3] = {v[0] / F, v[1] / F, v[2] / F};
     const uint32_t* entry = &f.tiles[static_cast<size_t>(f.region.block(tile[0], tile[1], tile[2])) * S];
-    bool any = false;
+    bool any = false, leafTile = false;
+    const bool reading = cone;
+    if (reading) {
+      for (int w = 0; w < W; ++w) any = any || entry[DM + w];
+    }
     for (int w = 0; w < 2 * W; ++w) any = any || entry[1 + w];
-    if (!any) {
-      const int lo[3] = {tile[0] * F, tile[1] * F, tile[2] * F};
-      const int hi[3] = {lo[0] + F - 1, lo[1] + F - 1, lo[2] + F - 1};
+    for (int w = 0; w < LW; ++w) leafTile = leafTile || entry[1 + 2 * W + w];
+    if (!any && !leafTile) {
+      // Above its group's top: the group, up to the region's, in one step;
+      // above its column's, the column.
+      const int g[2] = {tile[0] / kFieldGroup, tile[2] / kFieldGroup};
+      const int groupTop = f.groupTops[static_cast<size_t>(g[1] * f.groupsX() + g[0])];
+      const int top = f.tops[static_cast<size_t>(tile[2] * f.region.size[0] + tile[0])];
+      int lo[3] = {tile[0] * F, tile[1] * F, tile[2] * F};
+      int hi[3] = {lo[0] + F - 1, lo[1] + F - 1, lo[2] + F - 1};
+      if (tile[1] > groupTop) {
+        lo[0] = g[0] * kFieldGroup * F, lo[1] = (groupTop + 1) * F, lo[2] = g[1] * kFieldGroup * F;
+        hi[0] = std::min(lo[0] + kFieldGroup * F, D[0]) - 1, hi[1] = D[1] - 1;
+        hi[2] = std::min(lo[2] + kFieldGroup * F, D[2]) - 1;
+      } else if (tile[1] > top) {
+        lo[1] = (top + 1) * F, hi[1] = D[1] - 1;
+      }
       leaveBox(o, d, inv, lo, hi, t, v, axis);
       continue;
     }
     const int in[3] = {v[0] - tile[0] * F, v[1] - tile[1] * F, v[2] - tile[2] * F};
+    const int gc[3] = {in[0] / gs, in[1] / gs, in[2] / gs};
+    const bool leafy = leafTile && bit(entry + 1 + 2 * W, cellAt(gc[0], gc[1], gc[2]));
+    const double t0 = t;
+    double jump = 0;  // the band's room ahead: sphere traced past it
     const int bc[3] = {in[0] / b, in[1] / b, in[2] / b};
     const int bi = bc[0] + n * (bc[1] + n * bc[2]);
     const bool full = bit(entry + 1 + W, bi);
     bool hit = full;
+    const bool band = reading && bit(entry + DM, bi);
     if (!full) {
-      if (!bit(entry + 1, bi)) {
-        const int lo[3] = {tile[0] * F + bc[0] * b, tile[1] * F + bc[1] * b, tile[2] * F + bc[2] * b};
-        const int hi[3] = {lo[0] + b - 1, lo[1] + b - 1, lo[2] + b - 1};
+      if (!bit(entry + 1, bi) && !band) {
+        // The brick, and in a tile with leaves the Grid cell too: alike all through.
+        int lo[3] = {tile[0] * F + bc[0] * b, tile[1] * F + bc[1] * b, tile[2] * F + bc[2] * b};
+        int hi[3] = {lo[0] + b - 1, lo[1] + b - 1, lo[2] + b - 1};
+        if (leafTile) {
+          for (int a = 0; a < 3; ++a) {
+            lo[a] = std::max(lo[a], tile[a] * F + gc[a] * gs);
+            hi[a] = std::min(hi[a], tile[a] * F + gc[a] * gs + gs - 1);
+          }
+        }
         leaveBox(o, d, inv, lo, hi, t, v, axis);
+        if (leafy && (h.pass *= std::exp(-k * (t - t0))) < kPassGone) return h;
         continue;
       }
-      uint32_t index = entry[0];
-      for (int w = 0; w < bi >> 5; ++w) index += std::popcount(entry[1 + w]);
-      index += std::popcount(entry[1 + (bi >> 5)] & ((1u << (bi & 31)) - 1));
-      const uint32_t* brick = &f.bricks[static_cast<size_t>(index) * kBrickWords];
-      hit = bit(brick, in[0] % b + b * (in[1] % b + b * (in[2] % b)));
+      const int vb = in[0] % b + b * (in[1] % b + b * (in[2] % b));
+      if (bit(entry + 1, bi)) {
+        uint32_t index = entry[0];
+        for (int w = 0; w < bi >> 5; ++w) index += std::popcount(entry[1 + w]);
+        index += std::popcount(entry[1 + (bi >> 5)] & ((1u << (bi & 31)) - 1));
+        hit = bit(&f.bricks[static_cast<size_t>(index) * kBrickWords], vb);
+      }
+      if (band && !hit && t >= 1) {
+        // The cone: how much room there is beside the ray here, over its width.
+        uint32_t index = entry[DM - 1];
+        for (int w = 0; w < bi >> 5; ++w) index += std::popcount(entry[DM + w]);
+        index += std::popcount(entry[DM + (bi >> 5)] & ((1u << (bi & 31)) - 1));
+        const uint32_t word = f.dists[static_cast<size_t>(index) * kDistWords + static_cast<size_t>(vb >> 3)];
+        const double dist = static_cast<double>((word >> ((vb & 7) * 4)) & 15u);
+        const double cv = std::max(dist - 0.5, 0.0) / std::min(coneR * t, capR);
+        if (cv < h.vis) h.vis = cv, h.visT = t;
+        // Nothing solid within dist - 2.5 of anywhere in this voxel (the
+        // distance is centre to centre, rounded): jump that far, as WebBXB's
+        // sphere trace did. Not through leaves (the distances don't see them).
+        if (dist >= 4 && !leafTile) jump = dist - 2.5;
+        if (h.vis <= 0) {
+          h.hit = true, h.t = t, h.voxel = v, h.axis = axis;
+          return h;
+        }
+      }
     }
     if (hit) {
       h.hit = true;
       h.t = t;
       h.voxel = v;
       h.axis = axis;
+      h.vis = 0;
+      h.visT = t;
       return h;
     }
-    const int lo[3] = {v[0], v[1], v[2]};
-    leaveBox(o, d, inv, lo, lo, t, v, axis);
+    if (jump > 0) {
+      t += jump;
+      for (int a = 0; a < 3; ++a) v[a] = static_cast<int>(std::floor(o[a] + d[a] * t));
+      axis = -1;
+    } else {
+      const int lo[3] = {v[0], v[1], v[2]};
+      leaveBox(o, d, inv, lo, lo, t, v, axis);
+    }
+    if (leafy && (h.pass *= std::exp(-k * (t - t0))) < kPassGone) return h;
   }
   return h;
 }
@@ -377,11 +503,14 @@ FieldHit marchFieldPlain(const Field& f, const Vec3& origin, const Vec3& dir, do
   FieldHit h;
   MarchStart s = marchStart(D, o, d, maxT);
   if (!s.ok) return h;
+  const double k = leafExtinction() * f.layout.voxelMetres();
   double t = s.t;
   std::array<int, 3> v = s.v;
   int axis = s.axis;
   for (; h.steps < maxSteps; ++h.steps) {
     if (t > maxT || v[0] < 0 || v[1] < 0 || v[2] < 0 || v[0] >= D[0] || v[1] >= D[1] || v[2] >= D[2]) return h;
+    const bool leafy = f.leafy(v[0], v[1], v[2]);
+    const double t0 = t;
     if (f.solid(v[0], v[1], v[2])) {
       h.hit = true;
       h.t = t;
@@ -391,6 +520,7 @@ FieldHit marchFieldPlain(const Field& f, const Vec3& origin, const Vec3& dir, do
     }
     const int lo[3] = {v[0], v[1], v[2]};
     leaveBox(o, d, inv, lo, lo, t, v, axis);
+    if (leafy && (h.pass *= std::exp(-k * (t - t0))) < kPassGone) return h;
   }
   return h;
 }
@@ -401,7 +531,10 @@ Field buildField(const World& world, const std::vector<ModelBox>& models, const 
   f.layout = fieldLayout();
   f.region = region;
   f.tiles.assign(static_cast<size_t>(region.blocks()) * f.layout.stride(), 0u);
-  for (size_t t = 0; t < f.tiles.size(); t += f.layout.stride()) f.tiles[t] = kNoBricks;
+  for (size_t t = 0; t < f.tiles.size(); t += f.layout.stride()) {
+    f.tiles[t] = kNoBricks;
+    f.tiles[t + f.layout.distFirstAt()] = kNoBricks;
+  }
   const auto cubes = cubesByTile(region, models, nullptr);
   TileBuilder tb(f);
   std::vector<VoxBox> boxes;
@@ -420,6 +553,15 @@ Field buildField(const World& world, const std::vector<ModelBox>& models, const 
     if (done.contains(k)) continue;
     const auto [x, y, z] = tileOfKey(k);
     buildTile(tb, f, world, x, y, z, &list, boxes);
+  }
+  f.buildBand({0, 0, 0}, {region.size[0] - 1, region.size[1] - 1, region.size[2] - 1});
+  f.tops.assign(static_cast<size_t>(region.size[0] * region.size[2]), -1);
+  for (int z = 0; z < region.size[2]; ++z) {
+    for (int x = 0; x < region.size[0]; ++x) f.findTop(x, z);
+  }
+  f.groupTops.assign(static_cast<size_t>(f.groupsX() * f.groupsZ()), -1);
+  for (int z = 0; z < f.groupsZ(); ++z) {
+    for (int x = 0; x < f.groupsX(); ++x) f.findGroupTop(x, z);
   }
   f.ms = msSince(t0);
   return f;
@@ -456,6 +598,24 @@ bool updateField(Field& f, const World& world, const std::vector<ModelBox>& mode
     const auto it = cubes.find(tileKey(t[0], t[1], t[2]));
     buildTile(tb, f, world, t[0], t[1], t[2], it == cubes.end() ? nullptr : &it->second, boxes);
   }
+  // The band round them (a tile reaches a band past its side), and the tops of the columns it touched.
+  if (!build.empty()) {
+    std::array<int, 3> lo{INT_MAX, INT_MAX, INT_MAX}, hi{INT_MIN, INT_MIN, INT_MIN};
+    const int reach = (kFieldBand + f.layout.voxels - 1) / f.layout.voxels;
+    for (const auto& t : build) {
+      for (int a = 0; a < 3; ++a) {
+        lo[a] = std::min(lo[a], std::max(t[a] - r.lo[a] - reach, 0));
+        hi[a] = std::max(hi[a], std::min(t[a] - r.lo[a] + reach, r.size[a] - 1));
+      }
+    }
+    f.buildBand(lo, hi);
+    for (int z = lo[2]; z <= hi[2]; ++z) {
+      for (int x = lo[0]; x <= hi[0]; ++x) f.findTop(x, z);
+    }
+    for (int z = lo[2] / kFieldGroup; z <= hi[2] / kFieldGroup; ++z) {
+      for (int x = lo[0] / kFieldGroup; x <= hi[0] / kFieldGroup; ++x) f.findGroupTop(x, z);
+    }
+  }
   f.ms = msSince(t0);
   return true;
 }
@@ -465,9 +625,7 @@ std::vector<std::array<int, 3>> modelTilesChanged(const std::vector<ModelBox>& b
   auto key = [](const ModelBox& m) { return std::tuple(m.min, m.max); };
   auto solids = [&](const std::vector<ModelBox>& list) {
     std::vector<std::tuple<std::array<int, 3>, std::array<int, 3>>> out;
-    for (const ModelBox& m : list) {
-      if (m.medium <= 0) out.push_back(key(m));
-    }
+    for (const ModelBox& m : list) out.push_back(key(m));
     std::sort(out.begin(), out.end());
     return out;
   };
@@ -493,12 +651,13 @@ std::vector<std::array<int, 3>> modelTilesChanged(const std::vector<ModelBox>& b
 
 std::string fieldSummary(const Field& f) {
   const FieldLayout& L = f.layout;
-  const double mb = static_cast<double>((f.tiles.size() + f.bricks.size()) * sizeof(uint32_t)) / (1024.0 * 1024.0);
+  const double mb =
+      static_cast<double>((f.tiles.size() + f.bricks.size() + f.dists.size()) * sizeof(uint32_t)) / (1024.0 * 1024.0);
   return std::format(
       "field: {} x {} x {} tiles from ({}, {}, {}) ({} voxels a tile, {} x {} bricks of {}), {} used, {} bricks "
-      "stored, {} full, {} left by edits; {:.2f} MB; last built in {:.1f} ms",
+      "stored, {} full, {} left by edits, {} in the distance band; {:.2f} MB; last built in {:.1f} ms",
       f.region.size[0], f.region.size[1], f.region.size[2], f.region.lo[0], f.region.lo[1], f.region.lo[2], L.voxels,
-      L.bricks, L.bricks, L.brick, f.usedTiles(), f.storedBricks(), f.fullBricks(), f.leaked, mb, f.ms);
+      L.bricks, L.bricks, L.brick, f.usedTiles(), f.storedBricks(), f.fullBricks(), f.leaked, f.bandBricks(), mb, f.ms);
 }
 
 }  // namespace bxbe

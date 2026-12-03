@@ -19,7 +19,7 @@ struct Params {
   float4 sun;                     // xyz toward the sun, w its light
   float4 light;                   // x the ambient, y the sky floor, z 1 with the box light on, w outside's dark
   float4 debug;                   // x the shading left out, yzw the lift mask's origin
-  float4 misc;                    // x seconds (animated textures)
+  float4 misc;                    // x seconds (animated textures); y the picture's width, z where the texel table's data start
 };
 [[vk::push_constant]] ConstantBuffer<Params> params;
 
@@ -32,6 +32,12 @@ static const float kPi = 3.14159265;
 static const float kAmbientDiffuse = 0.95;
 
 #include "cardshadow.slang"
+// Tier B's field (render/field_pass.h), for the sun marched through it (kFieldSun).
+[[vk::binding(14, 0)]] StructuredBuffer<uint> fieldTiles;
+[[vk::binding(15, 0)]] StructuredBuffer<uint> fieldBricks;
+#include "fieldcommon.slang"
+#include "texelcache.slang"
+#include "skycommon.slang"
 
 struct VertexOut {
   float4 position : SV_Position;
@@ -87,9 +93,9 @@ float3 texelCentre(float3 p, float3 n) {
 // The face lit, its texel's alpha in a. Faces with translucent texels are
 // drawn by fsBlend (alpha blended, farthest first), the rest by fsMain
 // (a texel under half alpha discarded).
-float4 shadeModel(VertexOut in) {
-  const int dir = in.q0.w & 7;
-  const float3 n = normalOf(dir);
+// The face's art at this texel (animated frames, tiling).
+float4 modelAlbedo(VertexOut in) {
+  const float3 n = normalOf(in.q0.w & 7);
   const int3 m = int3(floor(in.world / kTexelMetres - n * 0.01));
   int2 px = int2(in.q2.y + in.q2.z * m[in.q2.x], in.q3.x + in.q3.y * m[in.q2.w]);
   // A tiling texture (a tree's bark): the pixel taken round the tile.
@@ -97,7 +103,13 @@ float4 shadeModel(VertexOut in) {
   if (wrap > 0) px = ((px % wrap) + wrap) % wrap;
   const int frames = in.q1.w & 255, frameH = (in.q1.w >> 8) & 0xFFFF, frameMs = in.q0.w >> 4;
   if (frames > 1 && frameMs > 0) px.y += (int(params.misc.x * 1000.0 / float(frameMs)) % frames) * frameH;
-  const float4 albedo = atlas.Load(int4(in.q3.zw + px, 0, 0));
+  return atlas.Load(int4(in.q3.zw + px, 0, 0));
+}
+
+float4 shadeModel(VertexOut in) {
+  const int dir = in.q0.w & 7;
+  const float3 n = normalOf(dir);
+  const float4 albedo = modelAlbedo(in);
   if (albedo.a < 1.0 / 255.0) discard;
   const float outside = outsideShade(in.world, params.debug.yzw, params.light.w);
   if (((in.q0.w >> 3) & 1) != 0) return float4(albedo.rgb * outside, albedo.a);  // a light: unlit
@@ -106,12 +118,26 @@ float4 shadeModel(VertexOut in) {
   lit.sun = float3(1.0, 1.0, 1.0);
   lit.sky = 1.0;
   lit.lamp = float3(0.0, 0.0, 0.0);
-  if (params.light.z > 0.5 && (uint(params.debug.x) & 4u) == 0) lit = boxLitAt(texelCentre(in.world, n), n);
+  if ((uint(params.light.z) & 1u) != 0 && (uint(params.debug.x) & 4u) == 0) lit = boxLitAt(texelCentre(in.world, n), n);
   const float3 at = texelCentre(in.world, n);
   const float contact = cards[0].x > 0.5 ? spriteContact(at) : 1.0;  // a sprite beside or on it
-  const float ambient = params.light.x * kAmbientDiffuse * lerp(params.light.y, 1.0, lit.sky);
-  float3 sun = params.sun.w * lit.sun * max(dot(n, params.sun.xyz), 0.0);
+  const float3 ambient = skyIrradiance(n) * (kAmbientDiffuse * lerp(params.light.y, 1.0, lit.sky));
+  float3 sun = skyLight(params.sun.w) * lit.sun * max(dot(n, params.sun.xyz), 0.0);
+  if (kFieldSun) {
+    // Tier B: the field's sun at the texel (terrain.slang has the same).
+    const float nl = max(dot(n, params.sun.xyz), 0.0);
+    sun = float3(0.0, 0.0, 0.0);
+    if (nl > 0.0 && params.sun.w > 0.0 && params.sun.y > 0.0) {
+      float v = gDeferSun ? 1.0 : fieldSun(at, n, params.sun.xyz);  // deferred: texelsun.slang
+      if (v > 0.0 && cards[0].x > 0.5 && (uint(params.debug.x) & 1u) == 0) v *= sunCards(at, asfloat(fieldTiles[9]), asfloat(fieldTiles[11]) * asfloat(fieldTiles[3]));
+      sun = float3(v, v, v) * skyLight(params.sun.w * nl);
+    }
+  }
   if (any(lit.lamp > 0.0) && cards[0].x > 0.5 && (uint(params.debug.x) & 1u) == 0) lit.lamp *= lampCards(at, n);
+  if (gDeferSun && kFieldSun) {
+    gSunPart = albedo.rgb * sun * contact / kPi * outside;
+    sun = float3(0.0, 0.0, 0.0);
+  }
   return float4(albedo.rgb * (ambient + sun + lit.lamp) * contact / kPi * outside, albedo.a);
 }
 
@@ -119,10 +145,50 @@ float4 shadeModel(VertexOut in) {
 float4 fsMain(VertexOut in) : SV_Target {
   const float4 c = shadeModel(in);
   if (c.a < 0.5) discard;
-  return float4(c.rgb, 1.0);
+  return float4(skyAerial(c.rgb, in.world), 1.0);
 }
 
 [shader("fragment")]
 float4 fsBlend(VertexOut in) : SV_Target {
-  return shadeModel(in);
+  const float4 c = shadeModel(in);
+  return float4(skyAerial(c.rgb, in.world), c.a);
+}
+
+// --- The texel cache (Tier B, texelcache.slang: the visible-texel table) ---
+uint2 modelKey(VertexOut in, out float3 c) {
+  const float3 n = normalOf(in.q0.w & 7);
+  c = texelCentre(in.world, n);
+  return texelKey(c, faceCode(n) + 8u);
+}
+
+[shader("fragment")]
+KeyOut fsKey(VertexOut in) {
+  float3 c;
+  KeyOut o;
+  o.key = modelKey(in, c);
+  if (modelAlbedo(in).a < 0.5) discard;
+  return o;
+}
+
+[shader("fragment")]
+void fsShade(VertexOut in) {
+  float3 c;
+  const uint2 key = modelKey(in, c);
+  uint slot;
+  if (!texelClaimed(in.position.xy, uint(params.misc.y), key, slot)) return;
+  VertexOut v = in;
+  v.world = c;
+  gDeferSun = true;
+  const float3 base = shadeModel(v).rgb;
+  const float3 n = normalOf(in.q0.w & 7);
+  float3 at, as;
+  skyAerialParts(c, at, as);  // the read adds the parts: the aerial goes on both
+  texelStore(slot, base * at + as, gSunPart * at, c, n, faceCode(n) + 8u);
+}
+
+// The sun map (terrain.slang fsSunMap): the model's solid faces, through vsMain
+// with the sun's rows.
+[shader("fragment")]
+float fsSunMap(VertexOut in) : SV_Target {
+  return dot(in.world, params.sun.xyz) - params.sun.w;
 }

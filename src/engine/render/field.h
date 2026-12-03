@@ -4,19 +4,34 @@
 //
 // Occupancy, not a distance field: a voxel is solid or it isn't, at the
 // world scale's field density (scale.h: BoxBlade's 24 a block, 6.25 cm). Its
-// geometry is what the blocks' parts take (block.h partBoxes: a slope's
-// twelve steps, steps by the step) and the placed models' solid cubes; a
-// voxel is solid when its centre is inside one. Leaves (ModelBox::medium)
-// and what light passes (glass) aren't told apart yet: leaves are left out,
-// glass is solid.
+// geometry is what the blocks' opaque parts take (block.h partBoxes: a
+// slope's twelve steps, steps by the step) and the placed models' solid
+// cubes; a voxel is solid when its centre is inside one. Glass and
+// translucent parts aren't in it (light passes; their tint is the box
+// light's for now). Leaves are a mask of Grid cells a tile: a march through
+// one is dimmed (kLeafPass a box light cell), not stopped.
 //
 // Stored as a shallow brick map: a tile (block) is n x n x n BRICKS of b x b x b
 // voxels (n b = the field density, b at most 8: 3 of 8 at 24, one a Grid
 // cell; 2 of 8 at 16; 2 of 6 at 12). A tile's entry is its first brick in the
 // pool, then two masks of n³ bits: the bricks stored (some voxels solid),
-// the bricks full (every voxel solid, nothing stored). A brick is 16 u32s,
+// the bricks full (every voxel solid, nothing stored); then the Grid cells
+// holding leaves, a bit each (block.h cellAt). A brick is 16 u32s,
 // b³ bits used, voxel (x, y, z) bit x + b (y + b z). An empty tile's masks are
 // zero; a tile of full blocks stores nothing.
+//
+// The distance band (field_band.cpp), for the sun's cone (WebBXB's
+// min(d / (R t))): every brick that isn't full and is within kFieldBand
+// voxels of a solid one keeps each voxel's distance to the nearest solid
+// voxel (centre to centre, in voxels, 4 bits: kFieldBand means that far or
+// more). A tile's entry ends with its first band brick in the distance pool
+// and a mask of its bricks in the band. Worked out on the CPU, a tile at a
+// time with a halo of the band (a separable distance transform), across threads.
+//
+// Each tile column keeps its top: the highest tile with anything in it
+// (-1 for none), and each group of kFieldGroup x kFieldGroup columns the
+// highest of theirs. Above a group's top a march leaves the group in one
+// step; above a column's, the column.
 //
 // The march (marchField; shaders/fieldcommon.slang is the same, line for
 // line) steps the ray across what it meets: an empty tile in one step, an
@@ -47,7 +62,12 @@ struct FieldLayout {
   int brick = 8;    // along a brick, in voxels
   int bricks = 3;   // along a tile, in bricks
   int words = 1;    // u32s of a tile's brick mask
-  int stride() const { return 1 + 2 * words; }       // u32s of a tile's entry
+  int leafWords = 1;  // u32s of a tile's leaf mask (a bit a Grid cell)
+  int stride() const { return 2 + 3 * words + leafWords; }  // u32s of a tile's entry
+  // Where in an entry: the leaf mask, the first band brick, the band mask.
+  int leafAt() const { return 1 + 2 * words; }
+  int distFirstAt() const { return 1 + 2 * words + leafWords; }
+  int distMaskAt() const { return 2 + 2 * words + leafWords; }
   int tileBricks() const { return bricks * bricks * bricks; }
   double voxelMetres() const;
 };
@@ -55,8 +75,19 @@ struct FieldLayout {
 FieldLayout fieldLayout(int voxels);
 FieldLayout fieldLayout();  // the world scale's
 
-inline constexpr int kBrickWords = 16;  // u32s of a brick: 512 bits
+inline constexpr int kBrickWords = 16;
+inline constexpr int kFieldGroup = 4;
+inline constexpr int kFieldBand = 15;  // voxels: the distance band's reach (about a metre at 24)
+// The cone's penumbra at its widest, metres (WebBXB's SUN_PENUMBRA_CAP): past
+// where R t outgrows the band it stays this wide, rather than the shadow going
+// hard (and narrower) there. Never more than the band less a voxel, or open
+// air (a band distance of kFieldBand) would read as half shadowed.
+inline constexpr double kSunPenumbraCap = 0.75;
+double sunPenumbraCapVoxels(double voxelMetres);
+inline constexpr int kDistWords = 64;  // u32s of a band brick: 4 bits a voxel  // tile columns a side of a group (its top skips them together)  // u32s of a brick: 512 bits
 inline constexpr uint32_t kNoBricks = 0xFFFFFFFF;
+// How much light a metre of leaves lets through, as exp(-k metres): kLeafPass a box light cell.
+double leafExtinction();
 
 class Field {
  public:
@@ -64,7 +95,20 @@ class Field {
   BoxRegion region;  // its n is the layout's voxels
   std::vector<uint32_t> tiles;   // stride() u32s a tile, in region.block order
   std::vector<uint32_t> bricks;  // kBrickWords a brick
+  std::vector<int32_t> tops;     // a tile column's top (local tile y, -1 empty), x fastest
+  std::vector<int32_t> groupTops;  // a group's: the highest of its columns', x fastest
+  int groupsX() const { return (region.size[0] + kFieldGroup - 1) / kFieldGroup; }
+  int groupsZ() const { return (region.size[2] + kFieldGroup - 1) / kFieldGroup; }
+  void findGroupTop(int gx, int gz);
   uint32_t leaked = 0;           // bricks no tile points at (left by edits)
+  std::vector<uint32_t> dists;   // the band's bricks, kDistWords each
+  uint32_t distLeaked = 0;
+  // Local voxel (x, y, z)'s distance to the nearest solid voxel, 0 to
+  // kFieldBand (that or more: off the band, or off the region).
+  int distance(int x, int y, int z) const;
+  // The band and its distances for tiles lo .. hi (local, inclusive), from the bricks as they are.
+  void buildBand(const std::array<int, 3>& lo, const std::array<int, 3>& hi);
+  uint32_t bandBricks() const { return static_cast<uint32_t>(dists.size() / kDistWords) - distLeaked; }
   double ms = 0;                 // how long the last build or update took
 
   std::array<int, 3> dims() const;  // in voxels
@@ -74,7 +118,9 @@ class Field {
   bool solid(int x, int y, int z) const;
   uint32_t storedBricks() const { return static_cast<uint32_t>(bricks.size() / kBrickWords) - leaked; }
   uint32_t fullBricks() const;
-  uint32_t usedTiles() const;  // with any solid voxel
+  uint32_t usedTiles() const;  // with any solid voxel or leaf
+  bool leafy(int x, int y, int z) const;  // local voxel: in a Grid cell of leaves
+  void findTop(int lx, int lz);           // a column's top worked out again
 };
 
 // A march's end, in local voxels: t along dir (in voxels when dir is unit),
@@ -85,9 +131,15 @@ struct FieldHit {
   std::array<int, 3> voxel{};
   int axis = -1;
   int steps = 0;
+  double pass = 1;  // what the leaves crossed let through (on a hit, those before it)
+  double vis = 1;   // the cone's: min (d - 1/2) / (R t) over the band's voxels it crossed
+  double visT = 1e30;  // the t it was least at (the blocker, for the penumbra's width there); at a hit, t
 };
-// From o (local voxels) along dir, at most maxT along it and maxSteps steps.
-FieldHit marchField(const Field& f, const Vec3& o, const Vec3& dir, double maxT, int maxSteps = 4096);
+// From o (local voxels) along dir (unit), at most maxT along it and maxSteps
+// steps. coneR: the cone's radius a voxel along (tan of its half angle); 0
+// marches the ray alone. The cone reads the band's voxels it crosses while
+// R t is inside the band.
+FieldHit marchField(const Field& f, const Vec3& o, const Vec3& dir, double maxT, int maxSteps = 4096, double coneR = 0);
 // The same walk a voxel at a time, reading solid(): the reference marchField skips through.
 FieldHit marchFieldPlain(const Field& f, const Vec3& o, const Vec3& dir, double maxT, int maxSteps = 1 << 20);
 
@@ -100,7 +152,7 @@ Field buildField(const World& world, const std::vector<ModelBox>& models, const 
 bool updateField(Field& f, const World& world, const std::vector<ModelBox>& models,
                  std::span<const std::array<int, 3>> tiles);
 // The tiles the cubes that are in one list but not the other reach into
-// (solid cubes only: what the field takes).
+// (solid cubes and leaf cells: what the field takes).
 std::vector<std::array<int, 3>> modelTilesChanged(const std::vector<ModelBox>& before,
                                                   const std::vector<ModelBox>& after);
 // "field: 96 x 9 x 96 tiles (24 voxels, bricks 3 x 8), 3021 used, 1402 bricks stored, 50112 full; 1.2 MB; built in 8.1 ms"

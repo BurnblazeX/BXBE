@@ -28,6 +28,7 @@
 #include <utility>
 
 #include "engine/render/camera.h"
+#include "engine/render/skylight.h"
 #include "engine/sim/clock.h"
 #include "engine/world/world.h"
 #include "game/art.h"
@@ -111,6 +112,7 @@ class Game {
   PanelIcons icons_;
   SidePanel panel_;
   DebugViews views_;
+  SkyLight sky_;  // the atmosphere: the sun's colour, the ambient, the sky
 };
 
 }  // namespace bxbe

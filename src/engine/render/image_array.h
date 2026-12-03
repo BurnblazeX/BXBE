@@ -18,8 +18,9 @@ class Gpu;
 
 class ImageArray {
  public:
-  // rgba: layers x width x height x 4 bytes, rows top-down.
-  bool create(Gpu& gpu, uint32_t width, uint32_t height, uint32_t layers, VkFormat format, const uint8_t* rgba);
+  // rgba: layers x width x height x pixelBytes, rows top-down.
+  bool create(Gpu& gpu, uint32_t width, uint32_t height, uint32_t layers, VkFormat format, const uint8_t* rgba,
+              uint32_t pixelBytes = 4);
   void destroy();
   // The copy, if it hasn't been made yet. Before the render pass.
   void recordUpload(VkCommandBuffer cmd);

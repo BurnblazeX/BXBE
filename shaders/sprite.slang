@@ -23,6 +23,11 @@ struct Params {
 
 // The sheets: one layer an animation, rows top-down as the PNGs have them.
 [[vk::binding(4, 0)]] Texture2DArray<float4> sheets;
+// Tier B's field (render/field_pass.h): the sun marched from each of the sprite's pixels (kFieldSun).
+[[vk::binding(14, 0)]] StructuredBuffer<uint> fieldTiles;
+[[vk::binding(15, 0)]] StructuredBuffer<uint> fieldBricks;
+#include "fieldcommon.slang"
+#include "skycommon.slang"
 
 static const float kPi = 3.14159265;
 static const float kFrame = 32.0;           // pixels a side
@@ -66,8 +71,21 @@ float4 fsMain(VertexOut in) : SV_Target {
   lit.sun = float3(1.0, 1.0, 1.0);
   lit.sky = 1.0;
   lit.lamp = float3(0.0, 0.0, 0.0);
-  if (params.light.z > 0.5) lit = boxLitAt(params.card.xyz + float3(0.0, 0.01, 0.0), float3(0.0, 1.0, 0.0));
-  const float ambient = params.light.x * kAmbientDiffuse * lerp(params.light.y, 1.0, lit.sky);
-  const float3 sun = params.sun.w * lit.sun * (0.5 + 0.5 * dot(toward, params.sun.xyz));
-  return float4(albedo.rgb * (ambient + sun + lit.lamp) / kPi, 1.0);
+  if ((uint(params.light.z) & 1u) != 0) lit = boxLitAt(params.card.xyz + float3(0.0, 0.01, 0.0), float3(0.0, 1.0, 0.0));
+  // A rounded body: the mean of the ambient over its normals.
+  const float3 ambient = skyIrradianceMean() * (kAmbientDiffuse * lerp(params.light.y, 1.0, lit.sky));
+  if (kFieldSun && params.sun.w > 0.0 && params.sun.y > 0.0) {
+    // The pixel's centre on the card (vsMain's mapping), a voxel toward the
+    // sun: the field's shadow there, in whole sprite pixels.
+    const float hh = params.card.w;
+    const float3 right = float3(cos(hh), 0.0, -sin(hh)), away = float3(-sin(hh), 0.0, -cos(hh));
+    const float3 up = float3(0.0, cos(kLean), 0.0) + away * sin(kLean);
+    const float size = kFrame / kPixelsPerMetre, below = (kFrame - params.frame.w) / kPixelsPerMetre;
+    const float2 c = float2((float(pixel.x) + 0.5) / kFrame, 1.0 - (float(pixel.y) + 0.5) / kFrame);
+    const float3 p = params.card.xyz + right * ((c.x - 0.5) * size) + up * (c.y * size - below);
+    const float v = fieldSun(p, params.sun.xyz, params.sun.xyz);
+    lit.sun = float3(v, v, v);
+  }
+  const float3 sun = skyLight(params.sun.w) * lit.sun * (0.5 + 0.5 * dot(toward, params.sun.xyz));
+  return float4(skyAerial(albedo.rgb * (ambient + sun + lit.lamp) / kPi, params.card.xyz), 1.0);
 }

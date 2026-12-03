@@ -7,6 +7,7 @@
 
 #include "engine/render/field.h"
 #include "engine/world/block.h"
+#include "engine/world/materials.h"
 #include "engine/world/world.h"
 #include "engine/world/zone.h"
 #include "golden.h"
@@ -46,6 +47,17 @@ bool reference(const Field& f, const std::vector<Box36>& boxes, const std::vecto
     }
   }
   return false;
+}
+
+// The boxes of a block's opaque parts: what the field takes (glass lets light through).
+std::vector<Box36> opaqueParts(const Block* b) {
+  std::vector<Box36> out;
+  if (!b) return out;
+  for (const Part& p : b->view()) {
+    if (isGlassMaterial(p.material) || isTranslucentMaterial(p.material)) continue;
+    for (const Box36& box : partBoxes(p)) out.push_back(box);
+  }
+  return out;
 }
 
 }  // namespace
@@ -89,7 +101,7 @@ TEST_CASE("the field's voxels are what the parts and cubes take") {
         const bool cube = (gx == 4 && gy == 1 && gz == 4) || (gx == 6 && gz == 3 && gy >= 0 && gy <= 2);
         if (!block && !cube) continue;
         const Block* b = w.block(gx, gy, gz);
-        const std::vector<Box36> boxes = b ? blockBoxes(*b) : std::vector<Box36>{};
+        const std::vector<Box36> boxes = opaqueParts(b);
         // A whole block's every other voxel: they're all the same.
         const int every = !cube && b && b->count == 1 && b->first().shape == Shape::Full ? 5 : 1;
         for (int z = 0; z < F; z += every) {
@@ -106,7 +118,17 @@ TEST_CASE("the field's voxels are what the parts and cubes take") {
   }
   CHECK(checked > 100000);
   CHECK(wrong == 0);
-  // The leaf cell isn't in it; off the region is air.
+  // The leaf cell isn't solid but leafy, and dims a march through it: half a
+  // metre straight down, kLeafPass a quarter metre.
+  // Its centre, texels (120, 28, 120): tile (5, 1, 5), Grid cell (1, 2, 1), voxels 8-15, 16-23, 8-15.
+  const int lx = (5 - f.region.lo[0]) * F + 12, lz = (5 - f.region.lo[2]) * F + 12;
+  const int ly = (1 - f.region.lo[1]) * F + 20;
+  CHECK(f.leafy(lx, ly, lz));
+  CHECK_FALSE(f.solid(lx, ly, lz));
+  const FieldHit down = marchField(f, {lx + 0.5, ly + 4.1, lz + 0.5}, {0, -1, 0}, 8.2);
+  CHECK_FALSE(down.hit);
+  CHECK(down.pass == doctest::Approx(kLeafPass * kLeafPass).epsilon(0.01));
+  // Off the region is air.
   CHECK_FALSE(f.solid(-1, 0, 0));
   CHECK_FALSE(f.solid(D[0], 0, 0));
 }
@@ -128,7 +150,10 @@ TEST_CASE("the field's march skips to the voxel a voxel-by-voxel walk reaches") 
       const FieldHit a = marchField(f, o, d, 1e6);
       const FieldHit b = marchFieldPlain(f, o, d, 1e6);
       ++rays;
-      if (a.hit == b.hit && (!a.hit || (a.voxel == b.voxel && a.axis == b.axis && std::abs(a.t - b.t) < 1e-6))) ++same;
+      if (a.hit == b.hit && std::abs(a.pass - b.pass) < 1e-9 &&
+          (!a.hit || (a.voxel == b.voxel && a.axis == b.axis && std::abs(a.t - b.t) < 1e-6))) {
+        ++same;
+      }
       hits += a.hit;
       fewer += a.steps <= b.steps;
     }
@@ -150,6 +175,10 @@ TEST_CASE("a march hits the ground where the blocks' tops are") {
       int top = -1000;
       for (int y = f.region.lo[1] + f.region.size[1] - 1; y >= f.region.lo[1]; --y) {
         const Block* b = w.block(gx, y, gz);
+        if (b && (isGlassMaterial(b->first().material) || isTranslucentMaterial(b->first().material))) {
+          if (b->count == 1) continue;  // light passes: the ground's further down
+          break;
+        }
         if (b && b->count == 1 && b->first().shape == Shape::Full) {
           top = y;
           break;
@@ -236,3 +265,70 @@ TEST_CASE("a window over a wide world") {
   CHECK(g.usedTiles() > 0);
   MESSAGE(fieldSummary(f));
 }
+
+TEST_CASE("the distance band: each voxel's distance to the nearest solid one, to the band's reach") {
+  World w = loadLevel("dev_level");
+  const Field f = buildField(w, {});
+  CHECK(f.bandBricks() > 0);
+  auto brute = [&](int x, int y, int z) {
+    if (f.solid(x, y, z)) return 0;
+    int best = 1 << 20;
+    for (int dz = -kFieldBand; dz <= kFieldBand; ++dz) {
+      for (int dy = -kFieldBand; dy <= kFieldBand; ++dy) {
+        for (int dx = -kFieldBand; dx <= kFieldBand; ++dx) {
+          const int d2 = dx * dx + dy * dy + dz * dz;
+          if (d2 < best && f.solid(x + dx, y + dy, z + dz)) best = d2;
+        }
+      }
+    }
+    return std::min(kFieldBand, static_cast<int>(std::lround(std::sqrt(static_cast<double>(best)))));
+  };
+  // Voxels just over the ground and round the blocks on it.
+  std::mt19937 rng(3);
+  const auto D = f.dims();
+  int checked = 0, wrong = 0;
+  for (int i = 0; i < 4000 && checked < 300; ++i) {
+    const int x = static_cast<int>(rng() % D[0]), z = static_cast<int>(rng() % D[2]);
+    const int y = (1 - f.region.lo[1]) * f.layout.voxels + static_cast<int>(rng() % 30) - 6;
+    if (y < 0 || y >= D[1]) continue;
+    ++checked;
+    wrong += f.distance(x, y, z) != brute(x, y, z);
+  }
+  CHECK(checked >= 300);
+  CHECK(wrong == 0);
+}
+
+TEST_CASE("the cone: open sky lit whole, beside a wall a penumbra, behind it shut") {
+  World w;
+  Part stone;
+  stone.material = 1;
+  for (int x = -6; x <= 6; ++x) {
+    for (int z = -6; z <= 6; ++z) w.blocks().set(x, 0, z, Block(stone));
+  }
+  for (int y = 1; y <= 4; ++y) {
+    for (int z = -6; z <= 6; ++z) w.blocks().set(0, y, z, Block(stone));  // a wall along z at x = 0
+  }
+  const Field f = buildField(w, {});
+  const int F = f.layout.voxels;
+  const double R = std::tan(0.06);
+  // From the ground's top at tile x, toward the sun up and over the wall (-x).
+  auto sunAt = [&](double tileX) {
+    const Vec3 o{(tileX - f.region.lo[0] + 0.5) * F, (1 - f.region.lo[1]) * F + 0.5, (0 - f.region.lo[2] + 0.5) * F};
+    const Vec3 d = Vec3{-1, 1, 0}.normalized();
+    const FieldHit h = marchField(f, o, d, 1e6, 4096, R);
+    return h.hit ? 0.0 : h.vis;
+  };
+  CHECK(sunAt(-4) == doctest::Approx(1.0));  // the wall's on the far side
+  CHECK(sunAt(2) == 0.0);                    // under the wall's shadow
+  // Its edge: the wall is 4 tiles high, so the shadow ends near tile 5; across it, lit grows.
+  double last = -1;
+  int between = 0;
+  for (double x = 3.0; x <= 6.0; x += 0.125) {
+    const double v = sunAt(x);
+    CHECK(v >= last - 1e-9);
+    between += v > 0.02 && v < 0.98;
+    last = v;
+  }
+  CHECK(between >= 2);
+}
+

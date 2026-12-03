@@ -18,6 +18,7 @@
 #include "smokecommon.slang"
 #include "interiorcommon.slang"
 #include "windcommon.slang"
+#include "skycommon.slang"
 [[vk::binding(3, 1)]] StructuredBuffer<float4> smokeLight;
 // The room's mean light under a lifted roof (terrain.slang's, boxlight.slang's room meter).
 [[vk::binding(8, 0)]] StructuredBuffer<uint> roomMeter;
@@ -122,7 +123,7 @@ float4 fsMain(VertexOut in) : SV_Target {
   const float noise = valueNoise(q) * 0.4 + valueNoise(q / 4.0) * 0.6;
   const float thin = kNoise * (noise - 0.5) * 2.0;
   // The basic material's units: irradiance / pi.
-  const float sunL = params.sun.w * kSunGain / kPi, skyL = params.light.x * kSkyGain / kPi;
+  const float3 sunL = skyLight(params.sun.w) * (kSunGain / kPi), skyL = skyIrradianceMean() * (kSkyGain / kPi);
   const float3 c = in.direct * sunL * (0.45 + 0.55 * max(dot(in.normal, params.sun.xyz), 0.0)) +
                    in.scattered * sunL * (1.0 + thin) +
                    in.iso * skyL * (0.8 + 0.2 * in.normal.y) * (1.0 + thin * 0.25) +
@@ -134,5 +135,5 @@ float4 fsMain(VertexOut in) : SV_Target {
     room = float3(asfloat(roomMeter[4]), asfloat(roomMeter[5]), asfloat(roomMeter[6])) / kPi *
            insideAt(in.world, params.debug.yzw) * (1.0 + thin * 0.25);
   }
-  return float4((c + room) * in.colour * outsideShade(in.world, params.debug.yzw, params.light.w), 1.0);
+  return float4(skyAerial((c + room) * in.colour * outsideShade(in.world, params.debug.yzw, params.light.w), in.world), 1.0);
 }

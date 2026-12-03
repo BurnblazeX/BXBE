@@ -50,6 +50,10 @@ struct SpriteSet {
   int width = 0, height = 0;  // a layer, in pixels: the widest and tallest sheet
   int layers = 0;
   std::vector<uint8_t> rgba;  // layers x width x height x 4, sRGB, rows top-down
+  // The same pixels' distance to their frame's silhouette (WebBXB core/cards.js):
+  // pixel centre to the nearest solid pixel's, in quarter pixels, 255 that far
+  // or more (or none in the frame). The sun's card shadows soften by it.
+  std::vector<uint8_t> dist;
   std::vector<SpriteAnim> anims;
   int feetRow = kSpriteFrame;  // pixel rows from a frame's top to under its feet
   float halfWidth = kSpriteFrame / 2.0f;  // half the body's width, in pixels (the contact disc's radius)

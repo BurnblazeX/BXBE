@@ -17,6 +17,56 @@ static const float kFrame = 32.0;
 // kPixelsPerMetre: scale.slang
 static const float kCardPi = 3.14159265;
 
+// Tier B's sun (the field's, kFieldSun): what the cards leave of it at p, a
+// texel's centre, 0 to 1. Each card upright at the feet, facing the sun, its
+// frame as the sun sees it (boxlight.slang cardShades), hit analytically
+// (WebBXB core/cards.js): one plane a card, no march. Softened as the cone
+// is, min(d / (R t)): d the hit's distance to the frame's silhouette (the
+// sheets' distances, binding 23, past the frame's edge as far again), t the
+// ray's length to the card, R the cone's radius a metre, R t capped at capM.
+[[vk::binding(23, 0)]] Texture2DArray<float> sheetDist;  // quarter pixels, 1 = 255 of them
+
+// The silhouette's distance at q (frame pixels, continuous; rows top-down),
+// in pixels: bilinear inside the frame, plus how far q is outside it.
+float cardDistance(int layer, int2 frameAt, float2 q) {
+  const float2 c = clamp(q, float2(0.5, 0.5), float2(kFrame - 0.5, kFrame - 0.5));
+  const float2 g = c - 0.5;
+  const int2 i = int2(floor(g));
+  const float2 f = g - float2(i);
+  const int hi = int(kFrame) - 1;
+  const float a = sheetDist.Load(int4(frameAt + min(i, hi), layer, 0));
+  const float b = sheetDist.Load(int4(frameAt + min(i + int2(1, 0), hi), layer, 0));
+  const float d = sheetDist.Load(int4(frameAt + min(i + int2(0, 1), hi), layer, 0));
+  const float e = sheetDist.Load(int4(frameAt + min(i + int2(1, 1), hi), layer, 0));
+  return lerp(lerp(a, b, f.x), lerp(d, e, f.x), f.y) * (255.0 / 4.0) + length(q - c);
+}
+
+float sunCards(float3 p, float R, float capM) {
+  const float3 L = params.sun.xyz;
+  const float flat = length(L.xz);
+  if (flat < 1e-3) return 1.0;  // straight overhead, a card has no shadow
+  const float3 toward = float3(L.x, 0.0, L.z) / flat;
+  const float3 right = float3(toward.z, 0.0, -toward.x);
+  const float size = kFrame / kPixelsPerMetre;
+  const int count = int(cards[0].x);
+  float vis = 1.0;
+  for (int i = 0; i < count; ++i) {
+    const float3 feet = cards[1 + 2 * i].xyz;
+    const float4 frame = cards[2 + 2 * i];
+    const float t = dot(feet - p, toward) / flat;
+    if (t <= 0.0) continue;
+    const float width = max(min(R * t, capM), 1e-4) * kPixelsPerMetre;  // the penumbra, pixels
+    const float u = dot(p - feet, right) / size + 0.5;
+    const float v = (p.y + L.y * t - feet.y) / size + (kFrame - frame.w) / kFrame;
+    const float2 q = float2(u, 1.0 - v) * kFrame;
+    if (any(q < -width) || any(q > kFrame + width)) continue;
+    const float d = cardDistance(int(frame.x), int2(int(frame.y), int(frame.z)) * int(kFrame), q);
+    vis = min(vis, saturate((d - 0.5) / width));
+    if (vis <= 0.0) break;
+  }
+  return vis;
+}
+
 // The sprites' contact AO (WebBXB's createSpriteAOTSL): a soft disc on the
 // ground under each sprite's feet, radius half its body's width ([0].y, in
 // pixels): a flat core to kContactCore of it, then a fade to its edge and

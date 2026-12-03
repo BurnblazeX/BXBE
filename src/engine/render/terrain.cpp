@@ -242,7 +242,7 @@ bool TerrainPass::create(Gpu& gpu) {
   // what the walks read and write (masks, cells, sky, texture, bricks, the
   // tint texture and the glass's tints).
   constexpr VkShaderStageFlags kLightStages = VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT | VK_SHADER_STAGE_COMPUTE_BIT;
-  const VkDescriptorSetLayoutBinding drawBindings[14] = {
+  const VkDescriptorSetLayoutBinding drawBindings[24] = {
       {0, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, kLightStages, nullptr},
       {1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, kLightStages, nullptr},
       {2, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1, kLightStages, nullptr},
@@ -256,9 +256,19 @@ bool TerrainPass::create(Gpu& gpu) {
       {10, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, kLightStages, nullptr},  // their light
       {11, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},  // model quads
       {12, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},  // the model atlas
-      {13, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, kLightStages, nullptr}};  // wind, leaves
+      {13, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, kLightStages, nullptr},  // wind, leaves
+      {14, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},  // the field's tiles
+      {15, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},  // its bricks
+      {16, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},  // visible texel table
+      {17, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},  // pixels' table slots
+      {18, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},  // texels for the sun kernel
+      {19, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT | VK_SHADER_STAGE_COMPUTE_BIT, nullptr},  // the sky's light
+      {20, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},  // its view
+      {21, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},  // the sun map
+      {22, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},  // its numbers
+      {23, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr}};  // the sheets' silhouette distances
   VkDescriptorSetLayoutCreateInfo dsl{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
-  dsl.bindingCount = 14;
+  dsl.bindingCount = 24;
   dsl.pBindings = drawBindings;
   if (vkCreateDescriptorSetLayout(dev, &dsl, nullptr, &drawSetLayout_) != VK_SUCCESS) return false;
   VkDescriptorSetLayoutBinding walkBindings[kWalkBindings] = {};
@@ -281,11 +291,11 @@ bool TerrainPass::create(Gpu& gpu) {
   dsl.bindingCount = 5;
   dsl.pBindings = smokeBindings;
   if (vkCreateDescriptorSetLayout(dev, &dsl, nullptr, &smokeSetLayout_) != VK_SUCCESS) return false;
-  const VkDescriptorPoolSize sizes[] = {{VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 3},
-                                        {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 25},
+  const VkDescriptorPoolSize sizes[] = {{VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 5},
+                                        {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 31},
                                         {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 3},
-                                        {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 2},
-                                        {VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 4}};
+                                        {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 3},
+                                        {VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 7}};
   VkDescriptorPoolCreateInfo dp{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
   dp.maxSets = 3;
   dp.poolSizeCount = 5;
@@ -298,7 +308,17 @@ bool TerrainPass::create(Gpu& gpu) {
   da.descriptorSetCount = 3;
   da.pSetLayouts = setLayouts;
   if (vkAllocateDescriptorSets(dev, &da, sets) != VK_SUCCESS) return false;
+  {
+    // Bindings 14 and 15 until there's a field: a buffer of zeros.
+    const uint32_t zeros[16] = {};
+    if (!makeBuffer(gpu.allocator, sizeof zeros, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, zeros, &fieldDummy_, &fieldDummyMemory_)) {
+      return false;
+    }
+  }
   drawSet_ = sets[0];
+  writeField();
+  // The texel cache's pass, and a texel of target until it's on (bindings 16, 17).
+  if (!createCachePass() || !makeCacheTarget({1, 1})) return false;
   walkSet_ = sets[1];
   smokeSet_ = sets[2];
   VkSamplerCreateInfo si{VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO};
@@ -336,11 +356,15 @@ bool TerrainPass::create(Gpu& gpu) {
   const uint8_t whitePixel[4] = {255, 255, 255, 255};
   if (!albedo_.create(gpu, kTextureTexels, kTextureTexels, 1, kArtFormat, white.data()) ||
       !sheets_.create(gpu, kSpriteFrame, kSpriteFrame, 1, kArtFormat, clear.data()) ||
+      !sheetDist_.create(gpu, kSpriteFrame, kSpriteFrame, 1, VK_FORMAT_R8_UNORM,
+                         std::vector<uint8_t>(kSpriteFrame * kSpriteFrame, 255).data(), 1) ||
       !modelAtlas_.create(gpu, 1, 1, 1, kArtFormat, whitePixel)) {
     return false;
   }
   writeImages();
   buildModels(false);  // no models yet: a quad's room, bound
+  if (!createSky()) return false;
+  if (!createSunMap()) return false;
   // The shadow cards: a header (x the count) and two vec4 a card, filled each
   // frame by vkCmdUpdateBuffer.
   {
@@ -384,6 +408,11 @@ bool TerrainPass::create(Gpu& gpu) {
 }
 
 void TerrainPass::writeImages() {
+  const VkDescriptorImageInfo distInfo{VK_NULL_HANDLE, sheetDist_.view(), VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+  VkWriteDescriptorSet distWrite{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
+  distWrite.dstSet = drawSet_, distWrite.dstBinding = 23, distWrite.descriptorCount = 1;
+  distWrite.descriptorType = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, distWrite.pImageInfo = &distInfo;
+  vkUpdateDescriptorSets(gpu_->device, 1, &distWrite, 0, nullptr);
   const VkDescriptorImageInfo images[3] = {{VK_NULL_HANDLE, albedo_.view(), VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL},
                                            {VK_NULL_HANDLE, sheets_.view(), VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL},
                                            {VK_NULL_HANDLE, modelAtlas_.view(), VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL}};
@@ -415,11 +444,15 @@ void TerrainPass::uploadSprites() {
   if (sprites_ && !sprites_->empty()) {
     sheets_.create(*gpu_, static_cast<uint32_t>(sprites_->width), static_cast<uint32_t>(sprites_->height),
                    static_cast<uint32_t>(sprites_->layers), kArtFormat, sprites_->rgba.data());
+    sheetDist_.create(*gpu_, static_cast<uint32_t>(sprites_->width), static_cast<uint32_t>(sprites_->height),
+                      static_cast<uint32_t>(sprites_->layers), VK_FORMAT_R8_UNORM, sprites_->dist.data(), 1);
     spriteFeetRow_ = sprites_->feetRow;
     spriteHalfWidth_ = sprites_->halfWidth;
   } else {
     const std::vector<uint8_t> clear(static_cast<size_t>(kSpriteFrame) * kSpriteFrame * 4, 0);
     sheets_.create(*gpu_, kSpriteFrame, kSpriteFrame, 1, kArtFormat, clear.data());
+    const std::vector<uint8_t> far(static_cast<size_t>(kSpriteFrame) * kSpriteFrame, 255);
+    sheetDist_.create(*gpu_, kSpriteFrame, kSpriteFrame, 1, VK_FORMAT_R8_UNORM, far.data(), 1);
   }
   writeImages();
 }
@@ -470,8 +503,38 @@ void TerrainPass::sortBlend() {
   }
 }
 
+void TerrainPass::setField(VkBuffer tiles, VkBuffer bricks) {
+  if (tiles == fieldTiles_ && bricks == fieldBricks_) return;
+  vkDeviceWaitIdle(gpu_->device);  // the set may be in a frame in flight
+  fieldTiles_ = tiles, fieldBricks_ = bricks;
+  fieldSun_ = tiles != VK_NULL_HANDLE;
+  writeField();
+  if (fieldSun_ != builtFieldSun_ && shaders_ && cache_) buildPipeline(*shaders_, *cache_);
+}
+
+void TerrainPass::writeField() {
+  const VkDescriptorBufferInfo infos[2] = {{fieldTiles_ ? fieldTiles_ : fieldDummy_, 0, VK_WHOLE_SIZE},
+                                           {fieldBricks_ ? fieldBricks_ : fieldDummy_, 0, VK_WHOLE_SIZE}};
+  VkWriteDescriptorSet w[2] = {{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET}, {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET}};
+  for (uint32_t i = 0; i < 2; ++i) {
+    w[i].dstSet = drawSet_;
+    w[i].dstBinding = 14 + i;
+    w[i].descriptorCount = 1;
+    w[i].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+    w[i].pBufferInfo = &infos[i];
+  }
+  vkUpdateDescriptorSets(gpu_->device, 2, w, 0, nullptr);
+  if (sunSet_) {  // the texel cache's sun kernel: bindings 2, 3
+    for (uint32_t i = 0; i < 2; ++i) w[i].dstSet = sunSet_, w[i].dstBinding = 2 + i;
+    vkUpdateDescriptorSets(gpu_->device, 2, w, 0, nullptr);
+  }
+}
+
 bool TerrainPass::buildPipeline(const ShaderLibrary& shaders, const PipelineCache& cache) {
   VkDevice dev = gpu_->device;
+  shaders_ = &shaders, cache_ = &cache;
+  builtFieldSun_ = fieldSun_;
+  builtCache_ = cacheWanted_;
   const VkVertexInputBindingDescription binding{0, sizeof(TerrainVertex), VK_VERTEX_INPUT_RATE_VERTEX};
   const VkVertexInputAttributeDescription attributes[5] = {
       {0, 0, VK_FORMAT_R32G32B32_SFLOAT, offsetof(TerrainVertex, pos)},
@@ -479,7 +542,8 @@ bool TerrainPass::buildPipeline(const ShaderLibrary& shaders, const PipelineCach
       {2, 0, VK_FORMAT_R32_UINT, offsetof(TerrainVertex, packed)},
       {3, 0, VK_FORMAT_R32_UINT, offsetof(TerrainVertex, look)},
       {4, 0, VK_FORMAT_R32G32B32A32_UINT, offsetof(TerrainVertex, ao)}};
-  enum class Kind { Solid, Blend, Sprite, Marker, Smoke, Model, ModelBlend, Leaves, Outline, Path };
+  enum class Kind { Solid, Blend, Sprite, Marker, Smoke, Model, ModelBlend, Leaves, Outline, Path,
+                    Key, KeyModel, Shade, ShadeModel, Read, Sky, SunMap, SunMapModel };
   // One of the four: the terrain's solid and cut-out faces, its translucent
   // ones (blended, not writing depth), the sprites (no vertex buffer, both
   // sides), the hover border (no vertex buffer, both sides, blended).
@@ -492,9 +556,16 @@ bool TerrainPass::buildPipeline(const ShaderLibrary& shaders, const PipelineCach
     stages[1].stage = VK_SHADER_STAGE_FRAGMENT_BIT;
     stages[1].module = shaders.module(fs);
     stages[1].pName = "main";
-    stages[0].pSpecializationInfo = stages[1].pSpecializationInfo = scaleSpecialization();
+    stages[0].pSpecializationInfo = stages[1].pSpecializationInfo = scaleSpecialization(fieldSun_);
     VkPipelineVertexInputStateCreateInfo vertexInput{VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO};
-    if (kind == Kind::Solid || kind == Kind::Blend) {
+    const bool key = kind == Kind::Key || kind == Kind::KeyModel;
+    const bool shade = kind == Kind::Shade || kind == Kind::ShadeModel;
+    const bool read = kind == Kind::Read;
+    const bool skyDraw = kind == Kind::Sky;  // a full-screen triangle where the depth is still far
+    const bool sunMap = kind == Kind::SunMap || kind == Kind::SunMapModel;  // terrain_sunmap.cpp
+    const bool terrain = kind == Kind::Solid || kind == Kind::Blend || kind == Kind::Key || kind == Kind::Shade ||
+                         kind == Kind::SunMap;
+    if (terrain) {
       vertexInput.vertexBindingDescriptionCount = 1;
       vertexInput.pVertexBindingDescriptions = &binding;
       vertexInput.vertexAttributeDescriptionCount = 5;
@@ -507,7 +578,7 @@ bool TerrainPass::buildPipeline(const ShaderLibrary& shaders, const PipelineCach
     viewport.scissorCount = 1;
     VkPipelineRasterizationStateCreateInfo raster{VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO};
     raster.polygonMode = VK_POLYGON_MODE_FILL;
-    raster.cullMode = kind == Kind::Sprite || kind == Kind::Marker || kind == Kind::Leaves || kind == Kind::Path ? VK_CULL_MODE_NONE
+    raster.cullMode = kind == Kind::Sprite || kind == Kind::Marker || kind == Kind::Leaves || kind == Kind::Path || read || skyDraw || sunMap ? VK_CULL_MODE_NONE
                                                                                          : VK_CULL_MODE_BACK_BIT;
     // Counter-clockwise outside in world space; the projection's flipped y keeps it so on screen.
     raster.frontFace = VK_FRONT_FACE_COUNTER_CLOCKWISE;
@@ -515,12 +586,12 @@ bool TerrainPass::buildPipeline(const ShaderLibrary& shaders, const PipelineCach
     VkPipelineMultisampleStateCreateInfo multisample{VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO};
     multisample.rasterizationSamples = VK_SAMPLE_COUNT_1_BIT;
     VkPipelineDepthStencilStateCreateInfo depth{VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO};
-    depth.depthTestEnable = VK_TRUE;
+    depth.depthTestEnable = !read;  // the shade pass: against the key pass's depth, not writing
     const bool blended =
         kind == Kind::Blend || kind == Kind::Marker || kind == Kind::ModelBlend || kind == Kind::Outline || kind == Kind::Path;
-    depth.depthWriteEnable = blended && kind != Kind::Path ? VK_FALSE : VK_TRUE;
+    depth.depthWriteEnable = shade || read || skyDraw ? VK_FALSE : (blended && kind != Kind::Path ? VK_FALSE : VK_TRUE);
     // Reversed Z; the path strictly, so a pixel it's drawn once stays drawn once.
-    depth.depthCompareOp = kind == Kind::Path ? VK_COMPARE_OP_GREATER : VK_COMPARE_OP_GREATER_OR_EQUAL;
+    depth.depthCompareOp = kind == Kind::Path || sunMap ? VK_COMPARE_OP_GREATER : VK_COMPARE_OP_GREATER_OR_EQUAL;
     VkPipelineColorBlendAttachmentState attachment{};
     attachment.colorWriteMask =
         VK_COLOR_COMPONENT_R_BIT | VK_COLOR_COMPONENT_G_BIT | VK_COLOR_COMPONENT_B_BIT | VK_COLOR_COMPONENT_A_BIT;
@@ -533,9 +604,10 @@ bool TerrainPass::buildPipeline(const ShaderLibrary& shaders, const PipelineCach
       attachment.dstAlphaBlendFactor = VK_BLEND_FACTOR_ONE;
       attachment.alphaBlendOp = VK_BLEND_OP_ADD;
     }
+    // Alike (no independentBlend on 1.1 devices): the id's missing channels aren't written.
     VkPipelineColorBlendStateCreateInfo blend{VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO};
-    blend.attachmentCount = 1;
-    blend.pAttachments = &attachment;
+    blend.attachmentCount = shade ? 0 : 1;
+    blend.pAttachments = shade ? nullptr : &attachment;
     const VkDynamicState dynamics[] = {VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR};
     VkPipelineDynamicStateCreateInfo dynamic{VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO};
     dynamic.dynamicStateCount = 2;
@@ -552,7 +624,7 @@ bool TerrainPass::buildPipeline(const ShaderLibrary& shaders, const PipelineCach
     gp.pColorBlendState = &blend;
     gp.pDynamicState = &dynamic;
     gp.layout = layout_;
-    gp.renderPass = renderPass_;
+    gp.renderPass = key ? keyRenderPass_ : shade ? shadeRenderPass_ : read ? loadRenderPass_ : sunMap ? sunMapRenderPass_ : renderPass_;
     VkPipeline built = VK_NULL_HANDLE;
     if (vkCreateGraphicsPipelines(dev, cache.handle(), 1, &gp, nullptr, &built) != VK_SUCCESS) {
       log::error("the {} pipeline didn't build", fs);
@@ -573,6 +645,20 @@ bool TerrainPass::buildPipeline(const ShaderLibrary& shaders, const PipelineCach
   ok = build("leaves.vert", "leaves.frag", Kind::Leaves, &leafPipeline_) && ok;
   ok = build("model.vert", "model.frag", Kind::Model, &modelPipeline_) && ok;
   ok = build("model.vert", "model.blend", Kind::ModelBlend, &modelBlendPipeline_) && ok;
+  ok = build("sky.vert", "sky.frag", Kind::Sky, &skyDrawPipeline_) && ok;
+  if (cacheWanted_) {
+    ok = build("terrain.vert", "terrain.key", Kind::Key, &keyPipeline_) && ok;
+    ok = build("terrain.vert", "terrain.keycut", Kind::Key, &keyCutPipeline_) && ok;
+    ok = build("model.vert", "model.key", Kind::KeyModel, &keyModelPipeline_) && ok;
+    ok = build("terrain.vert", "terrain.shade", Kind::Shade, &shadePipeline_) && ok;
+    ok = build("model.vert", "model.shade", Kind::ShadeModel, &shadeModelPipeline_) && ok;
+    ok = build("texel.read.vert", "texel.read.frag", Kind::Read, &readPipeline_) && ok;
+    ok = buildInsertPipeline(shaders, cache) && ok;
+  }
+  if (fieldSun_) {
+    ok = build("terrain.sunmap.vert", "terrain.sunmap.frag", Kind::SunMap, &sunMapPipeline_) && ok;
+    ok = build("model.vert", "model.sunmap.frag", Kind::SunMapModel, &sunMapModelPipeline_) && ok;
+  }
 
   {
     VkComputePipelineCreateInfo cp{VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO};
@@ -621,6 +707,7 @@ bool TerrainPass::buildPipeline(const ShaderLibrary& shaders, const PipelineCach
 
 bool TerrainPass::resize(VkExtent2D extent, VkImageView scene) {
   freeTarget();
+  sceneExtent_ = extent;
   VkImageCreateInfo ci{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
   ci.imageType = VK_IMAGE_TYPE_2D;
   ci.format = depthFormat_;
@@ -650,10 +737,13 @@ bool TerrainPass::resize(VkExtent2D extent, VkImageView scene) {
   fb.width = extent.width;
   fb.height = extent.height;
   fb.layers = 1;
-  return vkCreateFramebuffer(gpu_->device, &fb, nullptr, &framebuffer_) == VK_SUCCESS;
+  if (vkCreateFramebuffer(gpu_->device, &fb, nullptr, &framebuffer_) != VK_SUCCESS) return false;
+  updateCacheTarget();
+  return true;
 }
 
 void TerrainPass::update() {
+  updateCacheTarget();
   // New art (a reload): uploaded, and the mesh and light made again, since
   // the layers and looks (see-through faces, light through glass) may differ.
   // The old light of a moved window, copied from last frame: done with.
@@ -709,6 +799,13 @@ void TerrainPass::update() {
       if (solid && makeBuffer(gpu_->allocator, mesh.vertices.size() * sizeof(TerrainVertex),
                               VK_BUFFER_USAGE_VERTEX_BUFFER_BIT, mesh.vertices.data(), &vertices_, &vertexMemory_)) {
         indexCount_ = static_cast<uint32_t>(all.size());
+        meshLo_ = {1e30, 1e30, 1e30}, meshHi_ = {-1e30, -1e30, -1e30};
+        for (const TerrainVertex& v : mesh.vertices) {
+          meshLo_ = {std::min<double>(meshLo_.x, v.pos[0]), std::min<double>(meshLo_.y, v.pos[1]),
+                     std::min<double>(meshLo_.z, v.pos[2])};
+          meshHi_ = {std::max<double>(meshHi_.x, v.pos[0]), std::max<double>(meshHi_.y, v.pos[1]),
+                     std::max<double>(meshHi_.z, v.pos[2])};
+        }
         opaqueCount_ = static_cast<uint32_t>(mesh.indices.size());
         blendIndices_ = mesh.blendIndices;
         for (const auto& f : mesh.blendFaces) {
@@ -1865,8 +1962,11 @@ std::string TerrainPass::boxLightStats() const {
 }
 
 void TerrainPass::record(VkCommandBuffer cmd, VkExtent2D extent) {
+  if (cacheWanted_) beginSteps(cmd);
+  recordSunMap(cmd);
   albedo_.recordUpload(cmd);
   sheets_.recordUpload(cmd);
+  sheetDist_.recordUpload(cmd);
   modelAtlas_.recordUpload(cmd);
   if (walkEveryFrame_ == 2) walkSky_ = true;
   if (walkEveryFrame_) walkSun_ = true;
@@ -2066,22 +2166,19 @@ void TerrainPass::record(VkCommandBuffer cmd, VkExtent2D extent) {
     }
   }
   VkClearValue clears[2]{};
-  clears[0].color = {{static_cast<float>(frame_.sky.x), static_cast<float>(frame_.sky.y),
-                      static_cast<float>(frame_.sky.z), 1.0f}};
+  clears[0].color = {{static_cast<float>(frame_.sky.horizon.x), static_cast<float>(frame_.sky.horizon.y),
+                      static_cast<float>(frame_.sky.horizon.z), 1.0f}};
   clears[1].depthStencil = {0.0f, 0};  // reversed Z: far is 0
-  VkRenderPassBeginInfo rb{VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO};
-  rb.renderPass = renderPass_;
-  rb.framebuffer = framebuffer_;
-  rb.renderArea = {{0, 0}, extent};
-  rb.clearValueCount = 2;
-  rb.pClearValues = clears;
-  vkCmdBeginRenderPass(cmd, &rb, VK_SUBPASS_CONTENTS_INLINE);
-  if (pipeline_ && vertices_ && lightReady_) {
-    const VkViewport viewport{0, 0, static_cast<float>(extent.width), static_cast<float>(extent.height), 0, 1};
-    const VkRect2D scissor{{0, 0}, extent};
-    vkCmdSetViewport(cmd, 0, 1, &viewport);
-    vkCmdSetScissor(cmd, 0, 1, &scissor);
-    Push push{};
+  const bool drawing = pipeline_ && vertices_ && lightReady_;
+  // The texel cache, when it's on and built for this picture.
+  const bool cached = drawing && cacheWanted_ && builtCache_ && keyPipeline_ && shadePipeline_ && insertPipeline_ &&
+                      readPipeline_ && keyFramebuffer_ && shadeFramebuffer_ && table_ && pixelSlots_ &&
+                      cacheExtent_.width == extent.width && cacheExtent_.height == extent.height;
+  Push push{};
+  push.misc[1] = static_cast<float>(extent.width);
+  push.misc[2] = static_cast<float>(4 * slots_);  // where the texel table's data start
+  constexpr VkShaderStageFlags kPushStages = VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT;
+  auto pushFrame = [&] {
     for (int r = 0; r < 4; ++r) {
       for (int c = 0; c < 4; ++c) push.rows[r][c] = frame_.viewProjection.m[r][c];
     }
@@ -2091,18 +2188,40 @@ void TerrainPass::record(VkCommandBuffer cmd, VkExtent2D extent) {
     push.sun[3] = static_cast<float>(frame_.sun);
     push.light[0] = static_cast<float>(frame_.ambient);
     push.light[1] = static_cast<float>(frame_.skyFloor);
-    push.light[2] = frame_.boxLight ? 1.0f : 0.0f;
+    push.light[2] = (frame_.boxLight ? 1.0f : 0.0f) + (frame_.voxelAO ? 2.0f : 0.0f);  // bits: box light, voxel AO
     push.light[3] = static_cast<float>(interior_.dark);
     push.debug[0] = static_cast<float>(skip_);
     push.misc[0] = static_cast<float>(smokeNow_);
     for (int a = 0; a < 3; ++a) push.debug[1 + a] = static_cast<float>(interior_.origin[a]);
+  };
+  pushFrame();
+  recordSkyUploads(cmd);  // outside the render pass
+  if (cached) recordCache(cmd, extent, &push, sizeof(push), kPushStages);
+  VkRenderPassBeginInfo rb{VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO};
+  rb.renderPass = cached ? loadRenderPass_ : renderPass_;
+  rb.framebuffer = framebuffer_;
+  rb.renderArea = {{0, 0}, extent};
+  rb.clearValueCount = 2;
+  rb.pClearValues = clears;
+  vkCmdBeginRenderPass(cmd, &rb, VK_SUBPASS_CONTENTS_INLINE);
+  if (drawing) {
+    const VkViewport viewport{0, 0, static_cast<float>(extent.width), static_cast<float>(extent.height), 0, 1};
+    const VkRect2D scissor{{0, 0}, extent};
+    vkCmdSetViewport(cmd, 0, 1, &viewport);
+    vkCmdSetScissor(cmd, 0, 1, &scissor);
     constexpr VkShaderStageFlags kStages = VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT;
     const VkDescriptorSet drawSets[2] = {drawSet_, smokeSet_};
     vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, layout_, 0, 2, drawSets, 0, nullptr);
     const VkDeviceSize offset = 0;
     vkCmdBindVertexBuffers(cmd, 0, 1, &vertices_, &offset);
-    // 1. The opaque faces (no discard), then the cut-out ones.
-    if (indexCount_) {
+    if (cached) {
+      vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, readPipeline_);
+      vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, layout_, 0, 1, &drawSet_, 0, nullptr);
+      vkCmdPushConstants(cmd, layout_, kStages, 0, sizeof(push), &push);
+      vkCmdDraw(cmd, 3, 1, 0, 0);
+    }
+    // 1. The terrain, unless the visible-texel table filled its pixels.
+    if (indexCount_ && !cached) {
       vkCmdBindIndexBuffer(cmd, indices_, 0, VK_INDEX_TYPE_UINT32);
       if (opaqueCount_ && opaquePipeline_) {
         vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, opaquePipeline_);
@@ -2116,13 +2235,16 @@ void TerrainPass::record(VkCommandBuffer cmd, VkExtent2D extent) {
     }
     // ... and the faces lifted blocks hid.
     if (revealedCount_) {
+      // Their own pipeline (the cut faces'): after the read, the bound one is a fullscreen triangle's.
+      vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline_);
+      vkCmdPushConstants(cmd, layout_, kStages, 0, sizeof(push), &push);
       vkCmdBindVertexBuffers(cmd, 0, 1, &revealedVertices_, &offset);
       vkCmdBindIndexBuffer(cmd, revealedIndices_, 0, VK_INDEX_TYPE_UINT32);
       vkCmdDrawIndexed(cmd, revealedCount_, 1, 0, 0, 0);
       vkCmdBindVertexBuffers(cmd, 0, 1, &vertices_, &offset);
     }
     // ... and the placed models.
-    if (modelPipeline_ && modelSolidCount_) {
+    if (modelPipeline_ && modelSolidCount_ && !cached) {
       vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, modelPipeline_);
       vkCmdPushConstants(cmd, layout_, kStages, 0, sizeof(push), &push);
       vkCmdDraw(cmd, 6 * modelSolidCount_, 1, 0, 0);
@@ -2153,6 +2275,8 @@ void TerrainPass::record(VkCommandBuffer cmd, VkExtent2D extent) {
         vkCmdDraw(cmd, 6, 1, 0, 0);
       }
     }
+    // ... and the sky, where nothing opaque is (the translucent go over it).
+    recordSkyDraw(cmd);
     // 3. The smoke's cubes.
     if (smokePipeline_ && smokeCount_) {
       vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, smokePipeline_);
@@ -2232,6 +2356,7 @@ void TerrainPass::record(VkCommandBuffer cmd, VkExtent2D extent) {
     }
   }
   vkCmdEndRenderPass(cmd);
+  if (cacheWanted_) endSteps(cmd);
 }
 
 void TerrainPass::freeTarget() {
@@ -2293,6 +2418,13 @@ void TerrainPass::freeLight() {
 
 void TerrainPass::destroy() {
   if (!gpu_) return;
+  if (fieldDummy_) {
+    vkDeviceWaitIdle(gpu_->device);
+    vmaDestroyBuffer(gpu_->allocator, fieldDummy_, fieldDummyMemory_);
+  }
+  fieldDummy_ = VK_NULL_HANDLE, fieldDummyMemory_ = VK_NULL_HANDLE;
+  fieldTiles_ = fieldBricks_ = VK_NULL_HANDLE;
+  fieldSun_ = builtFieldSun_ = false;
   if (lightJob_) {
     lightJob_->result.wait();
     lightJob_.reset();
@@ -2304,6 +2436,7 @@ void TerrainPass::destroy() {
   freeLight();
   albedo_.destroy();
   sheets_.destroy();
+  sheetDist_.destroy();
   modelAtlas_.destroy();
   if (leafLight_) vmaDestroyBuffer(gpu_->allocator, leafLight_, leafLightMemory_);
   leafLight_ = VK_NULL_HANDLE;
@@ -2320,12 +2453,16 @@ void TerrainPass::destroy() {
   lampsMemory_ = VK_NULL_HANDLE;
   destroySmoke();
   destroyLift();
+  destroySky();
+  destroySunMap();
   for (VkPipeline* p : {&pipeline_, &opaquePipeline_, &blendPipeline_, &spritePipeline_, &markerPipeline_, &outlinePipeline_, &pathPipeline_, &smokePipeline_, &skyPipeline_,
                         &sunPipeline_, &composePipeline_, &smokeLightPipeline_, &roomPipeline_, &roomEasePipeline_,
-                        &lampPipeline_, &cardPipeline_, &modelPipeline_, &modelBlendPipeline_, &leafPipeline_, &leafLightPipeline_}) {
+                        &lampPipeline_, &cardPipeline_, &modelPipeline_, &modelBlendPipeline_, &leafPipeline_, &leafLightPipeline_,
+                        &keyPipeline_, &keyCutPipeline_, &keyModelPipeline_, &shadePipeline_, &shadeModelPipeline_, &readPipeline_}) {
     if (*p) vkDestroyPipeline(dev, *p, nullptr);
     *p = VK_NULL_HANDLE;
   }
+  destroyCache();
   for (VkPipelineLayout* l : {&layout_, &walkLayout_, &leafLightLayout_}) {
     if (*l) vkDestroyPipelineLayout(dev, *l, nullptr);
     *l = VK_NULL_HANDLE;
@@ -2345,6 +2482,9 @@ void TerrainPass::destroy() {
   renderPass_ = VK_NULL_HANDLE;
   meshedWorld_ = nullptr;
   meshedRevision_ = UINT64_MAX;
+  // A new device (a tier change) has none of the models or art: built again.
+  modelsBuilt_ = atlasBuilt_ = cachedGeneration_ = UINT64_MAX;
+  uploadedArt_ = uploadedSprites_ = UINT64_MAX;
   gpu_ = nullptr;
 }
 

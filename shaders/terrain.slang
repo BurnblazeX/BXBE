@@ -5,7 +5,9 @@
 // light (render/boxlight.h, shaders/boxlight.slang, lightread.slang):
 //   ambient  the ambient's light, darkened by the voxel AO and by the sky the
 //            cells in front of the face see (skyFloor where they see none)
-//   sun      the sun's light x N.L, times the cells' sun: 0 in their shadow
+//   sun      the sun's light x N.L, times the cells' sun: 0 in their shadow;
+//            in Tier B (kFieldSun) the field's instead, marched at the texel
+//            (fieldcommon.slang fieldSun), with the cards tested there too
 // both irradiance / pi, as three.js counts them, on the art's colour. With
 // the box light off, the sun is unshadowed and the sky open.
 //
@@ -51,6 +53,7 @@ struct Params {
   float4 light;                   // x the ambient's light, y the sky floor, z 1 with the box light on,
                                   // w how dark outside the building goes (interiors)
   float4 debug;                   // x the parts of the shading left out (kSkip*), yzw the lift mask's origin
+  float4 misc;                    // x seconds; y the picture's width, z where the texel table's data start
 };
 [[vk::push_constant]] ConstantBuffer<Params> params;
 
@@ -62,6 +65,12 @@ static const float kAOMin = 0.45;            // the most enclosed corner
 static const float kAmbientDiffuse = 0.95;   // of three's ambient, what reaches the diffuse layer
 
 #include "cardshadow.slang"
+// Tier B's field (render/field_pass.h), for the sun marched through it (kFieldSun).
+[[vk::binding(14, 0)]] StructuredBuffer<uint> fieldTiles;
+[[vk::binding(15, 0)]] StructuredBuffer<uint> fieldBricks;
+#include "fieldcommon.slang"
+#include "texelcache.slang"
+#include "skycommon.slang"
 
 struct VertexIn {
   [[vk::location(0)]] float3 pos : POSITION;
@@ -111,6 +120,29 @@ VertexOut vsMain(VertexIn in) {
   out.world = in.pos;
   out.look = in.look;
   return out;
+}
+
+// --- The sun map (render/terrain_sunmap.cpp): how far along the sun the first surface it meets is ---
+// The rows its view from the sun, sun.xyz toward the sun and sun.w the base
+// (under every s, so 0, the cleared value, is "nothing"). No lifting: a roof
+// lifted for the camera still shadows.
+struct SunMapOut {
+  float4 position : SV_Position;
+  float3 world : TEXCOORD0;
+};
+
+[shader("vertex")]
+SunMapOut vsSunMap(VertexIn in) {
+  const float4 p = float4(in.pos, 1.0);
+  SunMapOut o;
+  o.position = float4(dot(params.row0, p), dot(params.row1, p), dot(params.row2, p), dot(params.row3, p));
+  o.world = in.pos;
+  return o;
+}
+
+[shader("fragment")]
+float fsSunMap(SunMapOut in) : SV_Target {
+  return dot(in.world, params.sun.xyz) - params.sun.w;
 }
 
 float snorm8(uint v) {
@@ -179,18 +211,32 @@ float4 shade(VertexOut in) {
   const float c00 = aoCorner(in.ao, sq.x, sq.y), c10 = aoCorner(in.ao, sq.x + 1, sq.y);
   const float c01 = aoCorner(in.ao, sq.x, sq.y + 1), c11 = aoCorner(in.ao, sq.x + 1, sq.y + 1);
   const float open = lerp(lerp(c00, c10, t.x), lerp(c01, c11, t.x), t.y);
-  const float ao = kAOMin + (1.0 - kAOMin) * open;
+  const float ao = (uint(params.light.z) & 2u) != 0 ? kAOMin + (1.0 - kAOMin) * open : 1.0;  // voxel AO: Tier C
   const float contact = cards[0].x > 0.5 ? spriteContact(texelCentre(in.world, n)) : 1.0;  // under a sprite
 
   BoxLit lit;
   lit.sun = float3(1.0, 1.0, 1.0);
   lit.sky = 1.0;
   lit.lamp = float3(0.0, 0.0, 0.0);
-  if (params.light.z > 0.5 && (skip & kSkipBoxLight) == 0) lit = boxLitAt(texelCentre(in.world, n), n, (skip & kSkipTint) == 0, (skip & kSkipEdges) == 0);
-  const float ambient = params.light.x * ao * kAmbientDiffuse * lerp(params.light.y, 1.0, lit.sky);
-  float3 sun = params.sun.w * lit.sun * max(dot(n, params.sun.xyz), 0.0);
+  if ((uint(params.light.z) & 1u) != 0 && (skip & kSkipBoxLight) == 0) lit = boxLitAt(texelCentre(in.world, n), n, (skip & kSkipTint) == 0, (skip & kSkipEdges) == 0);
+  const float3 ambient = skyIrradiance(n) * (ao * kAmbientDiffuse * lerp(params.light.y, 1.0, lit.sky));
+  float3 sun = skyLight(params.sun.w) * lit.sun * max(dot(n, params.sun.xyz), 0.0);
+  if (kFieldSun) {
+    const float nl = max(dot(n, params.sun.xyz), 0.0);
+    sun = float3(0.0, 0.0, 0.0);
+    if (nl > 0.0 && params.sun.w > 0.0 && params.sun.y > 0.0) {
+      const float3 at = texelCentre(in.world, n);
+      float v = gDeferSun ? 1.0 : fieldSun(at, n, params.sun.xyz);  // deferred: texelsun.slang marches it
+      if (v > 0.0 && cards[0].x > 0.5 && (skip & kSkipSpriteShadow) == 0) v *= sunCards(at, asfloat(fieldTiles[9]), asfloat(fieldTiles[11]) * asfloat(fieldTiles[3]));
+      sun = float3(v, v, v) * skyLight(params.sun.w * nl);
+    }
+  }
   if (any(lit.lamp > 0.0) && cards[0].x > 0.5 && (skip & (kSkipSpriteShadow | kSkipLampCards)) == 0) {
     lit.lamp *= lampCards(texelCentre(in.world, n), n);
+  }
+  if (gDeferSun && kFieldSun) {
+    gSunPart = albedo.rgb * sun * contact / kPi;
+    sun = float3(0.0, 0.0, 0.0);
   }
   return float4(albedo.rgb * (ambient + sun + lit.lamp * ao) * contact / kPi, albedo.a);
 }
@@ -199,18 +245,94 @@ float4 shade(VertexOut in) {
 float4 fsMain(VertexOut in) : SV_Target {
   const float4 c = shade(in);
   if (c.a < 0.5) discard;
-  return float4(c.rgb * outsideShade(in.world, params.debug.yzw, params.light.w), 1.0);
+  return float4(skyAerial(c.rgb * outsideShade(in.world, params.debug.yzw, params.light.w), in.world), 1.0);
+}
+
+// --- The texel cache (Tier B, texelcache.slang: the visible-texel table) ---
+// The texel's centre on its face: an axis face's from texelCentre; a slope's
+// plane, from where this pixel is on it, through the derivatives of world
+// and ab (exact on a plane).
+float3 terrainTexelCentre(VertexOut in, float3 n) {
+  const float3 px = ddx(in.world), py = ddy(in.world);
+  const float2 ax = ddx(in.ab), ay = ddy(in.ab);
+  const float3 an = abs(n);
+  if (max(an.x, max(an.y, an.z)) >= 0.99) return texelCentre(in.world, n);
+  const float det = ax.x * ay.y - ax.y * ay.x;
+  if (abs(det) < 1e-12) return in.world;
+  const float2 d = (floor(clamp(in.ab, 0.0, 0.99999) * kTexels) + 0.5) / kTexels - in.ab;
+  return in.world + px * ((d.x * ay.y - d.y * ay.x) / det) + py * ((ax.x * d.y - ax.y * d.x) / det);
+}
+
+// The face's ab at c, a point on its plane: through the derivatives of world
+// and ab (exact on a plane). The shade pass takes the art at the texel's
+// centre this way, not at the claiming pixel, which sits at the texel's edge
+// and could round into the next art texel (texels flickering as the view moved).
+float2 terrainAbAt(VertexOut in, float3 c) {
+  const float3 px = ddx(in.world), py = ddy(in.world);
+  const float2 ax = ddx(in.ab), ay = ddy(in.ab);
+  const float3 d = c - in.world;
+  const float a11 = dot(px, px), a12 = dot(px, py), a22 = dot(py, py);
+  const float det = a11 * a22 - a12 * a12;
+  if (abs(det) <= 1e-6 * a11 * a22) return in.ab;
+  const float s = (dot(px, d) * a22 - dot(py, d) * a12) / det, t = (a11 * dot(py, d) - a12 * dot(px, d)) / det;
+  return in.ab + ax * s + ay * t;
+}
+
+uint2 terrainKey(VertexOut in, out float3 c) {
+  const float3 n = normalize(float3(snorm8(in.packed), snorm8(in.packed >> 8), snorm8(in.packed >> 16)));
+  c = terrainTexelCentre(in, n);
+  return texelKey(c, faceCode(n));
+}
+
+// The key pass: this pixel's texel.
+[shader("fragment")]
+KeyOut fsKey(VertexOut in) {
+  float3 c;
+  KeyOut o;
+  o.key = terrainKey(in, c);
+  return o;
+}
+
+// The same for cut-out art: a texel under half alpha isn't there.
+[shader("fragment")]
+KeyOut fsKeyCut(VertexOut in) {
+  float3 c;
+  KeyOut o;
+  o.key = terrainKey(in, c);
+  const int2 texel = int2(floor(clamp(in.ab, 0.0, 0.99999) * kTexels));
+  if (art.Load(int4(artPixel(texel, (in.look >> 12) & 7u), int(in.look & 0xFFFu), 0)).a < 0.5) discard;
+  return o;
+}
+
+// The shade pass: the texel shaded in full at its centre by the pixel that claimed it.
+[shader("fragment")]
+void fsShade(VertexOut in) {
+  float3 c;
+  const uint2 key = terrainKey(in, c);
+  const float2 abAtCentre = terrainAbAt(in, c);  // derivatives: before any lane returns
+  uint slot;
+  if (!texelClaimed(in.position.xy, uint(params.misc.y), key, slot)) return;
+  VertexOut v = in;
+  v.world = c;
+  v.ab = abAtCentre;
+  gDeferSun = true;
+  const float outside = outsideShade(c, params.debug.yzw, params.light.w);
+  const float3 base = shade(v).rgb * outside;
+  const float3 n = normalize(float3(snorm8(in.packed), snorm8(in.packed >> 8), snorm8(in.packed >> 16)));
+  float3 at, as;
+  skyAerialParts(c, at, as);  // the read adds the parts: the aerial goes on both
+  texelStore(slot, base * at + as, gSunPart * outside * at, texelCentre(c, n), n, faceCode(n));
 }
 
 // Opaque art: no discard, so the GPU can drop hidden fragments early (a
 // phone's tile GPU stops doing that for a whole pipeline that discards).
 [shader("fragment")]
 float4 fsOpaque(VertexOut in) : SV_Target {
-  return float4(shade(in).rgb * outsideShade(in.world, params.debug.yzw, params.light.w), 1.0);
+  return float4(skyAerial(shade(in).rgb * outsideShade(in.world, params.debug.yzw, params.light.w), in.world), 1.0);
 }
 
 [shader("fragment")]
 float4 fsBlend(VertexOut in) : SV_Target {
   const float4 c = shade(in);
-  return float4(c.rgb * outsideShade(in.world, params.debug.yzw, params.light.w), c.a);
+  return float4(skyAerial(c.rgb * outsideShade(in.world, params.debug.yzw, params.light.w), in.world), c.a);
 }

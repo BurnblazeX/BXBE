@@ -33,7 +33,7 @@ void lightMain(uint3 id: SV_DispatchThreadID) {
   lit.sun = float3(1.0, 1.0, 1.0);
   lit.sky = 1.0;
   lit.lamp = float3(0.0, 0.0, 0.0);
-  if (params.light.z > 0.5 && (uint(params.debug.x) & 4u) == 0) {
+  if ((uint(params.light.z) & 1u) != 0 && (uint(params.debug.x) & 4u) == 0) {
     lit = boxLitAt(c.xyz + leafCorner(face, k, leafQuadB(entry).xy), kLeafNormals[face], true, false);
   }
   const uint at = entry * 8u + k * 2u;

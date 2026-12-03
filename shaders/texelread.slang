@@ -1,0 +1,51 @@
+// --- The visible-texel table's read: each pixel its texel's colour (texelcache.slang) ---
+//
+// A triangle over the picture in the main pass, before the sprites and the
+// translucent faces; a pixel with no texel (the sky) is left as it was.
+
+#include "scale.slang"
+
+struct Params {  // the draws' (terrain.slang): misc.y the picture's width, z where the slots' data start
+  float4 row0, row1, row2, row3, sun, light, debug, misc;
+};
+[[vk::push_constant]] ConstantBuffer<Params> params;
+[[vk::binding(16, 0)]] StructuredBuffer<uint> texelTable;
+[[vk::binding(17, 0)]] StructuredBuffer<uint> pixelSlot;
+
+// Halves by integer bit work (f32tof16 would need the 16-bit shader features
+// the base path doesn't enable): truncated, no denormals; for colours.
+uint halfBits(float f) {
+  const uint x = asuint(f);
+  const uint sign = (x >> 16) & 0x8000u;
+  const int e = int((x >> 23) & 255u) - 112;
+  if (e <= 0) return sign;
+  if (e >= 31) return sign | 0x7C00u;
+  return sign | (uint(e) << 10) | ((x & 0x7FFFFFu) >> 13);
+}
+float halfValue(uint h) {
+  const uint e = (h >> 10) & 31u;
+  return e == 0u ? 0.0 : asfloat(((h & 0x8000u) << 16) | ((e + 112u) << 23) | ((h & 1023u) << 13));
+}
+
+struct VertexOut {
+  float4 position : SV_Position;
+};
+
+[shader("vertex")]
+VertexOut vsMain(uint id: SV_VulkanVertexID) {
+  VertexOut o;
+  const float2 uv = float2(float((id << 1) & 2u), float(id & 2u));
+  o.position = float4(uv * 2.0 - 1.0, 0.0, 1.0);
+  return o;
+}
+
+[shader("fragment")]
+float4 fsMain(VertexOut in) : SV_Target {
+  const uint slot = pixelSlot[uint(in.position.y) * uint(params.misc.y) + uint(in.position.x)];
+  if (slot == 0xFFFFFFFFu) discard;
+  const uint d = uint(params.misc.z) + slot * 4u;
+  const uint w0 = texelTable[d], w1 = texelTable[d + 1u], w2 = texelTable[d + 2u];
+  const float3 base = float3(halfValue(w0 & 0xFFFFu), halfValue(w0 >> 16), halfValue(w1 & 0xFFFFu));
+  const float3 sun = float3(halfValue(w1 >> 16), halfValue(w2 & 0xFFFFu), halfValue(w2 >> 16));
+  return float4(base + sun * asfloat(texelTable[d + 3u]), 1.0);
+}

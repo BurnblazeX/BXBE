@@ -64,7 +64,23 @@ class Renderer {
   }
   // Tier B's field (the `field` module, render/field_pass.h): its debug view, and what it holds.
   void setFieldView(FieldView view) { field_.setView(view); }
+  void setSun(SunShadow mode, double angular) { field_.setSun(mode, angular); }
+  std::string texelCacheSummary() const { return terrain_.cacheSummary(); }
+  // Tier B's far sun shadow (render/terrain_sunmap.cpp): side -1 off, 0 hard, else 4, 6, 8.
+  void setSunMap(int side) { terrain_.setSunMap(side); }
+  std::string sunMapSummary() const { return terrain_.sunMapSummary(); }
+  // Tone mapping (Tier B and up, the `tonemap` module): AgX's look; the
+  // exposure, fixed or (the `autoexposure` module) metered and eased.
+  struct Exposure {
+    double fixed = 0;                 // EV, when auto exposure is off
+    double bias = -0.5, minEV = -2, maxEV = 5;
+    double brighten = 1.5, darken = 0.5;  // seconds into the dark, into the light
+  };
+  void setAgX(double power, double saturation) { agxPower_ = power, agxSaturation_ = saturation; }
+  void setExposure(const Exposure& e) { exposure_ = e; }
+  double exposureEV() const { return exposureEV_; }
   std::string fieldSummary() const { return field_.summary(); }
+  std::string fieldProbe(double px, double py) const { return field_.probe(px, py, graph_.extent()); }
   const Field* field() const { return field_.field(); }
   uint32_t modelFaces() const { return terrain_.modelFaces(); }
   void setInterior(const InteriorFrame& interior) { terrain_.setInterior(interior); }
@@ -98,6 +114,9 @@ class Renderer {
   bool buildOutput();
   bool buildTerrain();
   bool buildField();
+  bool createMeter();
+  bool buildMeter();
+  void updateExposure(uint32_t frame);
   void writeDescriptors();
 
   ModuleRegistry& modules_;
@@ -105,6 +124,12 @@ class Renderer {
   ImageHandle scene_;
   TerrainPass terrain_;
   FieldPass field_;
+  double agxPower_ = 1.1, agxSaturation_ = 1.05;
+  Exposure exposure_;
+  double exposureEV_ = 0, exposureTarget_ = 0;
+  bool metered_ = false;
+  uint64_t exposureAt_ = 0;
+  std::vector<bool> meterPending_;
   ShaderLibrary shaders_;
   PipelineCache cache_;
   std::unique_ptr<Passes> p_;

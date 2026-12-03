@@ -17,3 +17,5 @@
 [vk::constant_id(8)] const int kFieldBrick = 8;
 [vk::constant_id(9)] const int kFieldBricks = 3;
 [vk::constant_id(10)] const int kFieldWords = 1;
+// The sun marched through the field at each texel (Tier B's `fieldsun`); off, the box light's.
+[vk::constant_id(11)] const bool kFieldSun = false;

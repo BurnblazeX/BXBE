@@ -3,7 +3,9 @@
 #include <algorithm>
 #include <cmath>
 #include <cstring>
+#include <chrono>
 #include <format>
+#include <memory>
 
 #include "engine/gpu.h"
 #include "engine/log.h"
@@ -27,6 +29,7 @@ static_assert(sizeof(ViewPush) == 112);
 // Rebuilt whole once edits have left this share of the pool behind.
 constexpr double kLeakedShare = 0.5;
 constexpr int kViewSteps = 1024;
+constexpr size_t kHeaderWords = 16;  // fieldcommon.slang kFieldHeader
 
 }  // namespace
 
@@ -64,6 +67,10 @@ bool FieldPass::create(Gpu& gpu) {
 
 void FieldPass::destroy() {
   if (!gpu_) return;
+  if (job_) {
+    job_->result.wait();
+    job_.reset();
+  }
   VkDevice dev = gpu_->device;
   vkDeviceWaitIdle(dev);
   freeBuffers();
@@ -109,10 +116,13 @@ void FieldPass::resize(VkImageView scene) {
   vkUpdateDescriptorSets(gpu_->device, 1, &w, 0, nullptr);
 }
 
+// A whole build, off the main thread on a copy of the window's chunks (the
+// distance band takes most of a second on a big zone). Until it lands the
+// old field stays (a moved window), or there's none (a load: the box light's
+// sun stands in). Edits made meanwhile are applied to it after, from the log.
 void FieldPass::rebuild(const std::array<int, 2>* centre) {
   std::array<int, 2> keep{};
   if (!centre && built_ && builtWorld_ == world_ && world_->loads() == loads_ && field_.region.clipped) {
-    // The window stays where it was.
     keep = {field_.region.lo[0] + field_.region.size[0] / 2, field_.region.lo[2] + field_.region.size[2] / 2};
     centre = &keep;
   }
@@ -121,9 +131,26 @@ void FieldPass::rebuild(const std::array<int, 2>* centre) {
     focus = {static_cast<int>(std::lround(focus_->x / kBlockMetres)), static_cast<int>(std::lround(focus_->z / kBlockMetres))};
     centre = &focus;
   }
-  field_ = buildField(*world_, boxes_, centre);
+  const BoxRegion region = boxLightRegion(*world_, fieldLayout().voxels, centre);
+  auto copy = std::make_shared<World>();
+  const int size = world_->blocks().shape().size;
+  const int x0 = region.lo[0] - 1, x1 = region.lo[0] + region.size[0], z0 = region.lo[2] - 1, z1 = region.lo[2] + region.size[2];
+  std::vector<std::optional<Block>> palette;
+  world_->blocks().forEachChunk([&](int cx, int cz, std::span<const uint16_t> cells, std::span<const Block> types) {
+    if ((cx + 1) * size - 1 < x0 || cx * size > x1 || (cz + 1) * size - 1 < z0 || cz * size > z1) return;
+    palette.assign(types.size(), std::nullopt);
+    for (size_t i = 1; i < types.size(); ++i) palette[i] = types[i];
+    copy->blocks().putChunk(cx, cz, cells, palette);
+  });
+  Job job;
+  job.world = world_;
+  job.loads = world_->loads();
+  job.revision = world_->blocks().revision();
+  job.boxes = boxes_;
+  job.models = modelRevision_;
+  job.result = std::async(std::launch::async, [copy, boxes = boxes_, region] { return buildField(*copy, boxes, region); });
+  job_ = std::move(job);
   ++rebuilds_;
-  built_ = dirty_ = true;
 }
 
 void FieldPass::update() {
@@ -133,50 +160,90 @@ void FieldPass::update() {
     return;
   }
   const uint64_t modelRevision = models_ ? models_->revision : 0;
-  std::vector<std::array<int, 3>> tiles;
-  bool whole = !built_ || builtWorld_ != world_ || world_->loads() != loads_;
   if (modelRevision != modelRevision_) {
-    std::vector<ModelBox> boxes = models_ ? models_->boxes() : std::vector<ModelBox>{};
-    if (!whole) tiles = modelTilesChanged(boxes_, boxes);
-    boxes_ = std::move(boxes);
+    boxes_ = models_ ? models_->boxes() : std::vector<ModelBox>{};
     modelRevision_ = modelRevision;
   }
+  // A whole build landed: the field it was of, brought up to date below.
+  if (job_ && job_->result.wait_for(std::chrono::seconds(0)) == std::future_status::ready) {
+    Job job = std::move(*job_);
+    job_.reset();
+    if (job.world == world_ && job.loads == world_->loads()) {
+      field_ = job.result.get();
+      fieldBoxes_ = std::move(job.boxes);
+      fieldModels_ = job.models;
+      builtWorld_ = world_;
+      loads_ = job.loads;
+      revision_ = job.revision;
+      built_ = dirty_ = true;
+    }
+  }
+  const bool stale = !built_ || builtWorld_ != world_ || world_->loads() != loads_;
+  if (stale) {
+    if (!job_ || job_->world != world_ || job_->loads != world_->loads()) {
+      if (job_) job_->result.wait();  // its world may be going away
+      job_.reset();
+      if (built_) release();
+      rebuild(nullptr);
+      // A zone loading: behind its loading screen, so waited for.
+      job_->result.wait();
+      update();
+    }
+    return;
+  }
+  // Edits: the blocks changed since, the tiles cubes came into or left.
+  // (Only when they changed: a tree is thousands of cubes, sorted to compare.)
+  std::vector<std::array<int, 3>> tiles;
+  if (fieldModels_ != modelRevision_) {
+    tiles = modelTilesChanged(fieldBoxes_, boxes_);
+    fieldBoxes_ = boxes_;
+    fieldModels_ = modelRevision_;
+  }
+  bool whole = false;
   const uint64_t revision = world_->blocks().revision();
-  if (!whole && revision != revision_) {
+  if (revision != revision_) {
     std::vector<std::array<int, 3>> changed;
     if (world_->blocks().changesSince(revision_, changed)) {
       tiles.insert(tiles.end(), changed.begin(), changed.end());
     } else {
       whole = true;
     }
+    revision_ = revision;
   }
   if (!whole && !tiles.empty()) {
     if (updateField(field_, *world_, boxes_, tiles)) {
       ++edits_;
       dirty_ = true;
-      if (field_.leaked > kLeakedShare * static_cast<double>(field_.bricks.size() / kBrickWords)) whole = true;
+      if (field_.leaked > kLeakedShare * static_cast<double>(field_.bricks.size() / kBrickWords) ||
+          field_.distLeaked > kLeakedShare * static_cast<double>(field_.dists.size() / kDistWords)) {
+        whole = true;
+      }
     } else {
       whole = true;
     }
   }
-  if (whole) {
-    rebuild(nullptr);
-  } else if (focus_) {
-    // The player near a side the world goes on past: the window moves.
-    if (const auto centre = boxRegionMove(field_.region, focus_->x / kBlockMetres, focus_->z / kBlockMetres)) rebuild(&*centre);
+  if (!job_) {
+    if (whole) {
+      rebuild(nullptr);
+    } else if (focus_) {
+      // The player near a side the world goes on past: the window moves.
+      if (const auto centre = boxRegionMove(field_.region, focus_->x / kBlockMetres, focus_->z / kBlockMetres)) rebuild(&*centre);
+    }
   }
-  builtWorld_ = world_;
-  loads_ = world_->loads();
-  revision_ = revision;
   if (dirty_ && upload()) dirty_ = false;
 }
 
 void FieldPass::release() {
+  if (job_) {
+    job_->result.wait();
+    job_.reset();
+  }
   if (!built_ && !tiles_.buffer) return;
   if (gpu_) vkDeviceWaitIdle(gpu_->device);
   freeBuffers();
   field_ = Field{};
   boxes_.clear();
+  fieldBoxes_.clear();
   built_ = false;
   builtWorld_ = nullptr;
   loads_ = modelRevision_ = UINT64_MAX;
@@ -192,8 +259,9 @@ void FieldPass::freeBuffers() {
 bool FieldPass::upload() {
   // A frame in flight may be reading them.
   vkDeviceWaitIdle(gpu_->device);
-  const VkDeviceSize tileBytes = std::max<VkDeviceSize>(16, field_.tiles.size() * sizeof(uint32_t));
-  const VkDeviceSize brickBytes = std::max<VkDeviceSize>(64, field_.bricks.size() * sizeof(uint32_t));
+  const VkDeviceSize tileBytes =
+      (kHeaderWords + field_.tiles.size() + field_.tops.size() + field_.groupTops.size()) * sizeof(uint32_t);
+  const VkDeviceSize brickBytes = std::max<VkDeviceSize>(64, (field_.bricks.size() + field_.dists.size()) * sizeof(uint32_t));
   bool rewrite = false;
   for (auto [b, bytes] : {std::pair{&tiles_, tileBytes}, std::pair{&bricks_, brickBytes}}) {
     if (b->buffer && b->size >= bytes) continue;
@@ -218,12 +286,51 @@ bool FieldPass::upload() {
     b->size = size;
     rewrite = true;
   }
-  if (!field_.tiles.empty()) std::memcpy(tiles_.mapped, field_.tiles.data(), field_.tiles.size() * sizeof(uint32_t));
+  if (!field_.tiles.empty()) {
+    std::memcpy(static_cast<uint32_t*>(tiles_.mapped) + kHeaderWords, field_.tiles.data(),
+                field_.tiles.size() * sizeof(uint32_t));
+    std::memcpy(static_cast<uint32_t*>(tiles_.mapped) + kHeaderWords + field_.tiles.size(), field_.tops.data(),
+                field_.tops.size() * sizeof(int32_t));
+    std::memcpy(static_cast<uint32_t*>(tiles_.mapped) + kHeaderWords + field_.tiles.size() + field_.tops.size(),
+                field_.groupTops.data(), field_.groupTops.size() * sizeof(int32_t));
+  }
+  writeHeader();
   if (!field_.bricks.empty()) std::memcpy(bricks_.mapped, field_.bricks.data(), field_.bricks.size() * sizeof(uint32_t));
+  if (!field_.dists.empty()) {
+    std::memcpy(static_cast<uint32_t*>(bricks_.mapped) + field_.bricks.size(), field_.dists.data(),
+                field_.dists.size() * sizeof(uint32_t));
+  }
   vmaFlushAllocation(gpu_->allocator, tiles_.memory, 0, VK_WHOLE_SIZE);
   vmaFlushAllocation(gpu_->allocator, bricks_.memory, 0, VK_WHOLE_SIZE);
   if (rewrite) writeBuffers();
   return true;
+}
+
+void FieldPass::setSun(SunShadow mode, double angular) {
+  if (mode == sunMode_ && angular == sunAngular_) return;
+  sunMode_ = mode, sunAngular_ = angular;
+  if (!tiles_.buffer) return;
+  vkDeviceWaitIdle(gpu_->device);  // a frame in flight may be reading it
+  writeHeader();
+}
+
+// fieldcommon.slang's header: origin and voxel, tiles, leaves, the sun.
+void FieldPass::writeHeader() {
+  uint32_t h[kHeaderWords] = {};
+  auto f = [&](size_t i, double v) {
+    const float x = static_cast<float>(v);
+    std::memcpy(&h[i], &x, sizeof x);
+  };
+  const Vec3 o = field_.origin();
+  f(0, o.x), f(1, o.y), f(2, o.z), f(3, field_.layout.voxelMetres());
+  for (int a = 0; a < 3; ++a) h[4 + a] = static_cast<uint32_t>(field_.region.size[a]);
+  f(7, leafExtinction() * field_.layout.voxelMetres());
+  h[8] = static_cast<uint32_t>(sunMode_);
+  f(9, std::tan(sunAngular_ / 2));
+  h[10] = static_cast<uint32_t>(field_.bricks.size());  // where the band's bricks start
+  f(11, sunPenumbraCapVoxels(field_.layout.voxelMetres()));  // the penumbra's widest, voxels
+  std::memcpy(tiles_.mapped, h, sizeof h);
+  vmaFlushAllocation(gpu_->allocator, tiles_.memory, 0, sizeof h);
 }
 
 void FieldPass::writeBuffers() {
@@ -257,6 +364,28 @@ void FieldPass::record(VkCommandBuffer cmd, VkExtent2D extent) {
   vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, layout_, 0, 1, &set_, 0, nullptr);
   vkCmdPushConstants(cmd, layout_, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(push), &push);
   vkCmdDispatch(cmd, (extent.width + 7) / 8, (extent.height + 7) / 8, 1);
+}
+
+std::string FieldPass::probe(double px, double py, VkExtent2D extent) const {
+  if (!built_) return "field: not built";
+  const Mat4 inv = inverse(viewProjection_);
+  const double nx = (px + 0.5) / extent.width * 2 - 1, ny = (py + 0.5) / extent.height * 2 - 1;
+  auto unproject = [&](double depth) {
+    const auto p = inv.apply(nx, ny, depth, 1);
+    return Vec3{p[0] / p[3], p[1] / p[3], p[2] / p[3]};
+  };
+  const Vec3 nearP = unproject(1.0), farP = unproject(0.5);
+  const Vec3 d = (farP - nearP).normalized();
+  const double vm = field_.layout.voxelMetres();
+  const Vec3 o = (nearP - field_.origin()) * (1 / vm);
+  const FieldHit hit = marchField(field_, o, d, 1e6);
+  if (!hit.hit) return std::format("field ray: no hit ({} steps)", hit.steps);
+  const int F = field_.layout.voxels;
+  const Vec3 at = field_.origin() + (o + d * hit.t) * vm;
+  return std::format("field ray: voxel {} {} {} (tile {} {} {}), axis {}, {} steps, at {:.3f} {:.3f} {:.3f} m",
+                     hit.voxel[0], hit.voxel[1], hit.voxel[2], field_.region.lo[0] + hit.voxel[0] / F,
+                     field_.region.lo[1] + hit.voxel[1] / F, field_.region.lo[2] + hit.voxel[2] / F, hit.axis, hit.steps,
+                     at.x, at.y, at.z);
 }
 
 std::string FieldPass::summary() const {

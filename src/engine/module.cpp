@@ -54,6 +54,8 @@ void ModuleRegistry::apply() {
       why = std::format("{} 0", e.cvar->name());
     } else if (tier_ < needs.minTier) {
       why = std::format("needs {}", tierName(needs.minTier));
+    } else if (tier_ > needs.maxTier) {
+      why = std::format("{} only: replaced above it", tierName(needs.maxTier));
     } else {
       for (const auto& d : needs.device) {
         if (!d.check(caps_)) {

@@ -28,6 +28,8 @@ struct ModuleNeeds {
   std::vector<std::string> modules;  // registered before this one
   Tier minTier = Tier::C;
   std::vector<DeviceNeed> device;
+  // The highest tier it runs on: a feature a higher tier replaces (Tier C's box light).
+  Tier maxTier = Tier::A;
 };
 
 class Module {

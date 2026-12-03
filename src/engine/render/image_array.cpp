@@ -8,7 +8,7 @@
 namespace bxbe {
 
 bool ImageArray::create(Gpu& gpu, uint32_t width, uint32_t height, uint32_t layers, VkFormat format,
-                        const uint8_t* rgba) {
+                        const uint8_t* rgba, uint32_t pixelBytes) {
   destroy();
   gpu_ = &gpu;
   width_ = width;
@@ -39,7 +39,7 @@ bool ImageArray::create(Gpu& gpu, uint32_t width, uint32_t height, uint32_t laye
     destroy();
     return false;
   }
-  const VkDeviceSize size = static_cast<VkDeviceSize>(width) * height * layers * 4;
+  const VkDeviceSize size = static_cast<VkDeviceSize>(width) * height * layers * pixelBytes;
   VkBufferCreateInfo bi{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
   bi.size = size;
   bi.usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT;

@@ -43,7 +43,8 @@ Game::Game(Host& host)
       editor_(host, world_, models_, rig_),
       icons_(host.assetsDir),
       panel_(host, editor_, touchButtons_),
-      views_(host.cvars, world_, models_.placements()) {
+      views_(host.cvars, world_, models_.placements()),
+      sky_(host.cvars, host.console) {
   Console& console = host.console;
   addDebugSections();
   // The world: empty until a zone loads (load dev_level).
@@ -402,8 +403,23 @@ void Game::scene(double frameSeconds) {
     const double t = SDL_GetTicks() / 1000.0;
     view.pathAlpha = 0.5 + 0.35 * (0.5 + 0.5 * std::sin(t * 2 * std::numbers::pi));
   }
-  view.sunDir = sunForHour(worldClock_.hour(ticks_.alpha()));
-  view.sun = 1.2 * sunAboveHorizon(view.sunDir);
+  // The sky's light: the sun, or the moon at night, in the one slot the shading reads.
+  {
+    const Vec3 eye = editor_.on() ? editor_.fly.position : rig_.eye();
+    const double focus = editor_.on() ? 0 : rig_.distance;
+    Vec3 lo{-200, 0, -200}, hi{200, 64, 200};
+    if (world_.bounds) {
+      const auto& b = *world_.bounds;
+      lo = Vec3{static_cast<double>(b[0]), 0, static_cast<double>(b[2])} * kBlockMetres;
+      hi = Vec3{static_cast<double>(b[1] + 1), 48, static_cast<double>(b[3] + 1)} * kBlockMetres;
+    }
+    view.sky = sky_.update(sunForHour(worldClock_.hour(ticks_.alpha())), eye, focus, lo, hi);
+    view.eye = eye;
+    view.sunDir = view.sky.lightDir;
+    view.tick = ticks_.tick();
+    view.sun = view.sky.light;
+    view.ambient = view.sky.ambient;
+  }
   view.lampLight = torchLight_.getFloat();
   const double windAngle = world_.wind.heading * std::numbers::pi / 180;
   view.wind = {std::cos(windAngle), 0, std::sin(windAngle)};

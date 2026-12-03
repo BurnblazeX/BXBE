@@ -2,9 +2,9 @@
 
 // --- The field on the GPU, and its debug view (the `field` module, Tier B) ---
 //
-// Keeps the world's field (render/field.h) up to date: built whole when the
-// zone loads, the window moves (round the player, as the box light's) or
-// edits have left too many bricks behind; an edit rebuilds its tiles' bricks
+// Keeps the world's field (render/field.h) up to date: built whole, off the
+// main thread, when the zone loads, the window moves (round the player, as
+// the box light's) or edits have left too many bricks behind; an edit rebuilds its tiles' bricks
 // only (the blocks changed, the tiles model cubes come into or leave). The
 // tile entries and the bricks go up as two storage buffers, host-visible,
 // copied again whole when they change.
@@ -16,6 +16,7 @@
 #include <vk_mem_alloc.h>
 
 #include <cstdint>
+#include <future>
 #include <optional>
 #include <string>
 #include <vector>
@@ -33,6 +34,11 @@ struct ModelPlacements;
 
 enum class FieldView : int { Off, Voxels, Overlay, Bricks, Steps };
 
+// Tier B's sun shadow (fieldcommon.slang fieldSun; the header's word 8):
+// one hard ray, WebBXB's cone over the sun's disc, or hard rays jittered over
+// the disc and averaged (the texel cache fires them a world tick, kept for the frames between).
+enum class SunShadow : uint32_t { Hard = 0, Cone = 1, Rays = 2 };
+
 class FieldPass {
  public:
   bool create(Gpu& gpu);
@@ -44,6 +50,11 @@ class FieldPass {
   void setModels(const ModelPlacements* placed) { models_ = placed; }
   void setFrame(const Mat4& viewProjection, const std::optional<Vec3>& focus) { viewProjection_ = viewProjection, focus_ = focus; }
   void setView(FieldView view) { view_ = view; }
+  // How the sun's shadow is marched (fieldcommon.slang fieldSun) and its
+  // angular diameter (radians, a style knob: WebBXB's 0.12), into the tiles buffer's header.
+  void setSun(SunShadow mode, double angular);
+  VkBuffer tilesBuffer() const { return built_ ? tiles_.buffer : VK_NULL_HANDLE; }
+  VkBuffer bricksBuffer() const { return built_ ? bricks_.buffer : VK_NULL_HANDLE; }
   bool viewing() const { return view_ != FieldView::Off && built_ && pipeline_; }
 
   // Once a frame while the module runs: the field brought up to date and uploaded.
@@ -53,6 +64,8 @@ class FieldPass {
   void record(VkCommandBuffer cmd, VkExtent2D extent);
 
   std::string summary() const;
+  // The CPU march of the ray through scene pixel (px, py) of a picture extent big: what it hits.
+  std::string probe(double px, double py, VkExtent2D extent) const;
   const Field* field() const { return built_ ? &field_ : nullptr; }
 
  private:
@@ -67,12 +80,24 @@ class FieldPass {
   Mat4 viewProjection_;
   std::optional<Vec3> focus_;
   FieldView view_ = FieldView::Off;
+  SunShadow sunMode_ = SunShadow::Cone;
+  double sunAngular_ = 0.12;
+  void writeHeader();
 
   Field field_;
   bool built_ = false, dirty_ = false;
   const World* builtWorld_ = nullptr;
   uint64_t loads_ = UINT64_MAX, revision_ = 0, modelRevision_ = UINT64_MAX;
-  std::vector<ModelBox> boxes_;
+  std::vector<ModelBox> boxes_, fieldBoxes_;  // the models' cubes now, and those the field holds
+  struct Job {
+    std::future<Field> result;
+    const World* world = nullptr;
+    uint64_t loads = 0, revision = 0;
+    std::vector<ModelBox> boxes;
+    uint64_t models = 0;  // the models' revision its boxes are of
+  };
+  uint64_t fieldModels_ = UINT64_MAX;  // the models' revision fieldBoxes_ is of
+  std::optional<Job> job_;  // a whole build off the main thread
   uint32_t edits_ = 0, rebuilds_ = 0;
 
   VkDescriptorSetLayout setLayout_ = VK_NULL_HANDLE;
