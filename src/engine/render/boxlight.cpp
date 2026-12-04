@@ -49,6 +49,10 @@ bool crossedAlongX(const World& world, const Block& block, int x, int y, int z) 
 
 double BoxRegion::cellMetres() const { return kBlockMetres / n; }
 
+Vec3 glassTexelTint(const uint8_t* t) {
+  return t[3] == 0 ? Vec3{1, 1, 1} : Vec3{srgbToLinear(t[0]), srgbToLinear(t[1]), srgbToLinear(t[2])};
+}
+
 Vec3 glassCellTint(const uint8_t* rgba, int n, int i, int j, int k, bool alongX) {
   const int col = alongX ? k : i, row = n - 1 - j;
   const int x0 = col * kTextureTexels / n, x1 = ((col + 1) * kTextureTexels + n - 1) / n;
@@ -57,10 +61,7 @@ Vec3 glassCellTint(const uint8_t* rgba, int n, int i, int j, int k, bool alongX)
   int count = 0;
   for (int y = y0; y < y1; ++y) {
     for (int x = x0; x < x1; ++x, ++count) {
-      const uint8_t* t = rgba + (static_cast<size_t>(y) * kTextureTexels + x) * 4;
-      // Stained glass colours all the light through it, however see-through
-      // it's painted: any alpha is glass (its colour), only none is a hole (white).
-      sum += t[3] == 0 ? Vec3{1, 1, 1} : Vec3{srgbToLinear(t[0]), srgbToLinear(t[1]), srgbToLinear(t[2])};
+      sum += glassTexelTint(rgba + (static_cast<size_t>(y) * kTextureTexels + x) * 4);
     }
   }
   return count ? sum * (1.0 / count) : Vec3{1, 1, 1};

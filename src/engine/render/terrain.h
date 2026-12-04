@@ -61,6 +61,7 @@
 #include <cstdint>
 #include <future>
 #include <optional>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -69,6 +70,7 @@
 #include "engine/render/image_array.h"
 #include "engine/render/skylight.h"
 #include "engine/vec.h"
+#include "engine/world/lights.h"
 
 namespace bxbe {
 
@@ -149,6 +151,9 @@ struct TerrainFrame {
   double ambient = 0.6;   // the ambient's (its AmbientLight)
   double skyFloor = 0.1;  // the ambient left where a box sees no sky
   double lampLight = 1.2; // bright light's irradiance (dim is kDimLevel of it)
+  double lampLightField = 2.4;  // Tier B's lights' (fieldlamp.slang), at the flame
+  int skyView = 0;              // debug: 1 the sky each texel sees, 2 its AO, 3 its lit ground, as grey (texelsun.slang)
+  bool skyOcclusion = true;     // Tier B's texel cache: the sky's rays (AO and the sky seen); off, the ambient open
   bool boxLight = true;   // off: the sun unshadowed, the sky open
   bool voxelAO = true;    // the corners' Grid AO (Tier C)
   SkyFrame sky;                // the sky's light, its view and the aerial (render/skylight.h)
@@ -187,6 +192,13 @@ class TerrainPass {
   // through them; null for the box light's sun. The pipelines are built again
   // when it turns on or off.
   void setField(VkBuffer tiles, VkBuffer bricks);
+  // FieldPass::changes: the lights' shadows cached in the texel cache marched again when it moves.
+  void setFieldChanges(uint64_t changes) { fieldChanges_ = changes; }
+  // What the field's edits redid (FieldPass::takeEdits), for the sun store: till the next frame's sun.
+  void addFieldEdits(bool whole, const std::vector<std::array<int, 6>>& boxes) {
+    fieldWhole_ = fieldWhole_ || whole;
+    fieldBoxes_.insert(fieldBoxes_.end(), boxes.begin(), boxes.end());
+  }
   // The texel cache (Tier B's `texelcache`): on or off.
   void setTexelCache(bool on);
   std::string cacheSummary() const;
@@ -194,6 +206,9 @@ class TerrainPass {
   // tap, else the softening grid's widest (4, 6, 8); reach, metres the
   // field's march goes before the map takes over.
   void setSunMap(int side);
+  // The texel cache's budgets: a stale texel's sun marched again, and a
+  // texel's sky rays fired, a frame in so many (texelsun.slang).
+  void setTexelSlices(int sun, int sky) { sunSlices_ = sun, skySlices_ = sky; }
   std::string sunMapSummary() const;
   // Before recording: remeshes and uploads if the world changed.
   void update();
@@ -208,6 +223,7 @@ class TerrainPass {
  private:
   void freeTarget();
   void writeField();
+  void writeLampSet();  // the texel cache's lamp kernel: the lights, cards, sheets' distances
   bool createCachePass();
   bool makeCacheTarget(VkExtent2D extent);
   bool makeKeyFramebuffer();
@@ -328,6 +344,37 @@ class TerrainPass {
   VkBuffer fieldDummy_ = VK_NULL_HANDLE;
   VmaAllocation fieldDummyMemory_ = VK_NULL_HANDLE;
   bool fieldSun_ = false, builtFieldSun_ = false;
+  // Tier B's lights (shaders/fieldlamp.slang; draw set binding 24): the
+  // kFieldLampMax that give the player most, each faded in or out over
+  // kFieldLampFade as it joins or leaves them (the list holds the ones
+  // fading out too, up to kFieldLampSlots); one lit or put out shows at once.
+  static constexpr size_t kFieldLampMax = 32, kFieldLampSlots = 40;
+  static constexpr double kFieldLampFade = 0.25;
+  // The texel cache keeps each texel's shadow from the first kFieldLampLanes
+  // lights of the list (fieldlamp.slang): a lane each, its generation (1 to
+  // 255) moved on when the light moves (the carried one every
+  // kFieldLampCarriedStep metres), joins the lane, or the field changes; a
+  // texel marches a light again when its lane's generation isn't the one it kept.
+  static constexpr int kFieldLampLanes = 8;
+  static constexpr double kFieldLampCarriedStep = 0.125;
+  struct FieldLamp {
+    std::string key;  // which light: the carried one, or its kind and tile
+    Light light;      // as last seen (a light taken away fades from there)
+    double weight = 0;
+    int lane = -1;    // its lane in the texel cache, or none
+    Vec3 marched;     // where it was when its lane's generation last moved on
+    double marchedRadius = 0;
+  };
+  std::array<uint8_t, kFieldLampLanes> fieldLampGen_{};
+  uint64_t fieldChanges_ = 0, fieldLampsChanges_ = UINT64_MAX;
+  std::vector<FieldLamp> fieldLamps_;
+  std::set<std::string> fieldLampSeen_;  // every light's key last time: one not in it was just lit
+  VkBuffer fieldLampsBuffer_ = VK_NULL_HANDLE;
+  VmaAllocation fieldLampsMemory_ = VK_NULL_HANDLE;
+  uint64_t fieldLampsRevision_ = UINT64_MAX;
+  float fieldLampsStrength_ = -1;
+  double fieldLampsAt_ = -1;  // the wall clock at the last update, seconds
+  void recordFieldLamps(VkCommandBuffer cmd);
   const ShaderLibrary* shaders_ = nullptr;
   const PipelineCache* cache_ = nullptr;
   // The texel cache.
@@ -348,10 +395,22 @@ class TerrainPass {
   VkPipelineLayout insertLayout_ = VK_NULL_HANDLE;
   VkDescriptorPool insertPool_ = VK_NULL_HANDLE;
   VkDescriptorSet insertSet_ = VK_NULL_HANDLE;
-  VkPipeline insertPipeline_ = VK_NULL_HANDLE, evictPipeline_ = VK_NULL_HANDLE;
+  VkPipeline insertPipeline_ = VK_NULL_HANDLE, evictPipeline_ = VK_NULL_HANDLE, texelSkyPipeline_ = VK_NULL_HANDLE,
+             texelLampPipeline_ = VK_NULL_HANDLE;
+  VkPipeline texelPickPipeline_ = VK_NULL_HANDLE, workArgsPipeline_ = VK_NULL_HANDLE;  // the sun's and sky's work lists
+  // Where in the list the work lists start (texelsun.slang pickMain): after the texels.
+  uint32_t workAt() const { return 8 + 5 * slots_; }
+  uint64_t skyChanges_ = UINT64_MAX;    // the field's changes the sky's rays last saw
   bool tableFresh_ = false;     // the table just made: zeroed before its first use
   uint32_t cacheFrame_ = 0;     // frames recorded: when a slot was last seen
-  int64_t lastTick_ = 0;        // the world tick the sun's rays last fired for
+  // The sun store (texelsun.slang sunMain): its epoch and what it last saw.
+  uint32_t sunEpoch_ = 0, fieldEpoch_ = 0;
+  bool fieldWhole_ = true;                         // the field built again since the sun last saw it
+  std::vector<std::array<int, 6>> fieldBoxes_;     // the tiles edits redid since (world blocks)
+  std::array<double, 2> epochMapCentre_{};
+  int epochMapSide_ = -2;
+  Vec3 epochSun_{};
+  int sunSlices_ = 8, skySlices_ = 4;  // a stale texel's sun, a texel's sky rays: a frame in so many
   bool sunSeen_ = false;
   Vec3 lastSun_{0, 1, 0};       // last frame's sun: a jump restarts the rays
   // The field's sun a listed texel (shaders/texelsun.slang).
@@ -395,6 +454,7 @@ class TerrainPass {
   ImageArray modelAtlas_;
   VkBuffer modelQuads_ = VK_NULL_HANDLE;
   VmaAllocation modelQuadsMemory_ = VK_NULL_HANDLE;
+  VkDeviceSize modelQuadsBytes_ = 0;  // its size: a rebuild that fits writes over it in place
   uint32_t modelQuadCount_ = 0;  // all faces: the solid ones, then the translucent
   uint32_t modelSolidCount_ = 0;
   std::vector<int32_t> modelBlendQuads_;  // the translucent faces (16 ints each), as built
@@ -415,6 +475,10 @@ class TerrainPass {
   VmaAllocation leafLightMemory_ = VK_NULL_HANDLE;
   uint32_t leafLightCursor_ = 0, leafLightLeft_ = 0, leafLitSkip_ = 0;
   bool leafLightFull_ = true, leafLitWithBox_ = true;
+  bool leafSunOnly_ = false;  // the relight under way is the sun's alone (Tier B: the sun turned)
+  // Tier B's leaf light (through the field): the field's changes and the sun it was lit for.
+  uint64_t leafLitField_ = UINT64_MAX;
+  Vec3 leafLitSun_{};
   uint64_t cardPasses_ = 0, cardCells_ = 0, leafFacesLit_ = 0;  // boxlight_stats
   // The cubes as written, and the view they're sorted for (nearest first:
   // hidden layers fail the depth test before they're shaded).

@@ -35,13 +35,23 @@ SidePanel::SidePanel(Host& host, Editor& editor, const Cvar& phone) : host_(host
     cvarControl(cvars, "render_scale", "render scale", true);
     cvarControl(cvars, "vsync");
     cvarControl(cvars, "perf_graph", "perf panel");
+    cvarControl(cvars, "overlay", "version label");
     cvarControl(cvars, "devui_theme", "panel theme");
   });
+  // The engine's light; the game adds its own after (game/debug_panel.cpp).
   addDebugSection("Light", [&cvars] {
-    cvarControl(cvars, "boxlight", "box light");
-    cvarControl(cvars, "sun_shadow", "sun shadow (tier b)");
+    ImGui::SeparatorText("tier b");
+    cvarControl(cvars, "field", "field (what's marched)");
+    cvarControl(cvars, "texelcache", "texel cache");
+    cvarControl(cvars, "fieldsun", "sun through the field");
+    cvarControl(cvars, "sun_shadow", "sun shadow");
     cvarControl(cvars, "sun_size", "sun size (rad)", true);
-    cvarControl(cvars, "sun_map", "far sun shadow (tier b)");
+    cvarControl(cvars, "sun_map", "far sun shadow");
+    cvarControl(cvars, "sun_slices", "stale sun: a frame in", true);
+    cvarControl(cvars, "sky_slices", "sky rays: a frame in", true);
+    ImGui::SeparatorText("tier c");
+    cvarControl(cvars, "boxlight", "box light");
+    cvarControl(cvars, "voxelao", "voxel AO");
   });
   addDebugSection("Tone mapping", [&cvars] {
     cvarControl(cvars, "tonemap", "tone mapping (agx)");

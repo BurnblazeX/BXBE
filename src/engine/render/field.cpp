@@ -10,6 +10,7 @@
 #include <unordered_map>
 #include <unordered_set>
 
+#include "engine/render/textures.h"
 #include "engine/world/block.h"
 #include "engine/world/materials.h"
 #include "engine/world/world.h"
@@ -100,8 +101,12 @@ class TileBuilder {
     setBits(fullBrick_.data(), 0, b3);
   }
 
-  // Tile (local) from its boxes; whole: a part fills it.
-  void build(int lx, int ly, int lz, std::span<const VoxBox> boxes, bool whole, std::span<const uint32_t> leaves) {
+  Field& field() { return f_; }
+
+  // Tile (local) from its boxes; whole: a part fills it. glass: its glass
+  // cells; image: its glass's images' word (Field::glassSlot).
+  void build(int lx, int ly, int lz, std::span<const VoxBox> boxes, bool whole, std::span<const uint32_t> leaves,
+             std::span<const uint32_t> glass, uint32_t image) {
     const int n = L_.bricks, nb = L_.tileBricks(), b = L_.brick, W = L_.words;
     uint32_t* entry = &f_.tiles[static_cast<size_t>(f_.region.block(lx, ly, lz)) * L_.stride()];
     // What it had: its stored bricks, given back (reused if the new ones fit).
@@ -112,7 +117,10 @@ class TileBuilder {
     entry[0] = kNoBricks;
     uint32_t* stored = entry + 1;
     uint32_t* full = entry + 1 + W;
-    std::copy(leaves.begin(), leaves.end(), entry + 1 + 2 * W);
+    std::copy(leaves.begin(), leaves.end(), entry + L_.leafAt());
+    std::copy(glass.begin(), glass.end(), entry + L_.glassAt());
+    for (const uint32_t g : glass) f_.hasGlass = f_.hasGlass || g;
+    entry[L_.imageAt()] = image;
     std::vector<uint32_t> keep;
     if (whole) {
       setBits(full, 0, nb);
@@ -202,16 +210,45 @@ std::unordered_map<int64_t, std::vector<const ModelBox*>> cubesByTile(const BoxR
 
 // One tile (world x, y, z) from its block and cubes.
 void buildTile(TileBuilder& tb, const Field& f, const World& world, int x, int y, int z,
-               const std::vector<const ModelBox*>* cubes, std::vector<VoxBox>& boxes) {
-  const int F = f.layout.voxels;
+               const std::vector<const ModelBox*>* cubes, std::vector<VoxBox>& boxes, const TerrainArt* art) {
+  const int F = f.layout.voxels, G = kGrid, c36 = gridCell36();
   boxes.clear();
   bool whole = false;
-  if (const Block* block = world.block(x, y, z)) {
+  uint32_t glass[8] = {};
+  std::array<MaterialId, 216> glassOf{};  // a glass cell's material (kGrid at most 6)
+  bool anyGlass = false;
+  const Block* block = world.block(x, y, z);
+  if (block) {
     for (const Part& p : block->view()) {
-      if (isGlassMaterial(p.material) || isTranslucentMaterial(p.material)) continue;  // light passes
+      if (isGlassMaterial(p.material) || isTranslucentMaterial(p.material)) {
+        // Light passes, tinted: the Grid cells whose centres it holds.
+        for (const Box36& b : partBoxes(p)) {
+          for (int k = 0; k < G; ++k) {
+            for (int j = 0; j < G; ++j) {
+              for (int i = 0; i < G; ++i) {
+                const int cx = i * c36 + c36 / 2, cy = j * c36 + c36 / 2, cz = k * c36 + c36 / 2;
+                if (cx < b[0] || cx >= b[1] || cy < b[2] || cy >= b[3] || cz < b[4] || cz >= b[5]) continue;
+                setBit(glass, cellAt(i, j, k));
+                glassOf[static_cast<size_t>(cellAt(i, j, k))] = p.material;
+                anyGlass = true;
+              }
+            }
+          }
+        }
+        continue;
+      }
       for (const Box36& b : partBoxes(p)) {
         if (b[0] <= 0 && b[2] <= 0 && b[4] <= 0 && b[1] >= kTile36 && b[3] >= kTile36 && b[5] >= kTile36) whole = true;
         boxes.push_back(partVoxels(b, F));
+      }
+    }
+  }
+  uint32_t image = 0;
+  if (anyGlass) {
+    for (int c = 0; c < G * G * G; ++c) {
+      if (bit(glass, c)) {
+        image = tb.field().glassSlot(glassOf[static_cast<size_t>(c)], art);  // the first cell's (a tile's glass is one block's)
+        break;
       }
     }
   }
@@ -235,8 +272,9 @@ void buildTile(TileBuilder& tb, const Field& f, const World& world, int x, int y
       if (in) setBit(leaves, cellAt(c[0], c[1], c[2]));
     }
   }
+  const auto words = static_cast<size_t>(f.layout.leafWords);
   tb.build(x - f.region.lo[0], y - f.region.lo[1], z - f.region.lo[2], boxes, whole,
-           std::span<const uint32_t>(leaves, static_cast<size_t>(f.layout.leafWords)));
+           std::span<const uint32_t>(leaves, words), std::span<const uint32_t>(glass, words), image);
 }
 
 bool inside(const BoxRegion& r, int x, int y, int z) {
@@ -286,7 +324,7 @@ uint32_t Field::usedTiles() const {
   uint32_t n = 0;
   for (size_t t = 0; t < tiles.size(); t += layout.stride()) {
     bool any = false;
-    for (int w = 0; w < 2 * layout.words + layout.leafWords; ++w) any = any || tiles[t + 1 + w];
+    for (int w = 0; w < 2 * layout.words + 2 * layout.leafWords; ++w) any = any || tiles[t + 1 + w];
     n += any;
   }
   return n;
@@ -296,7 +334,7 @@ void Field::findTop(int lx, int lz) {
   int32_t top = -1;
   for (int y = region.size[1] - 1; y >= 0 && top < 0; --y) {
     const uint32_t* e = &tiles[static_cast<size_t>(region.block(lx, y, lz)) * layout.stride()];
-    for (int w = 0; w < 2 * layout.words + layout.leafWords; ++w) {
+    for (int w = 0; w < 2 * layout.words + 2 * layout.leafWords; ++w) {
       if (e[1 + w]) top = y;
     }
     for (int w = 0; w < layout.words; ++w) {
@@ -321,8 +359,96 @@ bool Field::leafy(int x, int y, int z) const {
   if (x < 0 || y < 0 || z < 0 || x >= D[0] || y >= D[1] || z >= D[2]) return false;
   const int F = layout.voxels, gs = F / kGrid;
   const uint32_t* entry = &tiles[static_cast<size_t>(region.block(x / F, y / F, z / F)) * layout.stride()];
-  return bit(entry + 1 + 2 * layout.words, cellAt(x % F / gs, y % F / gs, z % F / gs));
+  return bit(entry + layout.leafAt(), cellAt(x % F / gs, y % F / gs, z % F / gs));
 }
+
+size_t Field::imageWords() { return 6 * static_cast<size_t>(kTextureTexels) * kTextureTexels; }
+
+uint32_t Field::glassSlot(MaterialId m, const TerrainArt* art) {
+  constexpr uint32_t kUnset = UINT32_MAX;
+  if (!art) return 0;
+  if (glassSlots.size() <= m) glassSlots.resize(static_cast<size_t>(m) + 1, kUnset);
+  if (glassSlots[m] != kUnset) return glassSlots[m];
+  const int K = kTextureTexels, last = K - 1;
+  std::vector<uint32_t> image(imageWords(), 0xFFFFFFu);
+  bool tinted = false;
+  for (int face = 0; face < 6; ++face) {
+    const uint16_t layer = art->layerFor(m, face);
+    if (!layer) continue;
+    for (int ty = 0; ty < K; ++ty) {
+      for (int tx = 0; tx < K; ++tx) {
+        // The art's pixel for texel (tx, ty) on the face (shaders/terrain.slang artPixel).
+        int px = tx, py = ty;
+        switch (face) {
+          case 0: px = last - ty, py = last - tx; break;
+          case 1: px = ty, py = last - tx; break;
+          case 2: break;
+          case 3: case 4: py = last - ty; break;
+          default: px = last - tx, py = last - ty; break;
+        }
+        const Vec3 t = glassTexelTint(&art->rgba[((static_cast<size_t>(layer) * K + py) * K + px) * 4]);
+        const auto q = [](double v) { return static_cast<uint32_t>(std::clamp(std::lround(v * 255), 0L, 255L)); };
+        uint32_t& out = image[static_cast<size_t>((face * K + ty) * K + tx)];
+        out = q(t.x) | (q(t.y) << 8) | (q(t.z) << 16);
+        tinted = tinted || out != 0xFFFFFFu;
+      }
+    }
+  }
+  uint32_t slot = 0;
+  if (tinted) {
+    slot = static_cast<uint32_t>(glass.size() / imageWords()) + 1;
+    glass.insert(glass.end(), image.begin(), image.end());
+  }
+  return glassSlots[m] = slot;
+}
+
+bool Field::glassy(int x, int y, int z) const {
+  const auto D = dims();
+  if (x < 0 || y < 0 || z < 0 || x >= D[0] || y >= D[1] || z >= D[2]) return false;
+  const int F = layout.voxels, gs = F / kGrid;
+  const uint32_t* entry = &tiles[static_cast<size_t>(region.block(x / F, y / F, z / F)) * layout.stride()];
+  return bit(entry + layout.glassAt(), cellAt(x % F / gs, y % F / gs, z % F / gs));
+}
+
+namespace {
+
+// A pane a march entered, at t across axis (-1: started inside, so along the
+// ray's longest axis) into voxel v: the log of its entry texel's tint (the
+// face it came in through, at the point it did) and what the pane's two
+// faces let through, (1 - F)^2 at the angle it met them (WebBXB's glass.js:
+// faces parallel, the exit meets the same angle; f0 0.04).
+struct Pane {
+  Vec3 log{};
+  double surface = 1;
+};
+Pane paneEntered(const Field& f, uint32_t word, const std::array<int, 3>& v, const double o[3], const double d[3],
+                 double t, int axis) {
+  int a = axis;
+  if (a < 0) a = std::abs(d[0]) >= std::abs(d[1]) && std::abs(d[0]) >= std::abs(d[2]) ? 0 : std::abs(d[1]) >= std::abs(d[2]) ? 1 : 2;
+  const double cosI = std::abs(d[a]), F0 = 0.04, fr = F0 + (1 - F0) * std::pow(1 - cosI, 5);
+  Pane p;
+  p.surface = (1 - fr) * (1 - fr);
+  if (!word) return p;
+  const int F = f.layout.voxels, K = kTextureTexels;
+  const int face = 2 * a + (d[a] > 0 ? 1 : 0);  // going +a, it came in by the -a face
+  const auto texel = [&](int ax) {  // along tangent axis ax, in its tile, kept in voxel v
+    const double q = std::clamp(o[ax] + d[ax] * t, static_cast<double>(v[ax]), v[ax] + 0.999);
+    return std::clamp(static_cast<int>(std::floor((q - (v[ax] / F) * F) * K / F)), 0, K - 1);
+  };
+  const int u = a == 0 ? 1 : 0, w = a == 2 ? 1 : 2;  // the face's tangents (terrain_mesh.h)
+  const uint32_t c = f.glass[static_cast<size_t>(word - 1) * Field::imageWords() +
+                             static_cast<size_t>((face * K + texel(w)) * K + texel(u))];
+  const auto ln = [](uint32_t b) { return std::log(std::max(b / 255.0, 1e-3)); };
+  p.log = {ln(c & 255), ln((c >> 8) & 255), ln((c >> 16) & 255)};
+  return p;
+}
+
+// Tint through length voxels of the pane (Beer-Lambert: its texel's colour a block).
+void absorb(Vec3& tint, const Vec3& log, double length) {
+  tint = {tint.x * std::exp(log.x * length), tint.y * std::exp(log.y * length), tint.z * std::exp(log.z * length)};
+}
+
+}  // namespace
 
 namespace {
 
@@ -378,6 +504,27 @@ void leaveBox(const double o[3], const double d[3], const double inv[3], const i
 
 }  // namespace
 
+namespace {
+// The band's distance at q (local voxels, continuous), trilinear between the
+// voxel centres round it (WebBXB read its field filtered): the cone's room
+// varies smoothly along and across the ray, where the voxels' own whole
+// distances stepped its penumbra into copies of the silhouette a voxel apart.
+double distanceAt(const Field& f, const double q[3]) {
+  double g[3], w[3];
+  int i[3];
+  for (int a = 0; a < 3; ++a) g[a] = q[a] - 0.5, i[a] = static_cast<int>(std::floor(g[a])), w[a] = g[a] - i[a];
+  double c[2][2];
+  for (int z = 0; z < 2; ++z) {
+    for (int y = 0; y < 2; ++y) {
+      const double x0 = f.distance(i[0], i[1] + y, i[2] + z), x1 = f.distance(i[0] + 1, i[1] + y, i[2] + z);
+      c[z][y] = x0 + (x1 - x0) * w[0];
+    }
+  }
+  const double z0 = c[0][0] + (c[0][1] - c[0][0]) * w[1], z1 = c[1][0] + (c[1][1] - c[1][0]) * w[1];
+  return z0 + (z1 - z0) * w[2];
+}
+}  // namespace
+
 FieldHit marchField(const Field& f, const Vec3& origin, const Vec3& dir, double maxT, int maxSteps, double coneR) {
   const double o[3] = {origin.x, origin.y, origin.z}, d[3] = {dir.x, dir.y, dir.z};
   const double inv[3] = {d[0] ? 1 / d[0] : 0, d[1] ? 1 / d[1] : 0, d[2] ? 1 / d[2] : 0};
@@ -386,10 +533,16 @@ FieldHit marchField(const Field& f, const Vec3& origin, const Vec3& dir, double 
   MarchStart s = marchStart(D, o, d, maxT);
   if (!s.ok) return h;
   const int F = f.layout.voxels, b = f.layout.brick, n = f.layout.bricks, W = f.layout.words, S = f.layout.stride();
-  const int LW = f.layout.leafWords, gs = F / kGrid;
+  const int LW = f.layout.leafWords, gs = F / kGrid, GA = f.layout.glassAt(), IA = f.layout.imageAt();
   const double k = leafExtinction() * f.layout.voxelMetres();  // a voxel's length of leaves
+  bool inGlass = false;  // the last voxel was glass: the next glass voxel isn't a pane entered
+  Vec3 pane{};           // the pane it's in: its texel's log
+  const double perBlock = 1.0 / F;
   const bool cone = coneR > 0;
   const double capR = sunPenumbraCapVoxels(f.layout.voxelMetres());  // the penumbra's widest, voxels
+  // How much less than a voxel's own distance the trilinear read can be: its
+  // corners are within sqrt 3 of it, each rounded by a half.
+  constexpr double kDistSlack = 2.75;
   const int DM = f.layout.distMaskAt();
   double t = s.t;
   std::array<int, 3> v = s.v;
@@ -398,14 +551,16 @@ FieldHit marchField(const Field& f, const Vec3& origin, const Vec3& dir, double 
     if (t > maxT || v[0] < 0 || v[1] < 0 || v[2] < 0 || v[0] >= D[0] || v[1] >= D[1] || v[2] >= D[2]) return h;
     const int tile[3] = {v[0] / F, v[1] / F, v[2] / F};
     const uint32_t* entry = &f.tiles[static_cast<size_t>(f.region.block(tile[0], tile[1], tile[2])) * S];
-    bool any = false, leafTile = false;
+    bool any = false, leafTile = false, glassTile = false;
     const bool reading = cone;
     if (reading) {
       for (int w = 0; w < W; ++w) any = any || entry[DM + w];
     }
     for (int w = 0; w < 2 * W; ++w) any = any || entry[1 + w];
     for (int w = 0; w < LW; ++w) leafTile = leafTile || entry[1 + 2 * W + w];
-    if (!any && !leafTile) {
+    for (int w = 0; w < LW; ++w) glassTile = glassTile || entry[GA + w];
+    if (!any && !leafTile && !glassTile) {
+      inGlass = false;
       // Above its group's top: the group, up to the region's, in one step;
       // above its column's, the column.
       const int g[2] = {tile[0] / kFieldGroup, tile[2] / kFieldGroup};
@@ -426,6 +581,13 @@ FieldHit marchField(const Field& f, const Vec3& origin, const Vec3& dir, double 
     const int in[3] = {v[0] - tile[0] * F, v[1] - tile[1] * F, v[2] - tile[2] * F};
     const int gc[3] = {in[0] / gs, in[1] / gs, in[2] / gs};
     const bool leafy = leafTile && bit(entry + 1 + 2 * W, cellAt(gc[0], gc[1], gc[2]));
+    const bool glassy = glassTile && bit(entry + GA, cellAt(gc[0], gc[1], gc[2]));
+    if (glassy && !inGlass) {  // a pane entered: the texel it came in by
+      const Pane p = paneEntered(f, entry[IA], v, o, d, t, axis);
+      pane = p.log;
+      h.tint = h.tint * p.surface;
+    }
+    inGlass = glassy;
     const double t0 = t;
     double jump = 0;  // the band's room ahead: sphere traced past it
     const int bc[3] = {in[0] / b, in[1] / b, in[2] / b};
@@ -435,16 +597,17 @@ FieldHit marchField(const Field& f, const Vec3& origin, const Vec3& dir, double 
     const bool band = reading && bit(entry + DM, bi);
     if (!full) {
       if (!bit(entry + 1, bi) && !band) {
-        // The brick, and in a tile with leaves the Grid cell too: alike all through.
+        // The brick, and in a tile with leaves or glass the Grid cell too: alike all through.
         int lo[3] = {tile[0] * F + bc[0] * b, tile[1] * F + bc[1] * b, tile[2] * F + bc[2] * b};
         int hi[3] = {lo[0] + b - 1, lo[1] + b - 1, lo[2] + b - 1};
-        if (leafTile) {
+        if (leafTile || glassTile) {
           for (int a = 0; a < 3; ++a) {
             lo[a] = std::max(lo[a], tile[a] * F + gc[a] * gs);
             hi[a] = std::min(hi[a], tile[a] * F + gc[a] * gs + gs - 1);
           }
         }
         leaveBox(o, d, inv, lo, hi, t, v, axis);
+        if (glassy) absorb(h.tint, pane, (t - t0) * perBlock);
         if (leafy && (h.pass *= std::exp(-k * (t - t0))) < kPassGone) return h;
         continue;
       }
@@ -462,12 +625,36 @@ FieldHit marchField(const Field& f, const Vec3& origin, const Vec3& dir, double 
         index += std::popcount(entry[DM + (bi >> 5)] & ((1u << (bi & 31)) - 1));
         const uint32_t word = f.dists[static_cast<size_t>(index) * kDistWords + static_cast<size_t>(vb >> 3)];
         const double dist = static_cast<double>((word >> ((vb & 7) * 4)) & 15u);
-        const double cv = std::max(dist - 0.5, 0.0) / std::min(coneR * t, capR);
-        if (cv < h.vis) h.vis = cv, h.visT = t;
+        // Where the voxels round it could make it less (within kDistSlack of
+        // this one's), the room read trilinear at the ray's middle through the voxel.
+        double room = dist, at = t;
+        if ((dist - kDistSlack - 0.5) / std::min(coneR * t, capR) < h.vis) {
+          double out = maxT;
+          for (int a = 0; a < 3; ++a) {
+            if (d[a] != 0) out = std::min(out, (v[a] + (d[a] > 0 ? 1 : 0) - o[a]) * inv[a]);
+          }
+          at = 0.5 * (t + std::max(out, t));
+          const double q[3] = {o[0] + d[0] * at, o[1] + d[1] * at, o[2] + d[2] * at};
+          room = distanceAt(f, q);
+        }
+        const double cv = std::max(room - 0.5, 0.0) / std::min(coneR * at, capR);
+        if (cv < h.vis) h.vis = cv, h.visT = at;
         // Nothing solid within dist - 2.5 of anywhere in this voxel (the
         // distance is centre to centre, rounded): jump that far, as WebBXB's
-        // sphere trace did. Not through leaves (the distances don't see them).
-        if (dist >= 4 && !leafTile) jump = dist - 2.5;
+        // sphere trace did. Not through leaves or glass (the distances don't
+        // see them), nor into a tile that has any.
+        if (dist >= 4 && !leafTile && !glassTile) {
+          jump = dist - 2.5;
+          int to[3];
+          for (int a = 0; a < 3; ++a) to[a] = static_cast<int>(std::floor(o[a] + d[a] * (t + jump))) / F;
+          if ((to[0] != tile[0] || to[1] != tile[1] || to[2] != tile[2]) && to[0] >= 0 && to[1] >= 0 && to[2] >= 0 &&
+              to[0] < f.region.size[0] && to[1] < f.region.size[1] && to[2] < f.region.size[2]) {
+            const uint32_t* there = &f.tiles[static_cast<size_t>(f.region.block(to[0], to[1], to[2])) * S];
+            for (int w = 0; w < 2 * LW; ++w) {
+              if (there[1 + 2 * W + w]) jump = 0;
+            }
+          }
+        }
         if (h.vis <= 0) {
           h.hit = true, h.t = t, h.voxel = v, h.axis = axis;
           return h;
@@ -491,6 +678,7 @@ FieldHit marchField(const Field& f, const Vec3& origin, const Vec3& dir, double 
       const int lo[3] = {v[0], v[1], v[2]};
       leaveBox(o, d, inv, lo, lo, t, v, axis);
     }
+    if (glassy) absorb(h.tint, pane, (t - t0) * perBlock);
     if (leafy && (h.pass *= std::exp(-k * (t - t0))) < kPassGone) return h;
   }
   return h;
@@ -507,9 +695,20 @@ FieldHit marchFieldPlain(const Field& f, const Vec3& origin, const Vec3& dir, do
   double t = s.t;
   std::array<int, 3> v = s.v;
   int axis = s.axis;
+  bool inGlass = false;
+  Vec3 pane{};
+  const int F = f.layout.voxels;
   for (; h.steps < maxSteps; ++h.steps) {
     if (t > maxT || v[0] < 0 || v[1] < 0 || v[2] < 0 || v[0] >= D[0] || v[1] >= D[1] || v[2] >= D[2]) return h;
     const bool leafy = f.leafy(v[0], v[1], v[2]);
+    const bool glassy = f.glassy(v[0], v[1], v[2]);
+    if (glassy && !inGlass) {
+      const uint32_t* entry = &f.tiles[static_cast<size_t>(f.region.block(v[0] / F, v[1] / F, v[2] / F)) * f.layout.stride()];
+      const Pane p = paneEntered(f, entry[f.layout.imageAt()], v, o, d, t, axis);
+      pane = p.log;
+      h.tint = h.tint * p.surface;
+    }
+    inGlass = glassy;
     const double t0 = t;
     if (f.solid(v[0], v[1], v[2])) {
       h.hit = true;
@@ -520,12 +719,13 @@ FieldHit marchFieldPlain(const Field& f, const Vec3& origin, const Vec3& dir, do
     }
     const int lo[3] = {v[0], v[1], v[2]};
     leaveBox(o, d, inv, lo, lo, t, v, axis);
+    if (glassy) absorb(h.tint, pane, (t - t0) / F);
     if (leafy && (h.pass *= std::exp(-k * (t - t0))) < kPassGone) return h;
   }
   return h;
 }
 
-Field buildField(const World& world, const std::vector<ModelBox>& models, const BoxRegion& region) {
+Field buildField(const World& world, const std::vector<ModelBox>& models, const BoxRegion& region, const TerrainArt* art) {
   const auto t0 = std::chrono::steady_clock::now();
   Field f;
   f.layout = fieldLayout();
@@ -545,14 +745,14 @@ Field buildField(const World& world, const std::vector<ModelBox>& models, const 
                                   if (!inside(r, x, y, z)) return;
                                   const int64_t k = tileKey(x, y, z);
                                   const auto it = cubes.find(k);
-                                  buildTile(tb, f, world, x, y, z, it == cubes.end() ? nullptr : &it->second, boxes);
+                                  buildTile(tb, f, world, x, y, z, it == cubes.end() ? nullptr : &it->second, boxes, art);
                                   if (it != cubes.end()) done.insert(k);
                                 });
   // Tiles with cubes and no block.
   for (const auto& [k, list] : cubes) {
     if (done.contains(k)) continue;
     const auto [x, y, z] = tileOfKey(k);
-    buildTile(tb, f, world, x, y, z, &list, boxes);
+    buildTile(tb, f, world, x, y, z, &list, boxes, art);
   }
   f.buildBand({0, 0, 0}, {region.size[0] - 1, region.size[1] - 1, region.size[2] - 1});
   f.tops.assign(static_cast<size_t>(region.size[0] * region.size[2]), -1);
@@ -567,12 +767,13 @@ Field buildField(const World& world, const std::vector<ModelBox>& models, const 
   return f;
 }
 
-Field buildField(const World& world, const std::vector<ModelBox>& models, const std::array<int, 2>* centre) {
-  return buildField(world, models, boxLightRegion(world, fieldLayout().voxels, centre));
+Field buildField(const World& world, const std::vector<ModelBox>& models, const std::array<int, 2>* centre,
+                 const TerrainArt* art) {
+  return buildField(world, models, boxLightRegion(world, fieldLayout().voxels, centre), art);
 }
 
 bool updateField(Field& f, const World& world, const std::vector<ModelBox>& models,
-                 std::span<const std::array<int, 3>> tiles) {
+                 std::span<const std::array<int, 3>> tiles, const TerrainArt* art) {
   const auto t0 = std::chrono::steady_clock::now();
   const BoxRegion& r = f.region;
   std::unordered_set<int64_t> wanted;
@@ -596,7 +797,7 @@ bool updateField(Field& f, const World& world, const std::vector<ModelBox>& mode
   std::vector<VoxBox> boxes;
   for (const auto& t : build) {
     const auto it = cubes.find(tileKey(t[0], t[1], t[2]));
-    buildTile(tb, f, world, t[0], t[1], t[2], it == cubes.end() ? nullptr : &it->second, boxes);
+    buildTile(tb, f, world, t[0], t[1], t[2], it == cubes.end() ? nullptr : &it->second, boxes, art);
   }
   // The band round them (a tile reaches a band past its side), and the tops of the columns it touched.
   if (!build.empty()) {
@@ -623,9 +824,17 @@ bool updateField(Field& f, const World& world, const std::vector<ModelBox>& mode
 std::vector<std::array<int, 3>> modelTilesChanged(const std::vector<ModelBox>& before,
                                                   const std::vector<ModelBox>& after) {
   auto key = [](const ModelBox& m) { return std::tuple(m.min, m.max); };
+  // The same at the start and the end (the rows before and after the one
+  // that changed, a torch lit) are in both: only the middles sorted.
+  size_t head = 0, tail = 0;
+  while (head < before.size() && head < after.size() && key(before[head]) == key(after[head])) ++head;
+  while (tail < before.size() - head && tail < after.size() - head &&
+         key(before[before.size() - 1 - tail]) == key(after[after.size() - 1 - tail])) {
+    ++tail;
+  }
   auto solids = [&](const std::vector<ModelBox>& list) {
     std::vector<std::tuple<std::array<int, 3>, std::array<int, 3>>> out;
-    for (const ModelBox& m : list) out.push_back(key(m));
+    for (size_t i = head; i < list.size() - tail; ++i) out.push_back(key(list[i]));
     std::sort(out.begin(), out.end());
     return out;
   };
@@ -652,12 +861,14 @@ std::vector<std::array<int, 3>> modelTilesChanged(const std::vector<ModelBox>& b
 std::string fieldSummary(const Field& f) {
   const FieldLayout& L = f.layout;
   const double mb =
-      static_cast<double>((f.tiles.size() + f.bricks.size() + f.dists.size()) * sizeof(uint32_t)) / (1024.0 * 1024.0);
+      static_cast<double>((f.tiles.size() + f.bricks.size() + f.dists.size() + f.glass.size()) * sizeof(uint32_t)) /
+      (1024.0 * 1024.0);
   return std::format(
       "field: {} x {} x {} tiles from ({}, {}, {}) ({} voxels a tile, {} x {} bricks of {}), {} used, {} bricks "
-      "stored, {} full, {} left by edits, {} in the distance band; {:.2f} MB; last built in {:.1f} ms",
+      "stored, {} full, {} left by edits, {} in the distance band, {} glass images; {:.2f} MB; last built in {:.1f} ms",
       f.region.size[0], f.region.size[1], f.region.size[2], f.region.lo[0], f.region.lo[1], f.region.lo[2], L.voxels,
-      L.bricks, L.bricks, L.brick, f.usedTiles(), f.storedBricks(), f.fullBricks(), f.leaked, f.bandBricks(), mb, f.ms);
+      L.bricks, L.bricks, L.brick, f.usedTiles(), f.storedBricks(), f.fullBricks(), f.leaked, f.bandBricks(),
+      f.glassImages(), mb, f.ms);
 }
 
 }  // namespace bxbe

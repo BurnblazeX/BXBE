@@ -167,6 +167,7 @@ const SkyFrame& SkyLight::update(const Vec3& sunDirIn, const Vec3& camera, doubl
   frame_.nightSky = floor;
   for (int k = 0; k < 9; ++k) frame_.irradiance[k] = result_->irradiance[k] * gain;
   frame_.irradiance[0] += floor * (kPi * gain);
+  frame_.groundLights = result_->groundLights * gain;
   frame_.ambient = luminance(Atmosphere::irradianceAt(frame_.irradiance, {0, 1, 0}));
 
   // The discs: E / (π r²) at the centre, before limb darkening.

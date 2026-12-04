@@ -34,6 +34,7 @@ struct SkyFrame {
   Vec3 sunDir{0, 1, 0}, sunDisc;    // the discs: toward each, radiance at the centre
   Vec3 moonDir{0, -1, 0}, moonDisc;
   double discRadius = 0.00465;      // radians
+  Vec3 groundLights;                // the ambient's ground radiance from the sun and moon (SkyResult's, the gain on)
   Vec3 nightSky;                    // radiance added to the whole sky (the art's floor)
   double skyGain = 1;               // the art's brightness on the sky's radiance (the view, the horizon, the ambient)
   // The aerial perspective: off when it can't show at the zone's far corner.

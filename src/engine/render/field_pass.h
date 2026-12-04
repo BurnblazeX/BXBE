@@ -5,13 +5,17 @@
 // Keeps the world's field (render/field.h) up to date: built whole, off the
 // main thread, when the zone loads, the window moves (round the player, as
 // the box light's) or edits have left too many bricks behind; an edit rebuilds its tiles' bricks
-// only (the blocks changed, the tiles model cubes come into or leave). The
-// tile entries and the bricks go up as two storage buffers, host-visible,
-// copied again whole when they change.
+// only (the blocks changed, the tiles model cubes come into or leave), off
+// the main thread too, on a copy of their chunks. The tile entries and the
+// bricks go up as two storage buffers, host-visible, copied again whole when
+// they change: by an edit's thread straight into them when they have the
+// room (a frame in flight may read a changed tile mid-copy: a frame of it
+// wrong at worst, as the model quads' sort risks), else here, the device idle.
 //
 // The view (cvar field_view, shaders/field.slang) marches a ray a pixel
 // through it over the scene: voxels, overlay, bricks or steps. Off, the pass
 // doesn't run.
+#include <utility>
 #include <volk.h>
 #include <vk_mem_alloc.h>
 
@@ -48,6 +52,8 @@ class FieldPass {
 
   void setWorld(const World* world) { world_ = world; }
   void setModels(const ModelPlacements* placed) { models_ = placed; }
+  // The terrain's art (the glass's tints), and a count that changes when it does: the field built again.
+  void setArt(const TerrainArt* art, uint64_t generation) { art_ = art, artGeneration_ = generation; }
   void setFrame(const Mat4& viewProjection, const std::optional<Vec3>& focus) { viewProjection_ = viewProjection, focus_ = focus; }
   void setView(FieldView view) { view_ = view; }
   // How the sun's shadow is marched (fieldcommon.slang fieldSun) and its
@@ -55,6 +61,17 @@ class FieldPass {
   void setSun(SunShadow mode, double angular);
   VkBuffer tilesBuffer() const { return built_ ? tiles_.buffer : VK_NULL_HANDLE; }
   VkBuffer bricksBuffer() const { return built_ ? bricks_.buffer : VK_NULL_HANDLE; }
+  // A count of the buffers' contents changing: what was marched through them before may differ.
+  uint64_t changes() const { return changes_; }
+  // What changed since the last call (the texel cache's sun store): whole
+  // (built again, the sun's mode: anything may differ), and the boxes of the
+  // tiles edits redo (world blocks, inclusive: x0 y0 z0 x1 y1 z1), as an
+  // edit starts, each frame till it lands, and as it does.
+  struct Edits {
+    bool whole = false;
+    std::vector<std::array<int, 6>> boxes;
+  };
+  Edits takeEdits() { return std::exchange(editsSince_, Edits{}); }
   bool viewing() const { return view_ != FieldView::Off && built_ && pipeline_; }
 
   // Once a frame while the module runs: the field brought up to date and uploaded.
@@ -66,17 +83,26 @@ class FieldPass {
   std::string summary() const;
   // The CPU march of the ray through scene pixel (px, py) of a picture extent big: what it hits.
   std::string probe(double px, double py, VkExtent2D extent) const;
-  const Field* field() const { return built_ ? &field_ : nullptr; }
+  const Field* field() const {
+    waitEdit();
+    return built_ ? &field_ : nullptr;
+  }
 
  private:
   void rebuild(const std::array<int, 2>* centre);
   bool upload();
+  bool fits() const;     // the buffers have room for the field as it is
+  size_t brickWords() const { return field_.bricks.size() + field_.dists.size() + field_.glass.size(); }
+  void copyIn();         // the field into the mapped buffers
+  void waitEdit() const;
   void freeBuffers();
   void writeBuffers();
 
   Gpu* gpu_ = nullptr;
   const World* world_ = nullptr;
   const ModelPlacements* models_ = nullptr;
+  const TerrainArt* art_ = nullptr;
+  uint64_t artGeneration_ = 0, fieldArt_ = 0;  // the art now, and what the field's glass is of
   Mat4 viewProjection_;
   std::optional<Vec3> focus_;
   FieldView view_ = FieldView::Off;
@@ -95,10 +121,19 @@ class FieldPass {
     uint64_t loads = 0, revision = 0;
     std::vector<ModelBox> boxes;
     uint64_t models = 0;  // the models' revision its boxes are of
+    uint64_t art = 0;     // the art's generation
   };
   uint64_t fieldModels_ = UINT64_MAX;  // the models' revision fieldBoxes_ is of
   std::optional<Job> job_;  // a whole build off the main thread
+  // An edit off the main thread: its tiles redone in field_, which nothing
+  // else touches until it lands.
+  enum class Edited { Copied, Upload, Whole };
+  std::optional<std::future<Edited>> edit_;
+  bool editWhole_ = false;  // the last edit asked for a whole build
+  std::array<int, 6> editBox_{};  // the running edit's tiles
+  Edits editsSince_;  // since takeEdits
   uint32_t edits_ = 0, rebuilds_ = 0;
+  uint64_t changes_ = 0;  // the buffers' contents changed (edits landed, uploads)
 
   VkDescriptorSetLayout setLayout_ = VK_NULL_HANDLE;
   VkPipelineLayout layout_ = VK_NULL_HANDLE;

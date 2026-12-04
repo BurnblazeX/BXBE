@@ -99,6 +99,9 @@ class Game {
   Cvar& interiorsOn_;
   Cvar& interiorDark_;
   Cvar& torchLight_;
+  Cvar& torchLightField_;
+  Cvar& skyOcclusion_;
+  Cvar& skyView_;
   Cvar& touchButtons_;
   TilePicker pick_;
   GameArt art_;

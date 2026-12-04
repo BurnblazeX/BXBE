@@ -407,6 +407,17 @@ int run(const Args& args, const Store& store) {
     renderer.setSunMap(v == "off" ? -1 : v == "hard" ? 0 : std::stoi(v));
   };
   sunMap.onChange(sunMapChanged);
+  Cvar& sunSlices = cvars.addInt("sun_slices", 8, 1, 64,
+                                 "Tier B's texel cache: a texel whose kept sun went stale (the sun turned, the world changed) "
+                                 "is marched again a frame in this many (newly seen ones at once)");
+  Cvar& skySlices = cvars.addInt("sky_slices", 4, 1, 64,
+                                 "Tier B's texel cache: a texel's sky rays fire a frame in this many (every frame while it has "
+                                 "few: newly seen, or the world changed)");
+  auto slicesChanged = [&](Cvar&) {
+    renderer.setTexelSlices(static_cast<int>(sunSlices.getInt()), static_cast<int>(skySlices.getInt()));
+  };
+  sunSlices.onChange(slicesChanged);
+  skySlices.onChange(slicesChanged);
   fieldView.onChange([&](Cvar& c) {
     const std::string& v = c.getString();
     renderer.setFieldView(v == "voxels"    ? FieldView::Voxels

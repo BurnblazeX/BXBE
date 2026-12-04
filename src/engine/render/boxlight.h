@@ -127,6 +127,9 @@ BoxMasks buildBoxMasks(const BoxRegion& region, const World& world, const Terrai
 // One glass cell's tint from its material's side texture (24 x 24 sRGB,
 // rows top-down): column i (k for glass crossed along x), row j from the bottom.
 Vec3 glassCellTint(const uint8_t* rgba, int n, int i, int j, int k, bool alongX);
+// A texel's tint: stained glass colours all the light through it, however
+// see-through it's painted; any alpha is glass (its linear colour), only none a hole (white).
+Vec3 glassTexelTint(const uint8_t* texel);
 // Local glass cell (x, y, z)'s tint.
 Vec3 boxTint(const BoxRegion& region, const BoxMasks& masks, int x, int y, int z);
 

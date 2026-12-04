@@ -6,38 +6,67 @@
 // one lane in a dozen as a fragment would - into the slot's visibility,
 // which the read multiplies the sun's share by.
 //
-// The rays over the disc and the texel (the field's mode 2): a world tick
-// fires all kSunRays, a frame between ticks none, their mean kept in the
-// slot's fourth key word (below). A texel without one fires them at once
-// (newly seen, or every texel on a restart: the sun jumped).
+// The sun store (WebBXB's sun store, split shading): a texel's shadow (the
+// march, near and far; the cards stay live, in the read) and its glass's
+// tint are kept across frames, made in the store's epoch, which moves on when
+// anything they depend on changes: the field (an edit, its window moved, the
+// sun's mode), the sun map redrawn (the sun turned 0.001 rad, Bob left its
+// middle) or its softness. A stale texel is marched again in its slice of the
+// frames (a frame in params.slices' low byte: cvar sun_slices); a texel
+// without one at once (newly seen, or every texel on a restart: the sun
+// jumped). Whichever the mode: the cone, the hard ray, or the kSunRays rays
+// over the disc and the texel (mode 2), their mean kept.
+//
+// The glass's tint on the sun's way (fieldcommon.slang; nothing with no glass
+// in the field): the hard ray's its own; else the mean over the kSunRays rays
+// across the disc (and the texel) of each one's tint, as much as it gets
+// through: the glass's shadow takes the sun's penumbra, as the solid's does.
+// The rays' fire with theirs; the cone's when it's marched again where the
+// texel's last tint wasn't white, its cone's own ray crosses glass, the field
+// changed since, or it's new; else an eighth of them an epoch (the sun
+// moving a penumbra on). Kept in the slot's tint word (from
+// params.tintAt; the top bit, RGB8). It goes to the blend in the slot's
+// visibility word too (top bit set; texelStore cleared it, so a white tint is
+// left 0), which colours the sun's share with it.
 //
 // Then the blend (blendMain): each listed texel's shadow is the 1-2-1 tent
 // over it and its 8 neighbours on its face (found by their keys), those that
-// had theirs this frame: no steps between the rays' levels or the cone's.
-// The raw shadow is the slot's fourth key word: the top bit set, the frame it
-// was made or kept in the next 15, the shadow and how much it may blend in
+// keep one: no steps between the rays' levels or the cone's.
+// The raw shadow is the slot's fourth key word: the top bit set, the epoch it
+// was made in the next 15, the shadow and how much it may blend in
 // the low 16 (rawShadow). The cone's contact hardening stays: a neighbour
 // counts only as much as the harder of the two lets (fieldSunCone's soft);
 // the hard ray never blends, the rays always. Slopes' texels
 // (face 6) aren't on the grid their neighbours' keys would need: unblended.
+//
+// The sky (skyMain): every listed texel's hemisphere, kSkyRays cosine-weighted
+// hard rays in its slice of the frames (params.slices' second byte: cvar
+// sky_slices; every frame while it keeps under kSkyYoung, kSkyRaysNew at once
+// for a texel without any),
+// marched through the field. What each ray sees (V): the sky if it leaves the
+// field or ends its kSkyReach above its column's top (times what the leaves
+// let through, and the glass's tint's mean); the ground if it hits going down where nothing is over the
+// air above the hit (a ray straight up; the ambient's SH has the ground's
+// bounce below the horizon already, as if the sun lit it all: a ray up the
+// sun's way from there says whether it does, and the blend takes the sun's
+// bounce out by the share of the ground seen in shadow);
+// nothing if it hits anything else, a roof or a room's floor, however near
+// (V runs on smoothly from a wall's foot: no edge at the AO's reach). A solid
+// hit within kAOReach is also the AO's, (1 - t / reach) of it. Their means and
+// the seen rays' mean direction (the bent normal) are kept in the slot's sky
+// words, each tick's rays an average over the last kSkyHistory (cut short
+// when the field changes, so an edit shows within a few ticks). The blend
+// then takes the same 1-2-1 tent over the face's neighbours and adds the
+// sky's share: the ambient at the bent normal (less the shadowed ground's
+// sun) times lerp(floor x AO, 1, V),
+// the floor (the push's sun.w) standing in for the bounce until there's GI:
+// V darkens the corners where there's sky, the AO those of a room. The sky words: [0] the sky's share (R11G11B10);
+// [1] the lit ground's share (unorm16), the bent normal's z (half); [2] V (12
+// bits), the AO (12), the rays kept (8); [3] the bent normal's x, y (halves).
 
-#include "scale.slang"
-#include "texelkey.slang"
-
-struct Params {
-  float4 sun;    // xyz toward the sun
-  uint data;     // where the slots' data start in the table (4 x slots)
-  uint frame;    // a count of frames: which raw shadows are this frame's
-  uint fire;     // ticks since the last frame: any, and every texel fires its rays
-  uint mask;     // the table's slots less one
-};
-[[vk::push_constant]] ConstantBuffer<Params> params;
-[[vk::binding(0, 0)]] RWStructuredBuffer<uint> table;
-[[vk::binding(1, 0)]] RWStructuredBuffer<uint> list;  // [0] count, [4..6] the dispatch, then 5 a texel from 8
-[[vk::binding(2, 0)]] StructuredBuffer<uint> fieldTiles;
-[[vk::binding(3, 0)]] StructuredBuffer<uint> fieldBricks;
-
+#include "texelparams.slang"
 #include "fieldcommon.slang"
+#include "skycommon.slang"
 
 [shader("compute")]
 [numthreads(1, 1, 1)]
@@ -47,33 +76,143 @@ void argsMain(uint3 id: SV_DispatchThreadID) {
   list[6] = 1u;
 }
 
-float snormOf(uint v) { return float(int(v << 24) >> 24) / 127.0; }
+
+// The work lists: each frame the listed texels with sun or sky work to do
+// go on their own list (WebBXB's split shading's refresh list), so the
+// march's warps are full: a slice of the texels picked from the whole list
+// would leave a lane or two busy in nearly every warp, and a warp takes as
+// long as its slowest.
+uint skyWorkAt() { return params.workAt + 8u + params.mask + 1u; }
 
 [shader("compute")]
 [numthreads(64, 1, 1)]
-void sunMain(uint3 id: SV_DispatchThreadID) {
+void pickMain(uint3 id: SV_DispatchThreadID) {
   if (id.x >= list[0]) return;
   const uint e = 8u + id.x * 5u;
+  const uint slot = list[e];
+  const uint packed = list[e + 4u];
+  // The sky: rays to fire (skyRaysDue).
+  if ((params.flags & 1u) != 0u && skyRaysDue(slot) != 0u) {
+    uint at;
+    InterlockedAdd(list[skyWorkAt()], 1u, at);
+    list[skyWorkAt() + 8u + at] = id.x;
+  }
+  if ((packed >> 31) == 0u) return;  // the sun doesn't reach it
+  const float3 p = float3(asfloat(list[e + 1u]), asfloat(list[e + 2u]), asfloat(list[e + 3u]));
+  const uint w = table[slot * 4u + 3u];
+  // The store: kept while its epoch is the frame's; stale, marched again in
+  // its slice of the frames; none (newly seen, or the sun jumped), or its way
+  // to the sun going by an edit this frame, at once.
+  const uint epoch = params.epoch & 0x7FFFu, made = (w >> 16) & 0x7FFFu;
+  const bool fresh = (w >> 31) == 0u;
+  const uint slices = max(params.slices & 0xFFu, 1u);
+  bool edited = false;
+  for (uint b = 0u; b < params.boxCount; ++b) edited = edited || nearEdit(p, params.sun.xyz, params.boxes[b]);
+  if (fresh || edited || (made != epoch && (slot + params.frame) % slices == 0u)) {
+    uint at;
+    InterlockedAdd(list[params.workAt], 1u, at);
+    list[params.workAt + 8u + at] = id.x | (edited ? 0x80000000u : 0u);
+  } else if (fieldTiles[13] != 0u) {
+    const float3 tint = tintOf(table[params.tintAt + slot]);
+    if (any(tint < 1.0)) table[params.data + slot * 4u + 3u] = tintBits(tint);
+  }
+}
+
+// The work lists' dispatches.
+[shader("compute")]
+[numthreads(1, 1, 1)]
+void workArgsMain(uint3 id: SV_DispatchThreadID) {
+  for (uint k = 0u; k < 2u; ++k) {
+    const uint at = k == 0u ? params.workAt : skyWorkAt();
+    list[at + 4u] = (list[at] + 63u) / 64u;
+    list[at + 5u] = 1u;
+    list[at + 6u] = 1u;
+  }
+}
+
+// A texel on the sun's work list, marched.
+[shader("compute")]
+[numthreads(64, 1, 1)]
+void sunMain(uint3 id: SV_DispatchThreadID) {
+  if (id.x >= list[params.workAt]) return;
+  const uint job = list[params.workAt + 8u + id.x];
+  const bool edited = (job >> 31) != 0u;
+  const uint e = 8u + (job & 0x7FFFFFFFu) * 5u;
   const uint slot = list[e];
   const float3 p = float3(asfloat(list[e + 1u]), asfloat(list[e + 2u]), asfloat(list[e + 3u]));
   const uint packed = list[e + 4u];
   const float3 n = normalize(float3(snormOf(packed), snormOf(packed >> 8), snormOf(packed >> 16)));
-  const uint stamp = 0x80000000u | ((params.frame & 0x7FFFu) << 16);
   uint w = table[slot * 4u + 3u];
+  const bool glass = fieldTiles[13] != 0u;
+  const uint epoch = params.epoch & 0x7FFFu, made = (w >> 16) & 0x7FFFu;
+  const bool fresh = (w >> 31) == 0u;
+  const uint slices = max(params.slices & 0xFFu, 1u);
   const uint mode = fieldTiles[8];
+  float3 tint = float3(1.0, 1.0, 1.0);
+  bool disc = false;  // the tint's rays to fire
   if (mode == 1u) {
     float soft;
-    const float v = fieldSunCone(p, n, params.sun.xyz, soft);
+    const float v = fieldSunCone(p, n, params.sun.xyz, soft, tint);
     w = rawShadow(v, soft);
+    // The disc's rays where the glass may be on the way: new, its cone's own
+    // ray or its last tint through glass, the field changed since, or an
+    // eighth of the rest an epoch (the sun moving a penumbra onto it).
+    const float3 kept = tintOf(table[params.tintAt + slot]);
+    const bool fieldSince = !fresh && ((epoch - made) & 0x7FFFu) > ((epoch - params.fieldEpoch) & 0x7FFFu);
+    disc = glass && (fresh || edited || fieldSince || any(tint < 1.0) || any(kept < 1.0) || ((slot / slices + epoch) & 7u) == 0u);
   } else if (mode == 0u) {
-    w = rawShadow(fieldSun(p, n, params.sun.xyz), 0.0);  // hard: never blended
-  } else if (params.fire != 0u || (w >> 31) == 0u) {
+    w = rawShadow(fieldSunHard(p, n, params.sun.xyz, tint), 0.0);  // hard: never blended
+  } else {
     float sum = 0.0;
-    for (uint i = 0u; i < kSunRays; ++i) sum += saturate(fieldSunRay(p, n, params.sun.xyz, i));
+    float3 tinted = float3(0.0, 0.0, 0.0);
+    for (uint i = 0u; i < kSunRays; ++i) {
+      float3 rayTint;
+      const float v = saturate(fieldSunRay(p, n, params.sun.xyz, i, rayTint));
+      sum += v;
+      tinted += v * rayTint;
+    }
     const float near = sum / float(kSunRays);
     w = rawShadow(near > 0.0 ? near * fieldSunFar(fieldSunReach(p), p) : 0.0, 1.0);
+    if (glass && sum > 0.0) tint = tinted / sum;
   }
-  table[slot * 4u + 3u] = stamp | (w & 0xFFFFu);
+  if (disc) {
+    // The cone's tint: its rays over the disc, each as much as it gets through.
+    float sum = 0.0;
+    float3 tinted = float3(0.0, 0.0, 0.0);
+    for (uint i = 0u; i < kSunRays; ++i) {
+      float3 rayTint;
+      const float v = saturate(fieldSunRay(p, n, params.sun.xyz, i, rayTint));
+      sum += v;
+      tinted += v * rayTint;
+    }
+    if (sum > 0.0) tint = tinted / sum;
+  }
+  table[slot * 4u + 3u] = 0x80000000u | (epoch << 16) | (w & 0xFFFFu);
+  if (glass) table[params.tintAt + slot] = tintBits(tint);
+  if (any(tint < 1.0)) table[params.data + slot * 4u + 3u] = tintBits(tint);
+}
+
+// Whether the way to the sun from p (metres) goes within reach of an edit's
+// tiles: what the march saw there (the band's metre beside the ray, the
+// penumbra's cap) and the disc's rays' spread with the distance.
+bool nearEdit(float3 p, float3 L, uint2 box) {
+  const float3 lo = (float3(int3(box.x & 2047u, (box.x >> 11) & 1023u, box.x >> 21) - int3(1024, 512, 1024)) - 0.5) * kBlockMetres;
+  const float3 hi = (float3(int3(box.y & 2047u, (box.y >> 11) & 1023u, box.y >> 21) - int3(1024, 512, 1024)) + 0.5) * kBlockMetres;
+  const float m = 2.0 + asfloat(fieldTiles[9]) * length((lo + hi) * 0.5 - p);
+  const float3 inv = 1.0 / (L + float3(L.x >= 0.0 ? 1e-6 : -1e-6, L.y >= 0.0 ? 1e-6 : -1e-6, L.z >= 0.0 ? 1e-6 : -1e-6));
+  const float3 t0 = (lo - m - p) * inv, t1 = (hi + m - p) * inv;
+  const float3 near = min(t0, t1), far = max(t0, t1);
+  return min(far.x, min(far.y, far.z)) >= max(max(near.x, max(near.y, near.z)), 0.0);
+}
+
+// The glass's tint in the slot's visibility word, till the blend: the top bit, RGB8.
+uint tintBits(float3 t) {
+  const uint3 q = uint3(round(saturate(t) * 255.0));
+  return 0x80000000u | q.x | (q.y << 8) | (q.z << 16);
+}
+float3 tintOf(uint w) {
+  return (w >> 31) != 0u ? float3(float(w & 255u), float((w >> 8) & 255u), float((w >> 16) & 255u)) / 255.0
+                         : float3(1.0, 1.0, 1.0);
 }
 
 // The raw shadow's low 16 bits: what gets through (11 bits) and how much it
@@ -81,6 +220,125 @@ void sunMain(uint3 id: SV_DispatchThreadID) {
 uint rawShadow(float vis, float soft) { return uint(round(saturate(vis) * 2047.0)) | (uint(round(saturate(soft) * 31.0)) << 11); }
 float rawVis(uint w) { return float(w & 2047u) / 2047.0; }
 float rawSoft(uint w) { return float((w >> 11) & 31u) / 31.0; }
+
+// --- The sky's rays ---
+
+static const uint kSkyRays = 2;        // a texel's slice of the frames (a frame while it has under kSkyYoung)
+static const uint kSkyYoung = 32;      // rays kept under which a texel fires every frame (newly seen, the field changed)
+static const uint kSkyRaysNew = 8;     // at once, for a texel with none kept
+static const uint kSkyHistory = 128;   // the rays a texel's sky averages over
+static const float kAOReach = 1.0;     // metres: a hit this near is the AO's (WebBXB's cones' reach)
+static const float kSkyReach = 32.0;   // metres: a ray this long that's above its column's top sees the sky
+
+// The sky words' V, AO and count.
+float3 skyKept(uint w) { return float3(float(w & 4095u) / 4095.0, float((w >> 12) & 4095u) / 4095.0, float(w >> 24)); }
+
+// The sky's rays a texel fires this frame: kSkyRaysNew with none kept,
+// kSkyRays while it keeps under kSkyYoung or in its slice of the frames, else
+// none. The field changed: its history cut to 8 (written here, so a texel
+// firing none keeps it cut).
+uint skyRaysDue(uint slot) {
+  const uint at = params.skyAt + slot * 4u;
+  const uint kept = table[at + 2u];
+  uint count = kept >> 24;
+  if ((params.flags & 2u) != 0u && count > 8u) {
+    count = 8u;
+    table[at + 2u] = (kept & 0xFFFFFFu) | (count << 24);
+  }
+  const uint slices = max((params.slices >> 8) & 0xFFu, 1u);
+  return count == 0u ? kSkyRaysNew : (count < kSkyYoung || (slot + params.frame) % slices == 0u ? kSkyRays : 0u);
+}
+
+// A texel on the sky's work list: its rays fired.
+[shader("compute")]
+[numthreads(64, 1, 1)]
+void skyMain(uint3 id: SV_DispatchThreadID) {
+  if (id.x >= list[skyWorkAt()]) return;
+  const uint e = 8u + list[skyWorkAt() + 8u + id.x] * 5u;
+  const uint slot = list[e];
+  const uint at = params.skyAt + slot * 4u;
+  const uint kept = table[at + 2u];
+  uint count = kept >> 24;
+  const uint k = count == 0u ? kSkyRaysNew : kSkyRays;
+  const float3 p = float3(asfloat(list[e + 1u]), asfloat(list[e + 2u]), asfloat(list[e + 3u]));
+  const uint packed = list[e + 4u];
+  const float3 n = normalize(float3(snormOf(packed), snormOf(packed >> 8), snormOf(packed >> 16)));
+  // The face's frame (Duff et al.) and the texel's own turn of the sequence.
+  const float sgn = n.z >= 0.0 ? 1.0 : -1.0;
+  const float a = -1.0 / (sgn + n.z), b = n.x * n.y * a;
+  const float3 tx = float3(1.0 + sgn * n.x * n.x * a, sgn * b, -sgn * n.x);
+  const float3 ty = float3(b, sgn + n.y * n.y * a, -n.y);
+  const uint shift = texelHash(uint3(table[slot * 4u], slot, 0u), 0u, 0x5EED5u);
+  const float voxel = asfloat(fieldTiles[3]);
+  const float3 o = fieldSunOrigin(p, n);
+  const int3 tiles = fieldTileCount();
+  const float3 D = float3(tiles * kFieldVoxels);
+  const int steps = (tiles.x + tiles.y + tiles.z) * kFieldVoxels;
+  const float reach = kSkyReach / voxel;
+  float sky = 0.0, ao = 0.0, ground = 0.0, groundLit = 0.0;
+  float3 bent = float3(0.0, 0.0, 0.0);
+  const bool lightUp = params.sun.y > 0.0;
+  for (uint i = 0u; i < k; ++i) {
+    // R2 (Roberts' plastic-number sequence) in fixed point, turned by the texel's shift.
+    const uint idx = params.frame * kSkyRays + i;  // the frame's step of the sequence (a texel takes every slice-th)
+    const float u = float((idx * 3242174889u + shift) >> 8) / 16777216.0;
+    const float v = float((idx * 2447445413u + (shift * 0x9E3779B9u)) >> 8) / 16777216.0;
+    const float r = sqrt(u), phi = 6.2831853 * v;
+    const float3 d = tx * (r * cos(phi)) + ty * (r * sin(phi)) + n * sqrt(max(1.0 - u, 0.0));
+    const FieldHit h = fieldMarch(o, d, reach, steps, tiles, 0.0);
+    float seen = fieldPassOf(h);
+    if (h.hit) {
+      ao += min(h.t * voxel / kAOReach, 1.0);
+      // The ground out in the open (the ambient's lower half: nothing over
+      // the air above the hit), else a roof, a wall or a room.
+      if (d.y >= 0.0) {
+        seen = 0.0;
+      } else {
+        const float3 up = o + d * max(h.t - 1.0, 0.0);
+        if (fieldMarch(up, float3(0.0, 1.0, 0.0), reach, steps, tiles, 0.0).hit) {
+          seen = 0.0;
+        } else {
+          // Whether the sun (or moon) lights that ground: its bounce is in the ambient's lower half.
+          ground += 1.0;
+          if (lightUp) {
+            const FieldHit s = fieldMarch(up, params.sun.xyz, reach, steps, tiles, 0.0);
+            groundLit += s.hit ? 0.0 : fieldPassOf(s);
+          }
+        }
+      }
+    } else {
+      ao += 1.0;
+      // Out of the field, or its reach run out above the roofs: the sky.
+      float exit = 1.0e30;
+      [unroll] for (int ax = 0; ax < 3; ++ax) {
+        if (d[ax] != 0.0) exit = min(exit, ((d[ax] > 0.0 ? D[ax] : 0.0) - o[ax]) / d[ax]);
+      }
+      if (exit > reach && !fieldAboveTops(o + d * reach)) seen = 0.0;
+      if (d.y < 0.0 && seen > 0.0) {  // out of the field below the horizon: lit ground
+        ground += 1.0;
+        groundLit += 1.0;
+      }
+    }
+    sky += seen;
+    bent += d * seen;
+  }
+  const float fk = float(k);
+  const uint was = count;
+  count = min(count + k, kSkyHistory);
+  const float w = was == 0u ? 1.0 : fk / float(count);
+  const float3 old = skyKept(kept);
+  const uint b0 = table[at + 3u], b1 = table[at + 1u];
+  const float3 oldBent = float3(halfValue(b0 & 0xFFFFu), halfValue(b0 >> 16), halfValue(b1 >> 16));
+  const float vNew = lerp(old.x, sky / fk, w), aoNew = lerp(old.y, ao / fk, w);
+  const float3 bentNew = lerp(oldBent, bent / fk, w);
+  // The lit ground's share, over the rays that saw ground (as many of the history's as there were).
+  float g = float(b1 & 0xFFFFu) / 65535.0;
+  if (was == 0u) g = ground > 0.0 ? groundLit / ground : 1.0;
+  else if (ground > 0.0) g = lerp(g, groundLit / ground, min(ground / float(count), 1.0));
+  table[at + 2u] = uint(round(saturate(vNew) * 4095.0)) | (uint(round(saturate(aoNew) * 4095.0)) << 12) | (count << 24);
+  table[at + 3u] = halfBits(bentNew.x) | (halfBits(bentNew.y) << 16);
+  table[at + 1u] = uint(round(saturate(g) * 65535.0)) | (halfBits(bentNew.z) << 16);
+}
 
 // A key's slot, or kNoSlot (texeltable.slang's probing, not inserting).
 uint findTexel(uint2 key) {
@@ -100,13 +358,28 @@ void blendMain(uint3 id: SV_DispatchThreadID) {
   const uint e = 8u + id.x * 5u;
   const uint slot = list[e];
   const float3 c = float3(asfloat(list[e + 1u]), asfloat(list[e + 2u]), asfloat(list[e + 3u]));
-  const uint face = list[e + 4u] >> 24;
-  const uint stamp = 0x80000000u | ((params.frame & 0x7FFFu) << 16);
+  const uint packed = list[e + 4u];
+  const bool lit = (packed >> 31) != 0u;
+  const uint face = (packed >> 24) & 0x7Fu;
+  const float3 n = normalize(float3(snormOf(packed), snormOf(packed >> 8), snormOf(packed >> 16)));
   const uint own = table[slot * 4u + 3u];
-  const float soft = rawSoft(own);
+  const float soft = lit ? rawSoft(own) : 0.0;
+  const bool skyOn = (params.flags & 1u) != 0u;
   float sum = rawVis(own) * 4.0, weight = 4.0;
-  if ((face & 7u) < 6u && soft > 0.0) {
-    const uint axis = (face & 7u) >> 1;
+  // The sky: V, AO and the bent normal, weighted by the tent where there are rays.
+  const uint at = params.skyAt + slot * 4u;
+  float4 skySum = float4(0.0, 0.0, 0.0, 0.0);  // V, AO, weight, the lit ground
+  float3 bentSum = float3(0.0, 0.0, 0.0);
+  if (skyOn) {
+    const float3 kept = skyKept(table[at + 2u]);
+    if (kept.z > 0.0) {
+      const uint b0 = table[at + 3u], b1 = table[at + 1u];
+      skySum = float4(kept.x, kept.y, 1.0, float(b1 & 0xFFFFu) / 65535.0) * 4.0;
+      bentSum = float3(halfValue(b0 & 0xFFFFu), halfValue(b0 >> 16), halfValue(b1 >> 16)) * 4.0;
+    }
+  }
+  if (face < 6u && (soft > 0.0 || skyOn)) {
+    const uint axis = face >> 1;
     const float3 a = axis == 0u ? float3(0.0, 1.0, 0.0) : float3(1.0, 0.0, 0.0);
     const float3 b = axis == 2u ? float3(0.0, 1.0, 0.0) : float3(0.0, 0.0, 1.0);
     for (int y = -1; y <= 1; ++y) {
@@ -114,14 +387,63 @@ void blendMain(uint3 id: SV_DispatchThreadID) {
         if (x == 0 && y == 0) continue;
         const uint s = findTexel(texelKey(c + (a * float(x) + b * float(y)) * kTexelMetres, face));
         if (s == 0xFFFFFFFFu) continue;
+        const float tent = float((2 - abs(x)) * (2 - abs(y)));
+        if (skyOn) {
+          const uint sa = params.skyAt + s * 4u;
+          const float3 kept = skyKept(table[sa + 2u]);
+          if (kept.z > 0.0) {
+            const uint b0 = table[sa + 3u], b1 = table[sa + 1u];
+            skySum += float4(kept.x, kept.y, 1.0, float(b1 & 0xFFFFu) / 65535.0) * tent;
+            bentSum += float3(halfValue(b0 & 0xFFFFu), halfValue(b0 >> 16), halfValue(b1 >> 16)) * tent;
+          }
+        }
+        if (soft <= 0.0) continue;
         const uint w = table[s * 4u + 3u];
-        if ((w & 0xFFFF0000u) != stamp) continue;  // not shadowed this frame
+        if ((w >> 31) == 0u) continue;  // no shadow kept
         // As much as the harder of the two lets: a contact edge stays hard on both sides.
-        const float k = float((2 - abs(x)) * (2 - abs(y))) * min(soft, rawSoft(w));
+        const float k = tent * min(soft, rawSoft(w));
         sum += rawVis(w) * k;
         weight += k;
       }
     }
   }
-  table[params.data + slot * 4u + 3u] = asuint(sum / weight);
+  if (lit) {
+    // The shadow, and the glass's tint (sunMain) into the sun's share.
+    const uint sd = params.data + slot * 4u;
+    const uint tw = table[sd + 3u];
+    table[sd + 3u] = asuint(sum / weight);
+    if ((tw >> 31) != 0u) {
+      const uint w1 = table[sd + 1u], w2 = table[sd + 2u];
+      const float3 sun = float3(halfValue(w1 >> 16), halfValue(w2 & 0xFFFFu), halfValue(w2 >> 16)) * tintOf(tw);
+      table[sd + 1u] = (w1 & 0xFFFFu) | (halfBits(sun.r) << 16);
+      table[sd + 2u] = halfBits(sun.g) | (halfBits(sun.b) << 16);
+    }
+  }
+  // The sky's share, occluded, into the colour.
+  float V = 1.0, ao = 1.0, groundLit = 1.0;
+  float3 bentDir = n;
+  if (skySum.z > 0.0) {
+    V = skySum.x / skySum.z;
+    ao = skySum.y / skySum.z;
+    groundLit = skySum.w / skySum.z;
+    const float len = length(bentSum);
+    if (len > 1e-4) bentDir = bentSum / len;
+  }
+  const uint d = params.data + slot * 4u;
+  if ((params.flags & 28u) != 0u) {  // sky_view: V, the AO or the lit ground, grey
+    const float g = ((params.flags & 4u) != 0u ? V : (params.flags & 8u) != 0u ? ao : groundLit) * 0.3;  // tone mapped mid grey at 1
+    table[d] = halfBits(g) | (halfBits(g) << 16);
+    table[d + 1u] = halfBits(g);
+    table[d + 3u] = 0u;
+    return;  // (the sun's share stays: its visibility is 0)
+  }
+  const float3 part = rgbValue(table[at]);
+  if (!any(part > 0.0)) return;
+  // The ambient at the bent normal, less the sun's bounce off ground in shadow.
+  const float3 amb = max(skyIrradiance(bentDir) - skyGroundLights(bentDir) * (1.0 - groundLit), float3(0.0, 0.0, 0.0));
+  const float3 add = part * amb * lerp(params.sun.w * ao, 1.0, V);
+  const uint w0 = table[d], w1 = table[d + 1u];
+  const float3 base = float3(halfValue(w0 & 0xFFFFu), halfValue(w0 >> 16), halfValue(w1 & 0xFFFFu)) + add;
+  table[d] = halfBits(base.r) | (halfBits(base.g) << 16);
+  table[d + 1u] = halfBits(base.b) | (w1 & 0xFFFF0000u);
 }

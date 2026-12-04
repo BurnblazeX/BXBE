@@ -30,9 +30,10 @@ struct SkyParams {
   float moonDisc[4];
   float moonDir[4];
   float night[4];
+  float ground[4];
   float inverse[4][4];
 };
-static_assert(sizeof(SkyParams) == 26 * 16);
+static_assert(sizeof(SkyParams) == 27 * 16);
 
 void put(float* to, const Vec3& v, double w = 0) {
   to[0] = static_cast<float>(v.x);
@@ -96,6 +97,10 @@ bool TerrainPass::createSky() {
   w[1].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
   w[1].pImageInfo = &imageInfo;
   vkUpdateDescriptorSets(gpu_->device, 2, w, 0, nullptr);
+  if (sunSet_) {  // the texel cache's blend adds the sky's share (texelsun.slang)
+    w[0].dstSet = sunSet_;
+    vkUpdateDescriptorSets(gpu_->device, 1, w, 0, nullptr);
+  }
   return true;
 }
 
@@ -133,6 +138,7 @@ void TerrainPass::recordSkyUploads(VkCommandBuffer cmd) {
   put(p.moonDisc, f.moonDisc);
   put(p.moonDir, f.moonDir);
   put(p.night, f.nightSky, f.skyGain);
+  put(p.ground, f.groundLights);
   const Mat4 inv = inverse(frame_.viewProjection);
   for (int r = 0; r < 4; ++r) {
     for (int c = 0; c < 4; ++c) p.inverse[r][c] = inv.m[r][c];

@@ -186,8 +186,8 @@ TEST_CASE("models are named by their path and placed from the zone's rows") {
   CHECK(lights[0].reachFeet == doctest::Approx(40.0));
   CHECK(lights[0].brightFeet == doctest::Approx(20.0));
   CHECK(lights[0].at.y == doctest::Approx((12 + 7) * kModelTexelMetres));
-  // Every cube but the lights, for the box light.
-  CHECK(placements.boxes().size() == 2 * 3);
+  // Every cube but the lights and a light's cards (side, cap: flat), for the box light and the field.
+  CHECK(placements.boxes().size() == 2 * 1);
 }
 
 TEST_CASE("a model in reach is used: its row becomes what interact.json says") {

@@ -21,6 +21,7 @@ struct SkyParams {
   float4 moonDisc;    // xyz radiance at the centre
   float4 moonDir;     // xyz toward the moon
   float4 night;       // xyz the night sky's floor (radiance), w the art's gain on the view
+  float4 ground;      // xyz the ground's radiance in the ambient's lower half from the sun and moon (the sky's own not in)
   float4 inverse[4];  // the view-projection's inverse, rows (the sky's rays)
 };
 [[vk::binding(19, 0)]] ConstantBuffer<SkyParams> sky;
@@ -38,6 +39,10 @@ float3 skyIrradiance(float3 n) {
                    sky.sh[7].xyz * (n.x * n.z) + sky.sh[8].xyz * (n.x * n.x - n.y * n.y);
   return max(e, float3(0.0, 0.0, 0.0));
 }
+// The share of skyIrradiance(n) that the sun and moon's bounce off the
+// ground below gives (a uniform lower hemisphere: E = pi L (1 - n.y) / 2), so
+// a texel whose ground is in shadow can take it out.
+float3 skyGroundLights(float3 n) { return sky.ground.xyz * (kSkyPi * 0.5 * (1.0 - n.y)); }
 // With no normal (sprites, smoke): the mean over the directions.
 float3 skyIrradianceMean() { return sky.sh[0].xyz; }
 

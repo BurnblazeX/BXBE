@@ -3,6 +3,28 @@
 // --- A texel's key in the visible-texel table (texelcache.slang), and its face's code ---
 #include "scale.slang"
 
+// Halves by integer bit work (f32tof16 would need the 16-bit shader features
+// the base path doesn't enable): truncated, no denormals; for colours.
+uint halfBits(float f) {
+  const uint x = asuint(f);
+  const uint sign = (x >> 16) & 0x8000u;
+  const int e = int((x >> 23) & 255u) - 112;
+  if (e <= 0) return sign;
+  if (e >= 31) return sign | 0x7C00u;
+  return sign | (uint(e) << 10) | ((x & 0x7FFFFFu) >> 13);
+}
+float halfValue(uint h) {
+  const uint e = (h >> 10) & 31u;
+  return e == 0u ? 0.0 : asfloat(((h & 0x8000u) << 16) | ((e + 112u) << 23) | ((h & 1023u) << 13));
+}
+
+// A colour (not negative) in one word: R11G11B10, cut from its halves.
+uint rgbBits(float3 c) {
+  c = max(c, float3(0.0, 0.0, 0.0));
+  return ((halfBits(c.r) >> 4) & 2047u) | (((halfBits(c.g) >> 4) & 2047u) << 11) | (((halfBits(c.b) >> 5) & 1023u) << 22);
+}
+float3 rgbValue(uint w) { return float3(halfValue((w & 2047u) << 4), halfValue(((w >> 11) & 2047u) << 4), halfValue((w >> 22) << 5)); }
+
 uint texelHash(uint3 k, uint face, uint seed) {
   uint h = seed;
   h = (h ^ k.x) * 0x9E3779B1u;

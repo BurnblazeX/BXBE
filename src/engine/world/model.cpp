@@ -570,6 +570,7 @@ void ModelPlacements::rebuild(World& world, const ModelLibrary& library) {
   ++revision;
   treesGrown_ = 0;
   world.solids.clear();
+  boxes_.clear();
   if (!world.models.isArray()) {
     grown_.clear();
     return;
@@ -708,6 +709,7 @@ void ModelPlacements::rebuild(World& world, const ModelLibrary& library) {
     kept.push_back({tr.name, origin, yaw, std::move(model), std::move(answers)});
   }
   grown_ = std::move(kept);
+  boxes_ = makeBoxes();
 }
 
 std::vector<Light> ModelPlacements::lights() const {
@@ -716,15 +718,18 @@ std::vector<Light> ModelPlacements::lights() const {
     if (!p.model->lightTiles) continue;
     Vec3 sum;
     int count = 0;
+    double half = 0;  // the largest light cube's half side, texels: the flame's radius
     for (const ModelCube& c : p.cubes) {
       if (!c.light) continue;
       sum += Vec3{(c.min[0] + c.max[0]) / 2.0, (c.min[1] + c.max[1]) / 2.0, (c.min[2] + c.max[2]) / 2.0};
+      for (int a = 0; a < 3; ++a) half = std::max(half, std::abs(c.max[a] - c.min[a]) / 2.0);
       ++count;
     }
     if (!count) continue;
     Light l;
     l.at = sum * (kModelTexelMetres / count);
     l.colour = p.model->lightColour;
+    if (half > 0) l.radius = half * kModelTexelMetres;
     l.reachFeet = *p.model->lightTiles * kBlockMetres / kMetresPerFoot;  // n tiles, in feet
     l.brightFeet = l.reachFeet / 2;
     l.tile = {p.block[0], p.block[1], p.block[2]};
@@ -734,11 +739,14 @@ std::vector<Light> ModelPlacements::lights() const {
   return out;
 }
 
-std::vector<ModelBox> ModelPlacements::boxes() const {
+std::vector<ModelBox> ModelPlacements::makeBoxes() const {
   std::vector<ModelBox> out;
   for (const PlacedModel& p : placed) {
+    const bool lamp = p.model->lightTiles.has_value();
     for (const ModelCube& c : p.cubes) {
-      if (!c.light) out.push_back({c.min, c.max});
+      // A light's cards (cubes flat along an axis: a torch's flames) let its light by.
+      const bool card = c.min[0] == c.max[0] || c.min[1] == c.max[1] || c.min[2] == c.max[2];
+      if (!c.light && !(lamp && card)) out.push_back({c.min, c.max});
     }
     const int kHalf = kModelUnits / (2 * kGrid);  // half a Grid cell
     for (const auto& c : p.leafCells) {

@@ -457,8 +457,15 @@ void roomMain(uint3 id: SV_DispatchThreadID) {
   const float3 sun = float3(float(w & 255u), float((w >> 8) & 255u), float((w >> 16) & 255u)) / 255.0 *
                      smokeSun(cellWorld(c), params.sun.xyz);
   const float open = sky[at] * smokeSky(cellWorld(c));
-  const uint lw = lampWalked[at];
-  const float3 lamp = float3(float(lw & 255u), float((lw >> 8) & 255u), float((lw >> 16) & 255u)) / 255.0 * lamps[0].y;
+  // The lights: walked (lampMain), or with the box light off (Tier B, which
+  // doesn't walk them) taken here on the sampled cell.
+  float3 lamp;
+  if (params.glass.z != 0) {
+    lamp = lamps[0].x > 0.5 ? lampsOn(c, cellWorld(c)).rgb * lamps[0].y : float3(0.0, 0.0, 0.0);
+  } else {
+    const uint lw = lampWalked[at];
+    lamp = float3(float(lw & 255u), float((lw >> 8) & 255u), float((lw >> 16) & 255u)) / 255.0 * lamps[0].y;
+  }
   const float3 light = params.room1.y * 0.95 * lerp(params.room1.w, 1.0, open) + params.room1.z * sun * 0.5 + lamp;
   const uint3 q = uint3(round(saturate(light / 4.0) * 4.0 * kRoomFixed));
   InterlockedAdd(room[0], q.x);

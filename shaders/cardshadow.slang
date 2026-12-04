@@ -13,9 +13,7 @@
 // sees, feet's pixel row).
 [[vk::binding(4, 0)]] Texture2DArray<float4> sheets;
 [[vk::binding(5, 0)]] StructuredBuffer<float4> cards;
-static const float kFrame = 32.0;
 // kPixelsPerMetre: scale.slang
-static const float kCardPi = 3.14159265;
 
 // Tier B's sun (the field's, kFieldSun): what the cards leave of it at p, a
 // texel's centre, 0 to 1. Each card upright at the feet, facing the sun, its
@@ -26,20 +24,7 @@ static const float kCardPi = 3.14159265;
 // ray's length to the card, R the cone's radius a metre, R t capped at capM.
 [[vk::binding(23, 0)]] Texture2DArray<float> sheetDist;  // quarter pixels, 1 = 255 of them
 
-// The silhouette's distance at q (frame pixels, continuous; rows top-down),
-// in pixels: bilinear inside the frame, plus how far q is outside it.
-float cardDistance(int layer, int2 frameAt, float2 q) {
-  const float2 c = clamp(q, float2(0.5, 0.5), float2(kFrame - 0.5, kFrame - 0.5));
-  const float2 g = c - 0.5;
-  const int2 i = int2(floor(g));
-  const float2 f = g - float2(i);
-  const int hi = int(kFrame) - 1;
-  const float a = sheetDist.Load(int4(frameAt + min(i, hi), layer, 0));
-  const float b = sheetDist.Load(int4(frameAt + min(i + int2(1, 0), hi), layer, 0));
-  const float d = sheetDist.Load(int4(frameAt + min(i + int2(0, 1), hi), layer, 0));
-  const float e = sheetDist.Load(int4(frameAt + min(i + int2(1, 1), hi), layer, 0));
-  return lerp(lerp(a, b, f.x), lerp(d, e, f.x), f.y) * (255.0 / 4.0) + length(q - c);
-}
+#include "lightcards.slang"
 
 float sunCards(float3 p, float R, float capM) {
   const float3 L = params.sun.xyz;
@@ -143,7 +128,6 @@ void cellTaps(float3 p, float3 n, out float3 q[4], out float wt[4]) {
 // the box light's scale, from the four taps, blended. For each light, each
 // card turned to face THAT light, showing the row it sees (worked out once a
 // card, not a tap); solid where the tap's ray to the light meets it.
-static const int kRowFor[4] = {0, 3, 2, 1};  // render/sprites.cpp lpcRow: a facing on screen, LPC's row
 float3 lampCards(float3 p, float3 n) {
   const int count = int(lamps[0].x);
   const int cardCount = int(cards[0].x);

@@ -5,14 +5,20 @@
 // The field is occupancy in a shallow brick map: a tile's entry is its first
 // brick, then kFieldWords u32s of the bricks stored, then as many of the
 // bricks full; a stored brick is 16 u32s, voxel (x, y, z) bit x + b (y + b z).
-// Then the Grid cells holding leaves (a bit each), which dim a march; then
+// Then the Grid cells holding leaves (a bit each), which dim a march, and
+// those holding glass, which tint it (render/field.h: the texel it came in
+// by to the power of the blocks through it, the faces' loss; the tile's
+// images word, its material's number + 1 in the glass pool, fieldBricks
+// from the header's word 12); then
 // its first brick in the distance band and the band's mask (render/field.h):
 // 4 bits a voxel, the distance to the nearest solid voxel, for the cone.
 // fieldTiles starts with a header of kFieldHeader u32s (render/field_pass.cpp
 // writes it): the origin (metres, local voxel 0's low corner) and a voxel's
 // side, the region in tiles, a voxel's length of leaves as extinction, the
 // sun's cone on or off and its radius, where the band's bricks start in
-// fieldBricks (after the solid ones), the penumbra's widest (voxels). Coordinates are the field's local voxels;
+// fieldBricks (after the solid ones), the penumbra's widest (voxels), where
+// the glass's images start in fieldBricks (after the band's; a material's
+// six faces of kTexelCount² linear RGB8 texels), whether any glass is in the field. Coordinates are the field's local voxels;
 // the including shader declares fieldTiles and fieldBricks
 // (StructuredBuffer<uint>) before including this. After the tiles, each tile
 // column's top (local tile y, -1 empty: int), x fastest; then each group's of
@@ -23,6 +29,12 @@ static const uint kFieldHeader = 16;
 static const int kFieldGroup = 4;
 static const int kFieldBand = 15;  // render/field.h
 
+// u32s of a tile's entry (render/field.h FieldLayout::stride).
+int fieldStride() {
+  const int G = kGridCells;
+  return 3 + 3 * kFieldWords + 2 * ((G * G * G + 31) / 32);
+}
+
 struct FieldHit {
   bool hit;
   float t;
@@ -31,11 +43,40 @@ struct FieldHit {
   int steps;
   bool full;  // a full brick's voxel
   float pass;  // what the leaves crossed let through
+  float3 tint; // what the glass crossed let through
   float vis;   // the cone's: min (d - 1/2) / (R t) over the band's voxels it crossed
   float visT;  // the t it was least at (the blocker, for the penumbra's width there); at a hit, t
 };
 
 bool fieldBit(uint word, int i) { return ((word >> uint(i & 31)) & 1u) != 0; }
+
+// A pane a march entered at t across axis (-1: along the ray's longest) into
+// voxel v, from its tile's image word (render/field.cpp paneEntered): the
+// log of the entry texel's tint (the face it came in by, at the point it
+// did; laid out as the terrain mesh lays a face's texels) in xyz, what its two
+// faces let through ((1 - F)^2, f0 0.04, at the angle it met them) in w.
+float4 fieldPaneEntered(uint word, int3 v, float3 o, float3 d, float t, int axis) {
+  int a = axis;
+  if (a < 0) a = abs(d.x) >= abs(d.y) && abs(d.x) >= abs(d.z) ? 0 : (abs(d.y) >= abs(d.z) ? 1 : 2);
+  const float cosI = abs(d[a]);
+  const float fr = 0.04 + 0.96 * pow(1.0 - cosI, 5.0);
+  float4 pane = float4(0.0, 0.0, 0.0, (1.0 - fr) * (1.0 - fr));
+  if (word == 0u) return pane;
+  const int K = kTexelCount, F = kFieldVoxels;
+  const int face = 2 * a + (d[a] > 0.0 ? 1 : 0);  // going +a, it came in by the -a face
+  // Along the face's tangents (scalars: a vector of the specialization constants won't build).
+  const int ua = a == 0 ? 1 : 0, wa = a == 2 ? 1 : 2;
+  const float qu = clamp(o[ua] + d[ua] * t, float(v[ua]), float(v[ua]) + 0.999);
+  const float qw = clamp(o[wa] + d[wa] * t, float(v[wa]), float(v[wa]) + 0.999);
+  const int u = clamp(int(floor((qu - float((v[ua] / F) * F)) * float(K) / float(F))), 0, K - 1);
+  const int w = clamp(int(floor((qw - float((v[wa] / F) * F)) * float(K) / float(F))), 0, K - 1);
+  const uint c = fieldBricks[fieldTiles[12] + (word - 1u) * uint(6 * K * K) + uint((face * K + w) * K + u)];
+  pane.xyz = log(max(float3(float(c & 255u), float((c >> 8) & 255u), float((c >> 16) & 255u)) / 255.0, 1e-3));
+  return pane;
+}
+
+// What a march let through, as one number: the leaves' times the glass's mean.
+float fieldPassOf(FieldHit h) { return h.pass * dot(h.tint, float3(1.0, 1.0, 1.0) / 3.0); }
 
 // Leaves the box lo..hi (voxels, inclusive): t, v and axis to the first voxel past it.
 void fieldLeave(float3 o, float3 d, float3 inv, int3 lo, int3 hi, inout float t, inout int3 v, inout int axis) {
@@ -57,6 +98,54 @@ void fieldLeave(float3 o, float3 d, float3 inv, int3 lo, int3 hi, inout float t,
   axis = ax;
 }
 
+// Local voxel v's distance to the nearest solid voxel, 0 to kFieldBand
+// (render/field_band.cpp Field::distance).
+float fieldDistance(int3 v, int3 tiles) {
+  const int G = kGridCells;
+  const int LW = (G * G * G + 31) / 32;
+  const int F = kFieldVoxels, b = kFieldBrick, n = kFieldBricks, W = kFieldWords, S = fieldStride();
+  const int DM = 3 + 2 * W + 2 * LW;
+  if (any(v < 0) || any(v >= tiles * F)) return float(kFieldBand);
+  const int3 tile = v / F;
+  const uint e = kFieldHeader + uint(((tile.z * tiles.y + tile.y) * tiles.x + tile.x) * S);
+  const int3 inTile = v - tile * F;
+  const int3 bc = inTile / b;
+  const int bi = bc.x + n * (bc.y + n * bc.z);
+  if (fieldBit(fieldTiles[e + 1 + uint(W + (bi >> 5))], bi)) return 0.0;
+  const int3 inBrick = inTile - bc * b;
+  const int vb = inBrick.x + b * (inBrick.y + b * inBrick.z);
+  const uint maskWord = fieldTiles[e + uint(DM + (bi >> 5))];
+  if (!fieldBit(maskWord, bi)) {
+    const uint storedWord = fieldTiles[e + 1 + uint(bi >> 5)];
+    if (!fieldBit(storedWord, bi)) return float(kFieldBand);
+    uint index = fieldTiles[e];
+    for (int w = 0; w < (bi >> 5); ++w) index += countbits(fieldTiles[e + 1 + uint(w)]);
+    index += countbits(storedWord & ((1u << uint(bi & 31)) - 1u));
+    return fieldBit(fieldBricks[index * 16u + uint(vb >> 5)], vb) ? 0.0 : float(kFieldBand);
+  }
+  uint index = fieldTiles[e + uint(DM - 1)];
+  for (int w = 0; w < (bi >> 5); ++w) index += countbits(fieldTiles[e + uint(DM + w)]);
+  index += countbits(maskWord & ((1u << uint(bi & 31)) - 1u));
+  const uint word = fieldBricks[fieldTiles[10] + index * 64u + uint(vb >> 3)];
+  return float((word >> uint((vb & 7) * 4)) & 15u);
+}
+
+// The band's distance at q (local voxels, continuous), trilinear between the
+// voxel centres round it (render/field.cpp distanceAt: WebBXB read its field
+// filtered, so the cone's penumbra is smooth, not copies of the silhouette a
+// voxel apart).
+float fieldDistanceAt(float3 q, int3 tiles) {
+  const float3 g = q - 0.5;
+  const int3 i = int3(floor(g));
+  const float3 w = g - float3(i);
+  const float c00 = lerp(fieldDistance(i, tiles), fieldDistance(i + int3(1, 0, 0), tiles), w.x);
+  const float c01 = lerp(fieldDistance(i + int3(0, 1, 0), tiles), fieldDistance(i + int3(1, 1, 0), tiles), w.x);
+  const float c10 = lerp(fieldDistance(i + int3(0, 0, 1), tiles), fieldDistance(i + int3(1, 0, 1), tiles), w.x);
+  const float c11 = lerp(fieldDistance(i + int3(0, 1, 1), tiles), fieldDistance(i + int3(1, 1, 1), tiles), w.x);
+  return lerp(lerp(c00, c01, w.y), lerp(c10, c11, w.y), w.z);
+}
+static const float kFieldDistSlack = 2.75;  // render/field.cpp kDistSlack
+
 // From o along d (local voxels), at most maxT along it and maxSteps steps.
 // tiles: the region's size in tiles.
 FieldHit fieldMarch(float3 o, float3 d, float maxT, int maxSteps, int3 tiles, float coneR) {
@@ -68,12 +157,16 @@ FieldHit fieldMarch(float3 o, float3 d, float maxT, int maxSteps, int3 tiles, fl
   h.steps = 0;
   h.full = false;
   h.pass = 1.0;
+  h.tint = float3(1.0, 1.0, 1.0);
   h.vis = 1.0;
   h.visT = 1.0e30;
   const int G = kGridCells;
   const int LW = (G * G * G + 31) / 32;
-  const int F = kFieldVoxels, b = kFieldBrick, n = kFieldBricks, W = kFieldWords, S = 2 + 3 * kFieldWords + LW;
-  const int DM = 2 + 2 * W + LW;  // the band's mask in an entry; its first brick just before
+  const int F = kFieldVoxels, b = kFieldBrick, n = kFieldBricks, W = kFieldWords, S = fieldStride();
+  const int GA = 1 + 2 * W + LW, IA = 1 + 2 * W + 2 * LW;  // the glass mask and image in an entry
+  const int DM = 3 + 2 * W + 2 * LW;  // the band's mask in an entry; its first brick just before
+  bool inGlass = false;  // the last voxel was glass: the next glass voxel isn't a pane entered
+  float3 pane = float3(0.0, 0.0, 0.0);  // the pane it's in: its texel's log
   const bool cone = coneR > 0.0;
   const float capR = asfloat(fieldTiles[11]);  // the penumbra's widest, voxels (render/field.h kSunPenumbraCap)
   const uint distAt = fieldTiles[10];
@@ -109,14 +202,16 @@ FieldHit fieldMarch(float3 o, float3 d, float maxT, int maxSteps, int3 tiles, fl
     if (t > maxT || any(v < 0) || any(v >= D)) return h;
     const int3 tile = v / F;
     const uint e = kFieldHeader + uint(((tile.z * tiles.y + tile.y) * tiles.x + tile.x) * S);
-    uint anyBits = 0, leafBits = 0;
+    uint anyBits = 0, leafBits = 0, glassBits = 0;
     const bool reading = cone;
     if (reading) {
       for (int w = 0; w < W; ++w) anyBits |= fieldTiles[e + uint(DM + w)];
     }
     for (int w = 0; w < 2 * W; ++w) anyBits |= fieldTiles[e + 1 + uint(w)];
     for (int w = 0; w < LW; ++w) leafBits |= fieldTiles[e + 1 + uint(2 * W + w)];
-    if ((anyBits | leafBits) == 0) {
+    for (int w = 0; w < LW; ++w) glassBits |= fieldTiles[e + uint(GA + w)];
+    if ((anyBits | leafBits | glassBits) == 0) {
+      inGlass = false;
       // Above its group's top: the group, up to the region's, in one step;
       // above its column's, the column.
       const uint tops = kFieldHeader + uint(tiles.x * tiles.y * tiles.z * S);
@@ -143,6 +238,13 @@ FieldHit fieldMarch(float3 o, float3 d, float maxT, int maxSteps, int3 tiles, fl
     const int3 gc = inTile / gs;
     const int gi = gc.x + G * (gc.y + G * gc.z);
     const bool leafy = leafBits != 0 && fieldBit(fieldTiles[e + 1 + uint(2 * W + (gi >> 5))], gi);
+    const bool glassy = glassBits != 0 && fieldBit(fieldTiles[e + uint(GA + (gi >> 5))], gi);
+    if (glassy && !inGlass) {  // a pane entered: the texel it came in by
+      const float4 p = fieldPaneEntered(fieldTiles[e + uint(IA)], v, o, d, t, axis);
+      pane = p.xyz;
+      h.tint *= p.w;
+    }
+    inGlass = glassy;
     const float tIn = t;
     float jump = 0.0;  // the band's room ahead: sphere traced past it
     const bool full = fieldBit(fieldTiles[e + 1 + uint(W + (bi >> 5))], bi);
@@ -151,13 +253,14 @@ FieldHit fieldMarch(float3 o, float3 d, float maxT, int maxSteps, int3 tiles, fl
     if (!full) {
       const uint storedWord = fieldTiles[e + 1 + uint(bi >> 5)];
       if (!fieldBit(storedWord, bi) && !band) {
-        // The brick, and in a tile with leaves the Grid cell too: alike all through.
+        // The brick, and in a tile with leaves or glass the Grid cell too: alike all through.
         int3 lo = tile * F + bc * b, hi = lo + b - 1;
-        if (leafBits != 0) {
+        if ((leafBits | glassBits) != 0) {
           lo = max(lo, tile * F + gc * gs);
           hi = min(hi, tile * F + gc * gs + gs - 1);
         }
         fieldLeave(o, d, inv, lo, hi, t, v, axis);
+        if (glassy) h.tint *= exp(pane * ((t - tIn) / float(F)));
         if (leafy) {
           h.pass *= exp(-k * (t - tIn));
           if (h.pass < 1e-3) return h;
@@ -180,15 +283,36 @@ FieldHit fieldMarch(float3 o, float3 d, float maxT, int maxSteps, int3 tiles, fl
         index += countbits(maskWord & ((1u << uint(bi & 31)) - 1u));
         const uint word = fieldBricks[distAt + index * 64u + uint(vb >> 3)];
         const float dist = float((word >> uint((vb & 7) * 4)) & 15u);
-        const float cv = max(dist - 0.5, 0.0) / min(coneR * t, capR);
+        // Where the voxels round it could make it less, the room read
+        // trilinear at the ray's middle through the voxel.
+        float room = dist, at = t;
+        if ((dist - kFieldDistSlack - 0.5) / min(coneR * t, capR) < h.vis) {
+          float out = maxT;
+          [unroll] for (int a = 0; a < 3; ++a) {
+            if (d[a] != 0.0) out = min(out, (float(v[a] + (d[a] > 0.0 ? 1 : 0)) - o[a]) * inv[a]);
+          }
+          at = 0.5 * (t + max(out, t));
+          room = fieldDistanceAt(o + d * at, tiles);
+        }
+        const float cv = max(room - 0.5, 0.0) / min(coneR * at, capR);
         if (cv < h.vis) {
           h.vis = cv;
-          h.visT = t;
+          h.visT = at;
         }
         // Nothing solid within dist - 2.5 of anywhere in this voxel (the
         // distance is centre to centre, rounded): jump that far, as WebBXB's
-        // sphere trace did. Not through leaves (the distances don't see them).
-        if (dist >= 4.0 && leafBits == 0u) jump = dist - 2.5;
+        // sphere trace did. Not through leaves or glass (the distances don't
+        // see them), nor into a tile that has any.
+        if (dist >= 4.0 && (leafBits | glassBits) == 0u) {
+          jump = dist - 2.5;
+          const int3 to = int3(floor(o + d * (t + jump))) / F;
+          if (any(to != tile) && all(to >= 0) && all(to < tiles)) {
+            const uint there = kFieldHeader + uint(((to.z * tiles.y + to.y) * tiles.x + to.x) * S);
+            for (int w = 0; w < 2 * LW; ++w) {
+              if (fieldTiles[there + 1 + uint(2 * W + w)] != 0u) jump = 0.0;
+            }
+          }
+        }
         if (h.vis <= 0.0) {
           h.hit = true;
           h.t = t;
@@ -215,6 +339,7 @@ FieldHit fieldMarch(float3 o, float3 d, float maxT, int maxSteps, int3 tiles, fl
     } else {
       fieldLeave(o, d, inv, v, v, t, v, axis);
     }
+    if (glassy) h.tint *= exp(pane * ((t - tIn) / float(F)));
     if (leafy) {
       h.pass *= exp(-k * (t - tIn));
       if (h.pass < 1e-3) return h;
@@ -234,7 +359,8 @@ FieldHit fieldMarch(float3 o, float3 d, float maxT, int maxSteps, int3 tiles, fl
 // texel cache (texelsun.slang) fires them a world tick and keeps them for the
 // frames between, anything else fires them every frame.
 // Word 9: tan of half the sun's angle. What gets through: 0 behind anything
-// solid, the leaves' share through them, times the cone's.
+// solid, the leaves' share through them, times the cone's; and the glass's
+// tint (a colour), apart: the texel cache blends the first, not the tint.
 
 static const uint kSunRays = 9;  // a 3 x 3 grid (fieldSunJitter)
 
@@ -244,6 +370,17 @@ float3 fieldLocal(float3 p) {
 }
 
 int3 fieldTileCount() { return int3(int(fieldTiles[4]), int(fieldTiles[5]), int(fieldTiles[6])); }
+
+// Whether field voxel v (local) is above its tile column's top, or out of the field.
+bool fieldAboveTops(float3 v) {
+  const int3 tiles = fieldTileCount();
+  const int F = kFieldVoxels;
+  const int3 vi = int3(floor(v));
+  if (any(vi < 0) || any(vi >= tiles * F)) return true;
+  const uint tops = kFieldHeader + uint(tiles.x * tiles.y * tiles.z * fieldStride());
+  const int3 tile = vi / F;
+  return tile.y > int(fieldTiles[tops + uint(tile.z * tiles.x + tile.x)]);
+}
 
 // From half a voxel off the face (a slope's plane, a voxel: its steps are inscribed under it).
 float3 fieldSunOrigin(float3 p, float3 n) {
@@ -391,12 +528,14 @@ float fieldSunNear(float3 o, float3 L, float coneR, SunReach r) {
 // The cone at a texel, near and far, and how much its shadow may blend with
 // its neighbours' (texelsun.slang blendMain): none where the penumbra is
 // under a texel wide at its blocker (contact: kept hard), all from 3 texels.
-float fieldSunCone(float3 p, float3 n, float3 L, out float soft) {
+// tint: the glass's on its ray.
+float fieldSunCone(float3 p, float3 n, float3 L, out float soft, out float3 tint) {
   const int3 tiles = fieldTileCount();
   const int steps = (tiles.x + tiles.y + tiles.z) * kFieldVoxels;
   const float R = asfloat(fieldTiles[9]);
   const SunReach r = fieldSunReach(p);
   const FieldHit h = fieldMarch(fieldSunOrigin(p, n), L, r.maxT, steps, tiles, R);
+  tint = h.tint;
   const float near = fieldSunNearHit(h, r);
   const float width = min(R * h.visT, asfloat(fieldTiles[11])) * asfloat(fieldTiles[3]);  // metres
   soft = near < 1.0 ? saturate((width - kTexelMetres) / (2.0 * kTexelMetres)) : 1.0;
@@ -410,7 +549,8 @@ float fieldSunCone(float3 p, float3 n, float3 L, out float soft) {
 float2 fieldSunJitter(uint i) { return (float2(float(i % 3u), float(i / 3u)) - 1.0) * (2.0 / 3.0); }
 
 // Its near part (fieldSunNear): the far part is the texel's, once (fieldSunFar).
-float fieldSunRay(float3 p, float3 n, float3 L, uint i) {
+// tint: the glass's on it.
+float fieldSunRay(float3 p, float3 n, float3 L, uint i, out float3 tint) {
   const float R = asfloat(fieldTiles[9]);
   const float2 q = fieldSunJitter(i);
   const float3 u = normalize(cross(L, abs(L.y) < 0.99 ? float3(0.0, 1.0, 0.0) : float3(1.0, 0.0, 0.0)));
@@ -418,24 +558,41 @@ float fieldSunRay(float3 p, float3 n, float3 L, uint i) {
   const float3 d = normalize(L + (u * q.x + w * q.y) * R);
   const float3 t1 = normalize(cross(n, abs(n.y) < 0.99 ? float3(0.0, 1.0, 0.0) : float3(1.0, 0.0, 0.0)));
   const float3 t2 = cross(n, t1);
-  return fieldSunNear(fieldSunOrigin(p + (t1 * q.x + t2 * q.y) * (0.5 * kTexelMetres), n), d, 0.0, fieldSunReach(p));
+  const int3 tiles = fieldTileCount();
+  const int steps = (tiles.x + tiles.y + tiles.z) * kFieldVoxels;
+  const SunReach r = fieldSunReach(p);
+  const FieldHit h = fieldMarch(fieldSunOrigin(p + (t1 * q.x + t2 * q.y) * (0.5 * kTexelMetres), n), d, r.maxT, steps, tiles, 0.0);
+  tint = h.tint;
+  return fieldSunNearHit(h, r);
 }
 
-// The sun at p, near and far, whichever the mode.
-float fieldSun(float3 p, float3 n, float3 L) {
+// One hard ray's (sun_shadow hard), and its tint.
+float fieldSunHard(float3 p, float3 n, float3 L, out float3 tint) {
+  const int3 tiles = fieldTileCount();
+  const int steps = (tiles.x + tiles.y + tiles.z) * kFieldVoxels;
+  const SunReach r = fieldSunReach(p);
+  const FieldHit h = fieldMarch(fieldSunOrigin(p, n), L, r.maxT, steps, tiles, 0.0);
+  tint = h.tint;
+  const float near = fieldSunNearHit(h, r);
+  return near > 0.0 ? near * fieldSunFar(r, p, true) : 0.0;
+}
+
+// The sun at p, near and far, whichever the mode, tinted by the glass on its way.
+float3 fieldSun(float3 p, float3 n, float3 L) {
   const uint mode = fieldTiles[8];
+  float3 tint;
   if (mode == 1u) {
     float soft;
-    return fieldSunCone(p, n, L, soft);
+    return fieldSunCone(p, n, L, soft, tint) * tint;
   }
+  if (mode == 0u) return fieldSunHard(p, n, L, tint) * tint;
   const SunReach r = fieldSunReach(p);
-  float near;
-  if (mode == 2u) {
-    float sum = 0.0;
-    for (uint i = 0u; i < kSunRays; ++i) sum += fieldSunRay(p, n, L, i);
-    near = sum / float(kSunRays);
-  } else {
-    near = fieldSunNear(fieldSunOrigin(p, n), L, 0.0, r);
+  float3 sum = float3(0.0, 0.0, 0.0);
+  float near = 0.0;
+  for (uint i = 0u; i < kSunRays; ++i) {
+    const float v = fieldSunRay(p, n, L, i, tint);
+    near += v;
+    sum += v * tint;
   }
-  return near > 0.0 ? near * fieldSunFar(r, p, mode == 0u) : 0.0;
+  return near > 0.0 ? sum / float(kSunRays) * fieldSunFar(r, p) : float3(0.0, 0.0, 0.0);
 }

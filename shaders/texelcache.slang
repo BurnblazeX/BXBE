@@ -24,29 +24,22 @@ static const uint kNoSlot = 0xFFFFFFFFu;
 
 #include "texelkey.slang"
 
-// Halves by integer bit work (f32tof16 would need the 16-bit shader features
-// the base path doesn't enable): truncated, no denormals; for colours.
-uint halfBits(float f) {
-  const uint x = asuint(f);
-  const uint sign = (x >> 16) & 0x8000u;
-  const int e = int((x >> 23) & 255u) - 112;
-  if (e <= 0) return sign;
-  if (e >= 31) return sign | 0x7C00u;
-  return sign | (uint(e) << 10) | ((x & 0x7FFFFFu) >> 13);
-}
-float halfValue(uint h) {
-  const uint e = (h >> 10) & 31u;
-  return e == 0u ? 0.0 : asfloat(((h & 0x8000u) << 16) | ((e + 112u) << 23) | ((h & 1023u) << 13));
-}
 
 
 // The table's layout: keys first, 4 a slot (its check, 0 empty; the pixel
 // that claimed it, inverted; the frame it was last seen; the sun's rays,
 // texelsun.slang); then from misc.z (4 x slots) the data, 4 a slot: the colour but for the field's sun
-// (rgb as halves), the sun's share before its shadow (rgb), the shadow's
-// visibility (texelsun.slang). The list: [0] the count, [4..6] the sun's
+// and the sky (rgb as halves), the sun's share before its shadow (rgb), the
+// shadow's visibility (texelsun.slang); from 2 misc.z the lights' shadows
+// (fieldlamp.slang), 4 a slot; from 3 misc.z the sky, 4 a slot: the sky's
+// share before its occlusion (R11G11B10) and the rays' history
+// (texelsun.slang skyMain); from 4 misc.z the glass's tint on the sun's
+// way, 1 a slot (texelsun.slang sunMain); from 17 misc.z / 4 the lights'
+// part, 2 a slot: what they'd light (rgb as halves; the fourth half 1 with
+// the cards), for texellamp.slang. The list: [0] the count, [4..6] the kernels'
 // dispatch, then 5 words a texel from 8: slot, centre xyz, normal (snorm8 x 3)
-// and its key's face code (the top 8 bits).
+// and its key's face code (the top 8 bits; the top bit set when the sun
+// reaches it). Every texel shaded is listed, for its sky.
 [[vk::binding(18, 0)]] RWStructuredBuffer<uint> texelList;
 
 // The shade pass: whether this fragment is the one to shade its texel's slot
@@ -57,15 +50,21 @@ bool texelClaimed(float2 frag, uint width, uint2 key, out uint slot) {
   return slot != kNoSlot && texelTable[slot * 4u] == key.y && texelTable[slot * 4u + 1u] == ~pixel;
 }
 
-// The slot's colour but for the field's sun, and the sun's share; listed for
-// texelsun.slang when there's any (else its visibility is 0, never read as more).
-void texelStore(uint slot, float3 base, float3 sun, float3 centre, float3 n, uint face) {
+// The slot's colour but for the field's sun and the sky, the sun's share and
+// the sky's; listed for texelsun.slang (the sun marched only where it
+// reaches: else its visibility is 0, never read as more).
+void texelStore(uint slot, float3 base, float3 sun, float3 sky, float3 lamp, bool lampCards, float3 centre, float3 n, uint face) {
   const uint d = uint(params.misc.z) + slot * 4u;
   texelTable[d] = halfBits(base.r) | (halfBits(base.g) << 16);
   texelTable[d + 1u] = halfBits(base.b) | (halfBits(sun.r) << 16);
   texelTable[d + 2u] = halfBits(sun.g) | (halfBits(sun.b) << 16);
   texelTable[d + 3u] = asuint(0.0);
-  if (!any(sun > 0.0)) return;
+  const uint s = uint(params.misc.z) * 3u + slot * 4u;
+  texelTable[s] = rgbBits(sky);
+  const uint l = uint(params.misc.z) / 4u * 17u + slot * 2u;
+  texelTable[l] = halfBits(lamp.r) | (halfBits(lamp.g) << 16);
+  texelTable[l + 1u] = halfBits(lamp.b) | (lampCards ? 0x10000u : 0u);
+  if (any(sun > 0.0)) face |= 0x80u;
   uint i;
   InterlockedAdd(texelList[0], 1u, i);
   const uint e = 8u + i * 5u;
@@ -77,10 +76,15 @@ void texelStore(uint slot, float3 base, float3 sun, float3 centre, float3 n, uin
   texelList[e + 4u] = uint(q.x & 255) | (uint(q.y & 255) << 8) | (uint(q.z & 255) << 16) | (face << 24);
 }
 
-// Set by the shade pass: shade() leaves the field's march out and keeps the
-// sun's share here (the colour it returns has none of it).
+// Set by the shade pass: shade() leaves the field's march and the lights out and keeps the
+// sun's share here, and the sky's before its occlusion (the colour it
+// returns has neither).
 static bool gDeferSun = false;
 static float3 gSunPart = float3(0.0, 0.0, 0.0);
+static float3 gSkyPart = float3(0.0, 0.0, 0.0);
+// And the lights' part (texellamp.slang lights the texel), with the cards or not.
+static float3 gLampPart = float3(0.0, 0.0, 0.0);
+static bool gLampCards = false;
 
 // The key pass's target.
 struct KeyOut {

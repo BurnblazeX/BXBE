@@ -51,6 +51,7 @@ struct SkyResult {
   SkyLights lights;
   std::shared_ptr<const std::vector<uint16_t>> view;  // kViewW x kViewH RGBA16F, row 0 the zenith
   std::array<Vec3, 9> irradiance{};  // shader-ready: E(n) = c0 + c1 y + c2 z + c3 x + c4 xy + c5 yz + c6 (3z²-1) + c7 xz + c8 (x²-y²)
+  Vec3 groundLights;   // the ground's radiance in the ambient's lower half from the sun and moon (not the sky)
   Vec3 sunMs, moonMs;  // the multiply scattered light at the ground per metre of medium (aerial)
   double buildMs = 0;
 };

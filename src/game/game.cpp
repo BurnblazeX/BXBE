@@ -31,6 +31,13 @@ Game::Game(Host& host)
       interiorDark_(host.cvars.addFloat("interior_dark", kOutsideDark, 0, 1,
                                         "how far outside the building darkens under a lifted roof")),
       torchLight_(host.cvars.addFloat("torch_light", 1.2, 0, 8, "a light's bright light (dim is half of it), as the sun's 1.2")),
+      torchLightField_(host.cvars.addFloat("torch_light_b", 2.4, 0, 16,
+                                           "Tier B and up: a light's irradiance at the flame (its falloff to its reach)")),
+      skyOcclusion_(host.cvars.addBool("sky_occlusion", true,
+                                       "Tier B: the texel cache's sky rays (the AO, and the sky only where it's seen); off, the sky open")),
+      skyView_(host.cvars.addEnum("sky_view", "off", {"off", "sky", "ao", "ground"},
+                                  "debug view (Tier B, the texel cache): how much sky each texel sees, its AO, or how much of the ground it sees is lit, as grey",
+                                  CvarSession)),
       touchButtons_(host.cvars.addBool("touch_buttons", kTouch, "Q, E, Cast and the console key as buttons, bottom left (phones)")),
       pick_{[this](double sx, double sy) { return pickAt(sx, sy); }, [this] { return host_.targetSize(); },
             [this](double sx, double sy) { return pickSpotAt(sx, sy); }},
@@ -421,6 +428,10 @@ void Game::scene(double frameSeconds) {
     view.ambient = view.sky.ambient;
   }
   view.lampLight = torchLight_.getFloat();
+  view.lampLightField = torchLightField_.getFloat();
+  view.skyOcclusion = skyOcclusion_.getBool();
+  const std::string& skyView = skyView_.getString();
+  view.skyView = skyView == "sky" ? 1 : skyView == "ao" ? 2 : skyView == "ground" ? 3 : 0;
   const double windAngle = world_.wind.heading * std::numbers::pi / 180;
   view.wind = {std::cos(windAngle), 0, std::sin(windAngle)};
   view.windStrength = world_.wind.strength;

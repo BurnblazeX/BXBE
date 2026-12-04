@@ -13,7 +13,7 @@
 
 struct Params {
   uint width, height, mask, frame;  // the picture; the table's slots less one (a power of two); a count of frames
-  uint keep, restart, pad0, pad1;   // frames a slot stays unseen; 1: every slot's rays forgotten
+  uint keep, restart, lamps, pad1;  // frames a slot stays unseen; 1: every slot's rays forgotten; where the lights' shadows start
 };
 [[vk::push_constant]] ConstantBuffer<Params> params;
 [[vk::binding(0, 0)]] Texture2D<uint2> keys;
@@ -67,7 +67,8 @@ void insertMain(uint3 id: SV_DispatchThreadID) {
 }
 
 // A thread a slot, before the insert: its claim emptied; the slot emptied if
-// it hasn't been seen for params.keep frames; its rays forgotten on a restart.
+// it hasn't been seen for params.keep frames (the lights' shadows and the
+// sky it kept too: fieldlamp.slang, texelsun.slang); its rays forgotten on a restart.
 [shader("compute")]
 [numthreads(256, 1, 1)]
 void evictMain(uint3 id: SV_DispatchThreadID) {
@@ -79,6 +80,8 @@ void evictMain(uint3 id: SV_DispatchThreadID) {
   if (params.frame - table[s * 4u + 2u] > params.keep) {
     table[s * 4u] = 0u;
     table[s * 4u + 3u] = 0u;
+    for (uint i = 0u; i < 4u; ++i) table[params.lamps + s * 4u + i] = 0u;
+    for (uint i = 0u; i < 4u; ++i) table[params.lamps + (params.mask + 1u) * 4u + s * 4u + i] = 0u;  // the sky's
   } else if (params.restart != 0u) {
     table[s * 4u + 3u] = 0u;
   }

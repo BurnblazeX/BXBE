@@ -6,6 +6,7 @@
 #include <string>
 
 #include "engine/render/field.h"
+#include "engine/render/textures.h"
 #include "engine/world/block.h"
 #include "engine/world/materials.h"
 #include "engine/world/world.h"
@@ -133,6 +134,74 @@ TEST_CASE("the field's voxels are what the parts and cubes take") {
   CHECK_FALSE(f.solid(D[0], 0, 0));
 }
 
+TEST_CASE("glass tints a march by the texel of the face it came in by, through its length, less its faces' loss") {
+  World w;
+  Part stone;
+  stone.material = materialId("stone");
+  Part glass;
+  glass.material = materialId("stainedGlass");
+  for (int x = -2; x <= 2; ++x) {
+    for (int z = -2; z <= 2; ++z) w.setBlock(x, 0, z, Block(stone));
+  }
+  w.setBlock(0, 2, 0, Block(glass));
+  // The glass's faces: their left half (art column) half red, their right half clear.
+  TerrainArt art;
+  art.layers = 2;
+  art.rgba.assign(2u * kTextureTexels * kTextureTexels * 4, 255);
+  for (int y = 0; y < kTextureTexels; ++y) {
+    for (int x = 0; x < kTextureTexels; ++x) {
+      uint8_t* t = &art.rgba[(static_cast<size_t>(kTextureTexels + y) * kTextureTexels + x) * 4];
+      t[1] = t[2] = 64;  // sRGB: about 0.05 linear
+      if (x >= kTextureTexels / 2) t[3] = 0;
+    }
+  }
+  art.materials.resize(glass.material + 1);
+  art.materials[glass.material] = {1, 1, 1, Look::Translucent};
+  Field f = buildField(w, {}, nullptr, &art);
+  REQUIRE(f.hasGlass);
+  CHECK(f.glassImages() == 1);
+  const int F = f.layout.voxels;
+  const int bx = -f.region.lo[0] * F, bz = -f.region.lo[2] * F, top = (1 - f.region.lo[1]) * F;  // block 0's low voxel, the floor's top
+  CHECK(f.glassy(bx + 2, top + F + 2, bz + 2));
+  CHECK_FALSE(f.solid(bx + 2, top + F + 2, bz + 2));
+  // Straight up from the floor: through the red half, the clear half, beside it.
+  const auto up = [&](const Field& g, double x) { return marchField(g, {x, top + 0.5, bz + 12.5}, {0, 1, 0}, 1e6); };
+  // Head on, the faces let (1 - 0.04)^2 through; the bottom face's column 2 is red.
+  const double faces = 0.96 * 0.96, g = std::round(glassTexelTint(std::array<uint8_t, 4>{255, 64, 64, 255}.data()).y * 255) / 255;
+  const FieldHit red = up(f, bx + 2.5);
+  CHECK_FALSE(red.hit);
+  CHECK(red.tint.x == doctest::Approx(faces));
+  CHECK(red.tint.y == doctest::Approx(g * faces).epsilon(1e-3));
+  CHECK(up(f, bx + 20.5).tint.x == doctest::Approx(faces));
+  CHECK(up(f, bx + 20.5).tint.y == doctest::Approx(faces));
+  CHECK(up(f, bx - 3.5).tint == Vec3{1, 1, 1});
+  // Slanted in by the -x face (its texel (2, 2): art column 2, red): 1.118 blocks of it, the faces' loss at that angle.
+  const double len = std::sqrt(1.25), cosI = 1 / len, fr = 0.04 + 0.96 * std::pow(1 - cosI, 5);
+  const FieldHit side = marchField(f, {bx - 3.5, top + F + 2.5, bz + 2.5 - 2}, Vec3{1, 0, 0.5}.normalized(), 1e6);
+  CHECK(side.tint.x == doctest::Approx((1 - fr) * (1 - fr)));
+  CHECK(side.tint.y == doctest::Approx(std::pow(g, len) * (1 - fr) * (1 - fr)).epsilon(1e-3));
+  // Without art, white but for the faces; the plain walk tints as the skipping march does.
+  CHECK(up(buildField(w, {}), bx + 2.5).tint.y == doctest::Approx(faces));
+  std::mt19937 rng(11);
+  std::uniform_real_distribution<double> u(0, 1);
+  int same = 0, tinted = 0;
+  for (int i = 0; i < 2000; ++i) {
+    const Vec3 o{bx + (u(rng) * 3 - 1) * F, top + 0.5 + u(rng) * F, bz + (u(rng) * 3 - 1) * F};
+    const Vec3 d = Vec3{u(rng) * 2 - 1, 0.2 + u(rng), u(rng) * 2 - 1}.normalized();
+    const FieldHit a = marchField(f, o, d, 1e6), b = marchFieldPlain(f, o, d, 1e6);
+    same += a.hit == b.hit && a.tint.distanceTo(b.tint) < 1e-6;
+    tinted += a.tint.y < 0.5;
+  }
+  CHECK(same == 2000);
+  CHECK(tinted > 20);
+  // The glass taken away: the material's images kept, the march white.
+  w.eraseBlock(0, 2, 0);
+  const std::array<int, 3> tile{0, 2, 0};
+  REQUIRE(updateField(f, w, {}, std::span(&tile, 1), &art));
+  CHECK(f.glassImages() == 1);
+  CHECK(up(f, bx + 2.5).tint == Vec3{1, 1, 1});
+}
+
 TEST_CASE("the field's march skips to the voxel a voxel-by-voxel walk reaches") {
   for (const std::string name : {"dev_level", "test_b"}) {
     CAPTURE(name);
@@ -212,8 +281,8 @@ TEST_CASE("an edit rebuilds its tiles as a whole build would") {
   for (const auto& c : changed) w.blocks().erase(c[0], c[1], c[2]);
   Part slope;
   slope.material = 1, slope.shape = Shape::Slope, slope.state = 1, slope.facing = Facing::N;
-  const int y = region.lo[1] + 1;
-  const std::array<int, 3> a{region.lo[0] + 3, y, region.lo[2] + 3}, b{region.lo[0] + 4, y, region.lo[2] + 3};
+  const int row = region.lo[1] + 1;
+  const std::array<int, 3> a{region.lo[0] + 3, row, region.lo[2] + 3}, b{region.lo[0] + 4, row, region.lo[2] + 3};
   w.blocks().set(a[0], a[1], a[2], Block(slope));
   Part steps;
   steps.material = 2, steps.shape = Shape::Steps, steps.facing = Facing::E;

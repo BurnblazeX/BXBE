@@ -48,6 +48,10 @@ model.sunmap.frag model.slang fsSunMap fragment
 texel.read.vert texelread.slang vsMain vertex
 texel.read.frag texelread.slang fsMain fragment
 texel.args   texelsun.slang  argsMain compute
+texel.pick   texelsun.slang  pickMain compute
+texel.work   texelsun.slang  workArgsMain compute
+texel.lamp   texellamp.slang lampMain compute
 texel.sun    texelsun.slang  sunMain compute
 texel.blend  texelsun.slang  blendMain compute
+texel.sky    texelsun.slang  skyMain compute
 exposure.meter exposure.slang meterMain compute

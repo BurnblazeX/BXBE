@@ -1,0 +1,32 @@
+#pragma once
+
+// --- The texel cache's kernels' push constants and bindings (texelsun.slang, texellamp.slang) ---
+#include "scale.slang"
+#include "texelkey.slang"
+
+struct Params {
+  float4 sun;    // xyz toward the sun; w the sky's floor (the ambient where none is seen)
+  uint data;     // where the slots' data start in the table (4 x slots)
+  uint frame;    // a count of frames: whose slice it is
+  uint epoch;    // the sun store's (15 bits): what the stored sun depends on changed when it moved on
+  uint mask;     // the table's slots less one
+  uint skyAt;    // where the slots' sky words start (12 x slots)
+  uint slices;   // the sun's slices (low 8 bits), the sky's (next 8): a stale texel's sun, a texel's sky rays, a frame in so many
+  uint flags;    // 1 the sky's occlusion on; 2 the field changed (the sky's histories cut short); 4 / 8 / 16 show V / the AO / the lit ground
+  uint tintAt;   // where the slots' glass tints start (16 x slots)
+  uint fieldEpoch;  // the epoch the field was last built in (the glass's tint: its disc rays again)
+  uint boxCount;   // the edits this frame (render/terrain_cache.cpp kSunEditBoxes at most)
+  uint workAt;     // where in the list the sun's work list starts (the sky's after it: 8 + slots on)
+  uint lampAt;   // where the slots' lamp parts start (17 x slots: texellamp.slang)
+  uint2 boxes[4];  // their tiles (world blocks), each corner x + 1024 | (y + 512) << 11 | (z + 1024) << 21
+};
+[[vk::push_constant]] ConstantBuffer<Params> params;
+[[vk::binding(0, 0)]] RWStructuredBuffer<uint> table;
+// [0] count, [4..6] the dispatch, then 5 a texel from 8; then from
+// params.workAt the work lists (pickMain), the sun's then the sky's: [0] the
+// count, [4..6] its dispatch, from 8 the list's indices (the sun's: the top bit, edited).
+[[vk::binding(1, 0)]] RWStructuredBuffer<uint> list;
+[[vk::binding(2, 0)]] StructuredBuffer<uint> fieldTiles;
+[[vk::binding(3, 0)]] StructuredBuffer<uint> fieldBricks;
+
+float snormOf(uint v) { return float(int(v << 24) >> 24) / 127.0; }

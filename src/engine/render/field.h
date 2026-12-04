@@ -6,17 +6,26 @@
 // world scale's field density (scale.h: BoxBlade's 24 a block, 6.25 cm). Its
 // geometry is what the blocks' opaque parts take (block.h partBoxes: a
 // slope's twelve steps, steps by the step) and the placed models' solid
-// cubes; a voxel is solid when its centre is inside one. Glass and
-// translucent parts aren't in it (light passes; their tint is the box
-// light's for now). Leaves are a mask of Grid cells a tile: a march through
-// one is dimmed (kLeafPass a box light cell), not stopped.
+// cubes; a voxel is solid when its centre is inside one. Leaves are a mask
+// of Grid cells a tile: a march through one is dimmed (kLeafPass a box light
+// cell), not stopped. Glass and translucent parts are another (glass is
+// built of Grid cells: full, slab, pane): a march through it is tinted as
+// WebBXB's (glass.js): the colour of the texel it came in by (the face it
+// crossed, at the point it did) to the power of the blocks it goes through
+// in it (Beer-Lambert), times the two faces' Fresnel loss at that angle. A
+// pane is glass entered from outside glass. Each glass material keeps its six
+// faces' images in the glass pool (kTextureTexels square each, linear RGB8,
+// laid out by the face's tangents as the terrain mesh lays its texels), white
+// where it's clear; without art, white.
 //
 // Stored as a shallow brick map: a tile (block) is n x n x n BRICKS of b x b x b
 // voxels (n b = the field density, b at most 8: 3 of 8 at 24, one a Grid
 // cell; 2 of 8 at 16; 2 of 6 at 12). A tile's entry is its first brick in the
 // pool, then two masks of n³ bits: the bricks stored (some voxels solid),
 // the bricks full (every voxel solid, nothing stored); then the Grid cells
-// holding leaves, a bit each (block.h cellAt). A brick is 16 u32s,
+// holding leaves, a bit each (block.h cellAt), and those holding glass; then
+// the glass's images (its material's number + 1 in the glass pool; 0 none:
+// white). A brick is 16 u32s,
 // b³ bits used, voxel (x, y, z) bit x + b (y + b z). An empty tile's masks are
 // zero; a tile of full blocks stores nothing.
 //
@@ -62,12 +71,14 @@ struct FieldLayout {
   int brick = 8;    // along a brick, in voxels
   int bricks = 3;   // along a tile, in bricks
   int words = 1;    // u32s of a tile's brick mask
-  int leafWords = 1;  // u32s of a tile's leaf mask (a bit a Grid cell)
-  int stride() const { return 2 + 3 * words + leafWords; }  // u32s of a tile's entry
-  // Where in an entry: the leaf mask, the first band brick, the band mask.
+  int leafWords = 1;  // u32s of a tile's leaf mask, and of its glass mask (a bit a Grid cell)
+  int stride() const { return 3 + 3 * words + 2 * leafWords; }  // u32s of a tile's entry
+  // Where in an entry: the leaf mask, the glass mask, the glass's image, the first band brick, the band mask.
   int leafAt() const { return 1 + 2 * words; }
-  int distFirstAt() const { return 1 + 2 * words + leafWords; }
-  int distMaskAt() const { return 2 + 2 * words + leafWords; }
+  int glassAt() const { return 1 + 2 * words + leafWords; }
+  int imageAt() const { return 1 + 2 * words + 2 * leafWords; }
+  int distFirstAt() const { return 2 + 2 * words + 2 * leafWords; }
+  int distMaskAt() const { return 3 + 2 * words + 2 * leafWords; }
   int tileBricks() const { return bricks * bricks * bricks; }
   double voxelMetres() const;
 };
@@ -118,8 +129,16 @@ class Field {
   bool solid(int x, int y, int z) const;
   uint32_t storedBricks() const { return static_cast<uint32_t>(bricks.size() / kBrickWords) - leaked; }
   uint32_t fullBricks() const;
-  uint32_t usedTiles() const;  // with any solid voxel or leaf
+  uint32_t usedTiles() const;  // with any solid voxel, leaf or glass
   bool leafy(int x, int y, int z) const;  // local voxel: in a Grid cell of leaves
+  bool glassy(int x, int y, int z) const;  // local voxel: in a Grid cell of glass
+  std::vector<uint32_t> glass;   // the glass materials' images, imageWords() each
+  std::vector<uint32_t> glassSlots;  // by material: its number + 1 in glass (0 white), UINT32_MAX not looked at yet
+  bool hasGlass = false;         // a glass cell somewhere (the march reads its tints)
+  uint32_t glassImages() const { return static_cast<uint32_t>(glass.size() / imageWords()); }
+  static size_t imageWords();    // a material's: six faces of kTextureTexels² u32s (linear RGB8)
+  // Material m's images' word, made from the art the first time (0: white, or no art).
+  uint32_t glassSlot(MaterialId m, const TerrainArt* art);
   void findTop(int lx, int lz);           // a column's top worked out again
 };
 
@@ -132,6 +151,7 @@ struct FieldHit {
   int axis = -1;
   int steps = 0;
   double pass = 1;  // what the leaves crossed let through (on a hit, those before it)
+  Vec3 tint{1, 1, 1};  // what the glass crossed let through
   double vis = 1;   // the cone's: min (d - 1/2) / (R t) over the band's voxels it crossed
   double visT = 1e30;  // the t it was least at (the blocker, for the penumbra's width there); at a hit, t
 };
@@ -143,14 +163,17 @@ FieldHit marchField(const Field& f, const Vec3& o, const Vec3& dir, double maxT,
 // The same walk a voxel at a time, reading solid(): the reference marchField skips through.
 FieldHit marchFieldPlain(const Field& f, const Vec3& o, const Vec3& dir, double maxT, int maxSteps = 1 << 20);
 
-// The world's field: in the region given, else the box light's (round centre, block x z).
-Field buildField(const World& world, const std::vector<ModelBox>& models, const BoxRegion& region);
-Field buildField(const World& world, const std::vector<ModelBox>& models, const std::array<int, 2>* centre = nullptr);
+// The world's field: in the region given, else the box light's (round centre,
+// block x z). art: the glass's colours; without it, glass is white.
+Field buildField(const World& world, const std::vector<ModelBox>& models, const BoxRegion& region,
+                 const TerrainArt* art = nullptr);
+Field buildField(const World& world, const std::vector<ModelBox>& models, const std::array<int, 2>* centre = nullptr,
+                 const TerrainArt* art = nullptr);
 // The tiles given (world block coordinates) built again from the world as it
 // is now. false, and f untouched, when one is outside the region's inside
 // (the region would grow: build it whole).
 bool updateField(Field& f, const World& world, const std::vector<ModelBox>& models,
-                 std::span<const std::array<int, 3>> tiles);
+                 std::span<const std::array<int, 3>> tiles, const TerrainArt* art = nullptr);
 // The tiles the cubes that are in one list but not the other reach into
 // (solid cubes and leaf cells: what the field takes).
 std::vector<std::array<int, 3>> modelTilesChanged(const std::vector<ModelBox>& before,

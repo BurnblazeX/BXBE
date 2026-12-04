@@ -343,6 +343,7 @@ SkyResult Atmosphere::sky(const SkyLights& lights) const {
   const Vec3 groundLit = skyDown + atGround(lights.sunDir, {1, 1, 1}) * std::max(lights.sunDir.y, 0.0) +
                          atGround(lights.moonDir, lights.moon) * std::max(lights.moonDir.y, 0.0);
   const Vec3 ground = groundLit * (params_.groundAlbedo / kPi);
+  out.groundLights = (groundLit - skyDown) * (params_.groundAlbedo / kPi);
   for (int a = 0; a < kTheta; ++a) {
     const double th0 = kPi / 2 + a * (kPi / 2) / kTheta, th1 = kPi / 2 + (a + 1) * (kPi / 2) / kTheta;
     const double th = (th0 + th1) / 2, solid = (std::cos(th0) - std::cos(th1)) * (2 * kPi / kPhi);

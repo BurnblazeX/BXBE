@@ -70,6 +70,8 @@ static const float kAmbientDiffuse = 0.95;   // of three's ambient, what reaches
 [[vk::binding(15, 0)]] StructuredBuffer<uint> fieldBricks;
 #include "fieldcommon.slang"
 #include "texelcache.slang"
+#define FIELD_LAMP_CARDS
+#include "fieldlamp.slang"
 #include "skycommon.slang"
 
 struct VertexIn {
@@ -219,24 +221,38 @@ float4 shade(VertexOut in) {
   lit.sky = 1.0;
   lit.lamp = float3(0.0, 0.0, 0.0);
   if ((uint(params.light.z) & 1u) != 0 && (skip & kSkipBoxLight) == 0) lit = boxLitAt(texelCentre(in.world, n), n, (skip & kSkipTint) == 0, (skip & kSkipEdges) == 0);
-  const float3 ambient = skyIrradiance(n) * (ao * kAmbientDiffuse * lerp(params.light.y, 1.0, lit.sky));
+  float3 ambient = skyIrradiance(n) * (ao * kAmbientDiffuse * lerp(params.light.y, 1.0, lit.sky));
   float3 sun = skyLight(params.sun.w) * lit.sun * max(dot(n, params.sun.xyz), 0.0);
   if (kFieldSun) {
     const float nl = max(dot(n, params.sun.xyz), 0.0);
     sun = float3(0.0, 0.0, 0.0);
     if (nl > 0.0 && params.sun.w > 0.0 && params.sun.y > 0.0) {
       const float3 at = texelCentre(in.world, n);
-      float v = gDeferSun ? 1.0 : fieldSun(at, n, params.sun.xyz);  // deferred: texelsun.slang marches it
-      if (v > 0.0 && cards[0].x > 0.5 && (skip & kSkipSpriteShadow) == 0) v *= sunCards(at, asfloat(fieldTiles[9]), asfloat(fieldTiles[11]) * asfloat(fieldTiles[3]));
-      sun = float3(v, v, v) * skyLight(params.sun.w * nl);
+      float3 v = gDeferSun ? float3(1.0, 1.0, 1.0) : fieldSun(at, n, params.sun.xyz);  // deferred: texelsun.slang marches it
+      if (any(v > 0.0) && cards[0].x > 0.5 && (skip & kSkipSpriteShadow) == 0) v *= sunCards(at, asfloat(fieldTiles[9]), asfloat(fieldTiles[11]) * asfloat(fieldTiles[3]));
+      sun = v * skyLight(params.sun.w * nl);
     }
   }
   if (any(lit.lamp > 0.0) && cards[0].x > 0.5 && (skip & (kSkipSpriteShadow | kSkipLampCards)) == 0) {
     lit.lamp *= lampCards(texelCentre(in.world, n), n);
   }
+  if (kFieldSun && fieldLampList[0].x > 0.5 && (skip & kSkipBoxLight) == 0) {
+    // Tier B's lights through the field (fieldlamp.slang), with the cards;
+    // the texel cache's after (texellamp.slang).
+    const bool lampCards = cards[0].x > 0.5 && (skip & (kSkipSpriteShadow | kSkipLampCards)) == 0;
+    if (gDeferSun) {
+      gLampPart = albedo.rgb * ao * contact / kPi;
+      gLampCards = lampCards;
+    } else {
+      lit.lamp = fieldLampsAt(texelCentre(in.world, n), n, lampCards);
+    }
+  }
   if (gDeferSun && kFieldSun) {
+    // The texel cache: the sun's shadow and the sky's occlusion come after (texelsun.slang).
     gSunPart = albedo.rgb * sun * contact / kPi;
+    gSkyPart = albedo.rgb * (ao * kAmbientDiffuse) * contact / kPi;
     sun = float3(0.0, 0.0, 0.0);
+    ambient = float3(0.0, 0.0, 0.0);
   }
   return float4(albedo.rgb * (ambient + sun + lit.lamp * ao) * contact / kPi, albedo.a);
 }
@@ -321,7 +337,8 @@ void fsShade(VertexOut in) {
   const float3 n = normalize(float3(snorm8(in.packed), snorm8(in.packed >> 8), snorm8(in.packed >> 16)));
   float3 at, as;
   skyAerialParts(c, at, as);  // the read adds the parts: the aerial goes on both
-  texelStore(slot, base * at + as, gSunPart * outside * at, texelCentre(c, n), n, faceCode(n));
+  texelStore(slot, base * at + as, gSunPart * outside * at, gSkyPart * outside * at, gLampPart * outside * at, gLampCards,
+             texelCentre(c, n), n, faceCode(n));
 }
 
 // Opaque art: no discard, so the GPU can drop hidden fragments early (a

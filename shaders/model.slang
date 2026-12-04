@@ -37,6 +37,8 @@ static const float kAmbientDiffuse = 0.95;
 [[vk::binding(15, 0)]] StructuredBuffer<uint> fieldBricks;
 #include "fieldcommon.slang"
 #include "texelcache.slang"
+#define FIELD_LAMP_CARDS
+#include "fieldlamp.slang"
 #include "skycommon.slang"
 
 struct VertexOut {
@@ -121,22 +123,34 @@ float4 shadeModel(VertexOut in) {
   if ((uint(params.light.z) & 1u) != 0 && (uint(params.debug.x) & 4u) == 0) lit = boxLitAt(texelCentre(in.world, n), n);
   const float3 at = texelCentre(in.world, n);
   const float contact = cards[0].x > 0.5 ? spriteContact(at) : 1.0;  // a sprite beside or on it
-  const float3 ambient = skyIrradiance(n) * (kAmbientDiffuse * lerp(params.light.y, 1.0, lit.sky));
+  float3 ambient = skyIrradiance(n) * (kAmbientDiffuse * lerp(params.light.y, 1.0, lit.sky));
   float3 sun = skyLight(params.sun.w) * lit.sun * max(dot(n, params.sun.xyz), 0.0);
   if (kFieldSun) {
     // Tier B: the field's sun at the texel (terrain.slang has the same).
     const float nl = max(dot(n, params.sun.xyz), 0.0);
     sun = float3(0.0, 0.0, 0.0);
     if (nl > 0.0 && params.sun.w > 0.0 && params.sun.y > 0.0) {
-      float v = gDeferSun ? 1.0 : fieldSun(at, n, params.sun.xyz);  // deferred: texelsun.slang
-      if (v > 0.0 && cards[0].x > 0.5 && (uint(params.debug.x) & 1u) == 0) v *= sunCards(at, asfloat(fieldTiles[9]), asfloat(fieldTiles[11]) * asfloat(fieldTiles[3]));
-      sun = float3(v, v, v) * skyLight(params.sun.w * nl);
+      float3 v = gDeferSun ? float3(1.0, 1.0, 1.0) : fieldSun(at, n, params.sun.xyz);  // deferred: texelsun.slang
+      if (any(v > 0.0) && cards[0].x > 0.5 && (uint(params.debug.x) & 1u) == 0) v *= sunCards(at, asfloat(fieldTiles[9]), asfloat(fieldTiles[11]) * asfloat(fieldTiles[3]));
+      sun = v * skyLight(params.sun.w * nl);
     }
   }
   if (any(lit.lamp > 0.0) && cards[0].x > 0.5 && (uint(params.debug.x) & 1u) == 0) lit.lamp *= lampCards(at, n);
+  if (kFieldSun && fieldLampList[0].x > 0.5 && (uint(params.debug.x) & 4u) == 0) {
+    // Tier B (fieldlamp.slang); the texel cache's after (texellamp.slang).
+    const bool lampCards = cards[0].x > 0.5 && (uint(params.debug.x) & 1u) == 0;
+    if (gDeferSun) {
+      gLampPart = albedo.rgb * contact / kPi * outside;
+      gLampCards = lampCards;
+    } else {
+      lit.lamp = fieldLampsAt(at, n, lampCards);
+    }
+  }
   if (gDeferSun && kFieldSun) {
     gSunPart = albedo.rgb * sun * contact / kPi * outside;
+    gSkyPart = albedo.rgb * kAmbientDiffuse * contact / kPi * outside;
     sun = float3(0.0, 0.0, 0.0);
+    ambient = float3(0.0, 0.0, 0.0);
   }
   return float4(albedo.rgb * (ambient + sun + lit.lamp) * contact / kPi * outside, albedo.a);
 }
@@ -183,7 +197,7 @@ void fsShade(VertexOut in) {
   const float3 n = normalOf(in.q0.w & 7);
   float3 at, as;
   skyAerialParts(c, at, as);  // the read adds the parts: the aerial goes on both
-  texelStore(slot, base * at + as, gSunPart * at, c, n, faceCode(n) + 8u);
+  texelStore(slot, base * at + as, gSunPart * at, gSkyPart * at, gLampPart * at, gLampCards, c, n, faceCode(n) + 8u);
 }
 
 // The sun map (terrain.slang fsSunMap): the model's solid faces, through vsMain

@@ -553,6 +553,9 @@ void Renderer::update(bool watchShaders) {
   }
   const bool fieldSun = modules_.active("fieldsun") && field_.tilesBuffer();
   terrain_.setField(fieldSun ? field_.tilesBuffer() : VK_NULL_HANDLE, fieldSun ? field_.bricksBuffer() : VK_NULL_HANDLE);
+  terrain_.setFieldChanges(field_.changes());
+  const FieldPass::Edits edits = field_.takeEdits();
+  terrain_.addFieldEdits(edits.whole, edits.boxes);
   if (watchShaders) shaders_.poll();
   if (shaders_.generation() != shaderGeneration_) {
     vkDeviceWaitIdle(gpu_->device);

@@ -13,12 +13,28 @@ namespace bxbe {
 
 void Game::addDebugSections() {
   CvarRegistry& cvars = host_.cvars;
+  panel_.addDebugSection("Views", [&cvars] { cvarControl(cvars, "sky_view", "sky seen / AO / lit ground (tier b)"); });
+
   panel_.addDebugSection("Light", [this, &cvars] {
-    cvarControl(cvars, "interiors");
-    cvarControl(cvars, "interior_dark", "outside, under a lifted roof");
-    cvarControl(cvars, "torch_light", "torch light");
+    ImGui::SeparatorText("ambient (tier b)");
+    cvarControl(cvars, "sky_occlusion", "sky occlusion and AO");
+    ImGui::SeparatorText("lights");
+    cvarControl(cvars, "torch_light_b", "torch light (tier b)", true);
+    cvarControl(cvars, "torch_light", "torch light (tier c)", true);
     ImGui::Checkbox("carry a torch (T)", &torches_.holding);
     if (ImGui::Button("take placed torches away")) host_.console.exec("torch clear");
+  });
+
+  panel_.addDebugSection("Interiors", [&cvars] {
+    cvarControl(cvars, "interiors", "lift roofs and walls");
+    cvarControl(cvars, "interior_dark", "outside, under a lifted roof", true);
+  });
+
+  panel_.addDebugSection("Outline", [this, &cvars] {  // what's in reach to use (game/interactions.h)
+    cvarControl(cvars, "outline_width", "width (m)", true);
+    cvarControl(cvars, "outline_pulse", "pulse swell (m)", true);
+    cvarControl(cvars, "outline_pulse_time", "pulse time (s)", true);
+    if (ImGui::Button("replay the pulse")) host_.console.exec("interact pulse");
   });
 
   panel_.addDebugSection("Time", [this, &cvars] {

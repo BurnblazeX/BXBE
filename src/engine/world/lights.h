@@ -48,6 +48,7 @@ struct Light {
   Vec3 colour{1, 1, 1};     // linear
   double brightFeet = 20;   // bright light out to here
   double reachFeet = 40;    // then dim light out to here
+  double radius = 0.1;      // the flame's, metres: Tier B's shadows' penumbra (shaders/fieldlamp.slang)
   Cell tile{};              // the tile it was placed on
   std::string kind = "torch";
 

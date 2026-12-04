@@ -242,7 +242,7 @@ bool TerrainPass::create(Gpu& gpu) {
   // what the walks read and write (masks, cells, sky, texture, bricks, the
   // tint texture and the glass's tints).
   constexpr VkShaderStageFlags kLightStages = VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT | VK_SHADER_STAGE_COMPUTE_BIT;
-  const VkDescriptorSetLayoutBinding drawBindings[24] = {
+  const VkDescriptorSetLayoutBinding drawBindings[25] = {
       {0, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, kLightStages, nullptr},
       {1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, kLightStages, nullptr},
       {2, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1, kLightStages, nullptr},
@@ -257,18 +257,19 @@ bool TerrainPass::create(Gpu& gpu) {
       {11, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},  // model quads
       {12, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},  // the model atlas
       {13, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, kLightStages, nullptr},  // wind, leaves
-      {14, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},  // the field's tiles
-      {15, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},  // its bricks
+      {14, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, kLightStages, nullptr},  // the field's tiles (sprites' sky: vertex; the leaves' light)
+      {15, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, kLightStages, nullptr},  // its bricks
       {16, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},  // visible texel table
       {17, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},  // pixels' table slots
       {18, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},  // texels for the sun kernel
       {19, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT | VK_SHADER_STAGE_COMPUTE_BIT, nullptr},  // the sky's light
       {20, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},  // its view
-      {21, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},  // the sun map
-      {22, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},  // its numbers
-      {23, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr}};  // the sheets' silhouette distances
+      {21, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT | VK_SHADER_STAGE_COMPUTE_BIT, nullptr},  // the sun map
+      {22, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_FRAGMENT_BIT | VK_SHADER_STAGE_COMPUTE_BIT, nullptr},  // its numbers
+      {23, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},  // the sheets' silhouette distances
+      {24, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr}};  // Tier B's lights
   VkDescriptorSetLayoutCreateInfo dsl{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
-  dsl.bindingCount = 24;
+  dsl.bindingCount = 25;
   dsl.pBindings = drawBindings;
   if (vkCreateDescriptorSetLayout(dev, &dsl, nullptr, &drawSetLayout_) != VK_SUCCESS) return false;
   VkDescriptorSetLayoutBinding walkBindings[kWalkBindings] = {};
@@ -292,7 +293,7 @@ bool TerrainPass::create(Gpu& gpu) {
   dsl.pBindings = smokeBindings;
   if (vkCreateDescriptorSetLayout(dev, &dsl, nullptr, &smokeSetLayout_) != VK_SUCCESS) return false;
   const VkDescriptorPoolSize sizes[] = {{VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 5},
-                                        {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 31},
+                                        {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 32},
                                         {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 3},
                                         {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 3},
                                         {VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 7}};
@@ -404,6 +405,27 @@ bool TerrainPass::create(Gpu& gpu) {
     vkUpdateDescriptorSets(dev, 1, &w, 0, nullptr);
     lampsUploaded_ = UINT64_MAX;
   }
+  // Tier B's lights' list (recordFieldLamps), every tier: the draws declare it.
+  {
+    VkBufferCreateInfo bi{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
+    bi.size = sizeof(float) * 4 * (1 + 3 * kFieldLampSlots);
+    bi.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+    VmaAllocationCreateInfo ai{};
+    ai.usage = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE;
+    if (vmaCreateBuffer(gpu.allocator, &bi, &ai, &fieldLampsBuffer_, &fieldLampsMemory_, nullptr) != VK_SUCCESS) return false;
+    const VkDescriptorBufferInfo info{fieldLampsBuffer_, 0, VK_WHOLE_SIZE};
+    VkWriteDescriptorSet w{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
+    w.dstSet = drawSet_;
+    w.dstBinding = 24;
+    w.descriptorCount = 1;
+    w.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+    w.pBufferInfo = &info;
+    vkUpdateDescriptorSets(dev, 1, &w, 0, nullptr);
+    fieldLampsRevision_ = UINT64_MAX;
+    fieldLamps_.clear();
+    fieldLampSeen_.clear();
+    fieldLampsAt_ = -1;
+  }
   return true;
 }
 
@@ -413,6 +435,7 @@ void TerrainPass::writeImages() {
   distWrite.dstSet = drawSet_, distWrite.dstBinding = 23, distWrite.descriptorCount = 1;
   distWrite.descriptorType = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, distWrite.pImageInfo = &distInfo;
   vkUpdateDescriptorSets(gpu_->device, 1, &distWrite, 0, nullptr);
+  writeLampSet();
   const VkDescriptorImageInfo images[3] = {{VK_NULL_HANDLE, albedo_.view(), VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL},
                                            {VK_NULL_HANDLE, sheets_.view(), VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL},
                                            {VK_NULL_HANDLE, modelAtlas_.view(), VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL}};
@@ -528,6 +551,23 @@ void TerrainPass::writeField() {
     for (uint32_t i = 0; i < 2; ++i) w[i].dstSet = sunSet_, w[i].dstBinding = 2 + i;
     vkUpdateDescriptorSets(gpu_->device, 2, w, 0, nullptr);
   }
+}
+
+void TerrainPass::writeLampSet() {
+  if (!sunSet_ || !fieldLampsBuffer_ || !cardBuffer_ || !sheetDist_.view()) return;
+  const VkDescriptorBufferInfo infos[2] = {{fieldLampsBuffer_, 0, VK_WHOLE_SIZE}, {cardBuffer_, 0, VK_WHOLE_SIZE}};
+  const VkDescriptorImageInfo dist{VK_NULL_HANDLE, sheetDist_.view(), VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+  VkWriteDescriptorSet w[3] = {};
+  for (uint32_t i = 0; i < 3; ++i) {
+    w[i].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+    w[i].dstSet = sunSet_;
+    w[i].dstBinding = 24 + i;
+    w[i].descriptorCount = 1;
+    w[i].descriptorType = i < 2 ? VK_DESCRIPTOR_TYPE_STORAGE_BUFFER : VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE;
+    if (i < 2) w[i].pBufferInfo = &infos[i];
+    else w[i].pImageInfo = &dist;
+  }
+  vkUpdateDescriptorSets(gpu_->device, 3, w, 0, nullptr);
 }
 
 bool TerrainPass::buildPipeline(const ShaderLibrary& shaders, const PipelineCache& cache) {
@@ -666,7 +706,7 @@ bool TerrainPass::buildPipeline(const ShaderLibrary& shaders, const PipelineCach
     cp.stage.stage = VK_SHADER_STAGE_COMPUTE_BIT;
     cp.stage.module = shaders.module("leaves.light");
     cp.stage.pName = "main";
-    cp.stage.pSpecializationInfo = scaleSpecialization();
+    cp.stage.pSpecializationInfo = scaleSpecialization(fieldSun_);  // Tier B: lit through the field
     cp.layout = leafLightLayout_;
     VkPipeline built = VK_NULL_HANDLE;
     if (vkCreateComputePipelines(dev, cache.handle(), 1, &cp, nullptr, &built) != VK_SUCCESS) {
@@ -676,6 +716,7 @@ bool TerrainPass::buildPipeline(const ShaderLibrary& shaders, const PipelineCach
       if (leafLightPipeline_) vkDestroyPipeline(dev, leafLightPipeline_, nullptr);
       leafLightPipeline_ = built;
       leafLightLeft_ = leafCount_;
+      leafSunOnly_ = false;
     }
   }
   // The box light's walks, and the smoke cubes' light.
@@ -770,8 +811,7 @@ void TerrainPass::update() {
   const uint64_t modelRevision = models_ ? models_->revision : 0, libraryGeneration = library_ ? library_->generation() : 0;
   const bool modelsChanged = modelRevision != modelsBuilt_ || libraryGeneration != atlasBuilt_;
   if (modelsChanged) {
-    vkDeviceWaitIdle(gpu_->device);
-    buildModels(libraryGeneration != atlasBuilt_);
+    buildModels(libraryGeneration != atlasBuilt_);  // the device idle only for what it remakes
     modelsBuilt_ = modelRevision;
     atlasBuilt_ = libraryGeneration;
   }
@@ -780,6 +820,7 @@ void TerrainPass::update() {
     // Only when the cells they take changed: a model swapped for one the same
     // but a texel or two (a torch lit) leaves the box light be.
     if (!lightBuilt_ || lightWorld_ != world_ || modelCellsChanged(lightModels_, modelBoxes_, region_.n)) {
+      vkDeviceWaitIdle(gpu_->device);
       if (!buildLight()) freeMesh();  // the cells round the models walked
     }
   }
@@ -1487,9 +1528,14 @@ void TerrainPass::recordLeafLight(VkCommandBuffer cmd) {
   Push push{};
   push.light[2] = frame_.boxLight && light_ ? 1.0f : 0.0f;
   push.debug[0] = static_cast<float>(skip_);
+  push.sun[0] = static_cast<float>(frame_.sunDir.x);
+  push.sun[1] = static_cast<float>(frame_.sunDir.y);
+  push.sun[2] = static_cast<float>(frame_.sunDir.z);
+  push.sun[3] = static_cast<float>(frame_.sun);
   push.misc[0] = static_cast<float>(leafLightCursor_);
   push.misc[1] = static_cast<float>(n);
   push.misc[2] = static_cast<float>(leafCount_);
+  push.misc[3] = leafSunOnly_ ? 1.0f : 0.0f;
   leafLightCursor_ = (leafLightCursor_ + n) % leafCount_;
   leafFacesLit_ += n;
   leafLightLeft_ -= n;
@@ -1569,6 +1615,7 @@ bool TerrainPass::writeLeaves(const std::vector<float>& cubes) {
   leafCount_ = count;
   leafLightCursor_ = 0;
   leafLightLeft_ = count;
+  leafSunOnly_ = false;
   leafLightFull_ = true;
   const VkDescriptorBufferInfo info{leafBuffer_, 0, VK_WHOLE_SIZE};
   VkWriteDescriptorSet w{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
@@ -1613,6 +1660,7 @@ constexpr int kLeafSpan = 4;
 
 void TerrainPass::buildModels(bool atlas) {
   if (atlas) {
+    vkDeviceWaitIdle(gpu_->device);
     atlasAt_.clear();
     int width = 256, x = 0, y = 0, shelf = 0;
     if (library_) {
@@ -1732,6 +1780,7 @@ void TerrainPass::buildModels(bool atlas) {
     }
   }
   if (!leavesKept) {
+    vkDeviceWaitIdle(gpu_->device);
     leavesFor_ = std::move(leafy);
     writeLeaves(leaves);
   }
@@ -1740,14 +1789,29 @@ void TerrainPass::buildModels(bool atlas) {
   quads.insert(quads.end(), modelBlendQuads_.begin(), modelBlendQuads_.end());  // sorted into place below
   modelQuadCount_ = static_cast<uint32_t>(quads.size() / 16);
   if (quads.empty()) quads.assign(16, 0);
+  const VkDeviceSize bytes = quads.size() * sizeof(int32_t);
+  if (modelQuads_ && bytes <= modelQuadsBytes_) {
+    // Room in the one there: written over in place, as the sort does
+    // (sortModelBlend), so no wait for the frames in flight.
+    VmaAllocationInfo info{};
+    vmaGetAllocationInfo(gpu_->allocator, modelQuadsMemory_, &info);
+    std::memcpy(info.pMappedData, quads.data(), bytes);
+    vmaFlushAllocation(gpu_->allocator, modelQuadsMemory_, 0, bytes);
+    sortModelBlend();
+    return;
+  }
+  vkDeviceWaitIdle(gpu_->device);
   if (modelQuads_) vmaDestroyBuffer(gpu_->allocator, modelQuads_, modelQuadsMemory_);
   modelQuads_ = VK_NULL_HANDLE;
+  modelQuadsBytes_ = 0;
+  quads.resize(quads.size() + quads.size() / 4 / 16 * 16);  // room for models placed later
   if (!makeBuffer(gpu_->allocator, quads.size() * sizeof(int32_t), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, quads.data(),
                   &modelQuads_, &modelQuadsMemory_)) {
     log::error("models: can't allocate {} faces", modelQuadCount_);
     modelQuadCount_ = 0;
     return;
   }
+  modelQuadsBytes_ = quads.size() * sizeof(int32_t);
   const VkDescriptorBufferInfo info{modelQuads_, 0, VK_WHOLE_SIZE};
   VkWriteDescriptorSet w{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
   w.dstSet = drawSet_;
@@ -1792,6 +1856,119 @@ bool TerrainPass::makeLampImage(bool full) {
 // The lights (shaders/boxlight.slang lampMain): their list up when they or
 // their strength change; walked when they or the world do, or the smoke is
 // cast or cleared, and a slice a frame (a tick's worth) while it rolls out.
+void TerrainPass::recordFieldLamps(VkCommandBuffer cmd) {
+  if (!fieldLampsBuffer_) return;
+  const double now = std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
+  const bool first = fieldLampsAt_ < 0;
+  const double step = first ? 1.0 : std::min(now - fieldLampsAt_, 0.1) / kFieldLampFade;
+  fieldLampsAt_ = now;
+  const uint64_t revision = lights_ ? lights_->revision() : 0;
+  const float strength = static_cast<float>(frame_.lampLightField);
+  const bool easing = std::any_of(fieldLamps_.begin(), fieldLamps_.end(), [](const FieldLamp& f) { return f.weight < 1; });
+  if (!first && revision == fieldLampsRevision_ && strength == fieldLampsStrength_ && !easing &&
+      fieldChanges_ == fieldLampsChanges_) {
+    return;
+  }
+  // Those that give the player (else the camera) most: their brightness over (1 + (d / reach)^2).
+  std::vector<std::pair<double, FieldLamp>> now_;
+  if (fieldSun_ && lights_) {
+    const Vec3 at = frame_.focus ? *frame_.focus : frame_.eye;
+    const Light* carried = lights_->carried();
+    for (const Light& l : lights_->all()) {
+      FieldLamp f;
+      f.key = &l == carried ? std::string("carried")
+                            : std::format("{} {} {} {}", l.kind, l.tile.x, l.tile.y, l.tile.z);
+      f.light = l;
+      const Vec3 d = l.at - at;
+      const double r = std::max(l.reachMetres(), 1e-3);
+      const double score = (0.2126 * l.colour.x + 0.7152 * l.colour.y + 0.0722 * l.colour.z) / (1 + (d.x * d.x + d.y * d.y + d.z * d.z) / (r * r));
+      now_.emplace_back(score, std::move(f));
+    }
+    std::sort(now_.begin(), now_.end(), [](const auto& a, const auto& b) { return a.first > b.first; });
+  }
+  // A light lit (new, among the most) shows at once, one put out goes at
+  // once; only those joining or leaving the most fade.
+  std::vector<FieldLamp> next;
+  for (size_t i = 0; i < now_.size(); ++i) {
+    FieldLamp& f = now_[i].second;
+    const auto was = std::find_if(fieldLamps_.begin(), fieldLamps_.end(), [&](const FieldLamp& o) { return o.key == f.key; });
+    const bool known = was != fieldLamps_.end() || fieldLampSeen_.contains(f.key);
+    const double w = was != fieldLamps_.end() ? was->weight : 0.0;
+    if (was != fieldLamps_.end()) f.lane = was->lane, f.marched = was->marched, f.marchedRadius = was->marchedRadius;
+    f.weight = i < kFieldLampMax ? (known ? std::min(w + step, 1.0) : 1.0) : w - step;
+    if (f.weight > 0) next.push_back(std::move(f));
+  }
+  fieldLampSeen_.clear();
+  for (const auto& [score, f] : now_) fieldLampSeen_.insert(f.key);
+  std::stable_sort(next.begin(), next.end(), [](const FieldLamp& a, const FieldLamp& b) { return a.weight > b.weight; });
+  if (next.size() > kFieldLampSlots) next.resize(kFieldLampSlots);
+  // The texel cache's lanes: the first of the list keep theirs or take a
+  // free one; a lane's generation moves on (once a frame at most) when its
+  // light is new to it or has moved, and every lane's when the field changed.
+  std::array<bool, kFieldLampLanes> taken{}, moved{};
+  const auto moveOn = [&](int lane) {
+    if (std::exchange(moved[lane], true)) return;
+    uint8_t& g = fieldLampGen_[lane];
+    g = g == 255 ? 1 : g + 1;  // 0 is a texel's "none kept"
+  };
+  const size_t laned = std::min<size_t>(next.size(), kFieldLampLanes);
+  for (size_t i = laned; i < next.size(); ++i) next[i].lane = -1;
+  for (size_t i = 0; i < laned; ++i) {
+    if (next[i].lane >= 0) taken[next[i].lane] = true;
+  }
+  for (size_t i = 0; i < laned; ++i) {
+    FieldLamp& f = next[i];
+    const Vec3 d = f.light.at - f.marched;
+    const double far = f.key == "carried" ? kFieldLampCarriedStep : 1e-4;
+    if (f.lane < 0) {
+      f.lane = static_cast<int>(std::find(taken.begin(), taken.end(), false) - taken.begin());
+      taken[f.lane] = true;
+    } else if (d.x * d.x + d.y * d.y + d.z * d.z < far * far && f.light.radius == f.marchedRadius) {
+      continue;
+    }
+    moveOn(f.lane);
+    f.marched = f.light.at;
+    f.marchedRadius = f.light.radius;
+  }
+  if (fieldChanges_ != fieldLampsChanges_) {
+    for (int lane = 0; lane < kFieldLampLanes; ++lane) moveOn(lane);
+  }
+  fieldLamps_ = std::move(next);
+  fieldLampsRevision_ = revision;
+  fieldLampsStrength_ = strength;
+  fieldLampsChanges_ = fieldChanges_;
+  std::vector<float> data(4 * (1 + 3 * fieldLamps_.size()), 0.0f);
+  data[0] = static_cast<float>(fieldLamps_.size());
+  data[1] = strength;
+  for (size_t i = 0; i < fieldLamps_.size(); ++i) {
+    const Light& l = fieldLamps_[i].light;
+    const float w = static_cast<float>(fieldLamps_[i].weight);
+    float* a = &data[4 * (1 + 3 * i)];
+    a[0] = static_cast<float>(l.at.x), a[1] = static_cast<float>(l.at.y), a[2] = static_cast<float>(l.at.z);
+    a[3] = static_cast<float>(l.radius);
+    a[4] = static_cast<float>(l.colour.x) * w, a[5] = static_cast<float>(l.colour.y) * w, a[6] = static_cast<float>(l.colour.z) * w;
+    a[7] = static_cast<float>(l.reachMetres());
+    const int lane = fieldLamps_[i].lane;
+    a[8] = static_cast<float>(lane);
+    a[9] = lane >= 0 ? static_cast<float>(fieldLampGen_[lane]) : 0.0f;
+  }
+  VkBufferMemoryBarrier b{VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER};
+  b.srcQueueFamilyIndex = b.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+  b.buffer = fieldLampsBuffer_;
+  b.size = VK_WHOLE_SIZE;
+  b.srcAccessMask = 0;
+  b.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+  vkCmdPipelineBarrier(cmd,
+                       VK_PIPELINE_STAGE_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                       VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 1, &b, 0, nullptr);
+  vkCmdUpdateBuffer(cmd, fieldLampsBuffer_, 0, data.size() * sizeof(float), data.data());
+  b.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+  b.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+  vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                       VK_PIPELINE_STAGE_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                       0, 0, nullptr, 1, &b, 0, nullptr);
+}
+
 bool TerrainPass::recordLamps(VkCommandBuffer cmd) {
   if (!light_ || !lamp_ || !lampsBuffer_) return false;
   bool changed = false;
@@ -1865,7 +2042,10 @@ bool TerrainPass::recordLamps(VkCommandBuffer cmd) {
     lampSmoke_ = smokeRevision;
   }
   const bool grow = !walkLamps_ && lampCount_ && smoke_ && smoke_->growing(smokeNow_);
-  if ((!walkLamps_ && !grow) || !lampPipeline_ || !cellCount_) return changed;
+  // Only the box light's reads take the walked light (Tier C): Tier B's
+  // lights are the field's (fieldlamp.slang), so it waits, still due, until
+  // the box light is on.
+  if ((!walkLamps_ && !grow) || !lampPipeline_ || !cellCount_ || !frame_.boxLight) return changed;
   const uint32_t n = walkLamps_ ? cellCount_ : slice(cellCount_);
   // The last frames' reads (the draws, the room meter) are done before the walk writes over them.
   ib.oldLayout = ib.newLayout = VK_IMAGE_LAYOUT_GENERAL;
@@ -1916,6 +2096,7 @@ void TerrainPass::recordRoom(VkCommandBuffer cmd) {
   push.room1[1] = static_cast<float>(frame_.ambient);
   push.room1[2] = static_cast<float>(frame_.sun);
   push.room1[3] = static_cast<float>(frame_.skyFloor);
+  push.glass[2] = frame_.boxLight ? 0 : 1;  // the lights not walked (Tier B): each sampled cell takes them itself
   const VkDescriptorSet walkSets[2] = {walkSet_, smokeSet_};
   VkMemoryBarrier mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
   mb.srcAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
@@ -1979,7 +2160,11 @@ void TerrainPass::record(VkCommandBuffer cmd, VkExtent2D extent) {
   recordLiftUpload(cmd);
   const bool newList = listed != smokeListRevision_;
   bool relight = newList || (smoke_ && smoke_->growing(smokeNow_)), fullLight = newList;
-  if (light_ && skyPipeline_ && sunPipeline_ && composePipeline_ && (walkSky_ || walkSun_ || composeSun_ || !lightReady_ || rolling_)) {
+  // With the box light off (Tier B) only the room meter reads the walks: they
+  // wait, still due, until it's on or Bob is under a roof.
+  const bool walksRead = frame_.boxLight || interior_.active || !lightReady_;
+  if (light_ && skyPipeline_ && sunPipeline_ && composePipeline_ && walksRead &&
+      (walkSky_ || walkSun_ || composeSun_ || !lightReady_ || rolling_)) {
     fullLight = fullLight || walkSun_ || walkSky_ || composeFull_ || !lightReady_;
     recordWalks(cmd);
     relight = true;
@@ -1991,8 +2176,25 @@ void TerrainPass::record(VkCommandBuffer cmd, VkExtent2D extent) {
   // The leaves' light, when what it reads changed: all of it when the
   // lights did, else (the sun rolling round) a slice a frame.
   const uint32_t leafSkip = skip_ & 4u;
-  if (walked || lampsChanged || frame_.boxLight != leafLitWithBox_ || leafSkip != leafLitSkip_) {
-    if (lampsChanged || frame_.boxLight != leafLitWithBox_ || leafSkip != leafLitSkip_) leafLightFull_ = true;
+  // Tier B's: through the field, when it changes or the sun turns (a slice a frame).
+  // The sun turning relights their sun alone (their sky doesn't move with
+  // it), unless a whole relight is under way.
+  if (fieldSun_) {
+    const bool turned = frame_.sunDir.x * leafLitSun_.x + frame_.sunDir.y * leafLitSun_.y + frame_.sunDir.z * leafLitSun_.z < std::cos(0.001);
+    if (fieldChanges_ != leafLitField_) {
+      leafSunOnly_ = false;
+      leafLightLeft_ = leafCount_;
+    } else if (turned) {
+      leafSunOnly_ = leafSunOnly_ || !leafLightLeft_;
+      leafLightLeft_ = leafCount_;
+    }
+    if (fieldChanges_ != leafLitField_ || turned) leafLitField_ = fieldChanges_, leafLitSun_ = frame_.sunDir;
+  }
+  // Tier B's leaves read neither the box light nor its lights: only the skip mask relights them here.
+  const bool leafBox = !fieldSun_ && (walked || lampsChanged || frame_.boxLight != leafLitWithBox_);
+  if (leafBox || leafSkip != leafLitSkip_) {
+    leafSunOnly_ = false;
+    if ((!fieldSun_ && (lampsChanged || frame_.boxLight != leafLitWithBox_)) || leafSkip != leafLitSkip_) leafLightFull_ = true;
     leafLightLeft_ = leafCount_;
     leafLitWithBox_ = frame_.boxLight;
     leafLitSkip_ = leafSkip;
@@ -2048,6 +2250,7 @@ void TerrainPass::record(VkCommandBuffer cmd, VkExtent2D extent) {
                          VK_PIPELINE_STAGE_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, 0, 0, nullptr, 1, &b,
                          0, nullptr);
   }
+  recordFieldLamps(cmd);
   // This frame's shadow cards, after the last frames' reads of them.
   {
     const size_t count = std::min<size_t>(frame_.sprites.size(), kMaxSpriteCards);
@@ -2262,6 +2465,7 @@ void TerrainPass::record(VkCommandBuffer cmd, VkExtent2D extent) {
       std::memcpy(sp.rows, push.rows, sizeof sp.rows);
       std::memcpy(sp.sun, push.sun, sizeof sp.sun);
       std::memcpy(sp.light, push.light, sizeof sp.light);
+      if (frame_.skyOcclusion) sp.light[2] += 4.0f;  // bit 4: the sky's occlusion (Tier B, sprite.slang)
       for (const SpriteDraw& s : frame_.sprites) {
         sp.card[0] = static_cast<float>(s.feet.x);
         sp.card[1] = static_cast<float>(s.feet.y);
@@ -2444,6 +2648,7 @@ void TerrainPass::destroy() {
   leafBuffer_ = VK_NULL_HANDLE;
   if (modelQuads_) vmaDestroyBuffer(gpu_->allocator, modelQuads_, modelQuadsMemory_);
   modelQuads_ = VK_NULL_HANDLE;
+  modelQuadsBytes_ = 0;
   modelQuadsMemory_ = VK_NULL_HANDLE;
   if (cardBuffer_) vmaDestroyBuffer(gpu_->allocator, cardBuffer_, cardMemory_);
   cardBuffer_ = VK_NULL_HANDLE;
@@ -2451,6 +2656,9 @@ void TerrainPass::destroy() {
   if (lampsBuffer_) vmaDestroyBuffer(gpu_->allocator, lampsBuffer_, lampsMemory_);
   lampsBuffer_ = VK_NULL_HANDLE;
   lampsMemory_ = VK_NULL_HANDLE;
+  if (fieldLampsBuffer_) vmaDestroyBuffer(gpu_->allocator, fieldLampsBuffer_, fieldLampsMemory_);
+  fieldLampsBuffer_ = VK_NULL_HANDLE;
+  fieldLampsMemory_ = VK_NULL_HANDLE;
   destroySmoke();
   destroyLift();
   destroySky();

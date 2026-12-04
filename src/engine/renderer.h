@@ -54,7 +54,10 @@ class Renderer {
   // What the terrain draws this frame: the world (nullptr for none) and the view.
   void setScene(const World* world, const TerrainFrame& frame);
   // The terrain art and the sprite sheets, with a count that changes on a reload.
-  void setArt(const TerrainArt* art, uint64_t generation) { terrain_.setArt(art, generation); }
+  void setArt(const TerrainArt* art, uint64_t generation) {
+    terrain_.setArt(art, generation);
+    field_.setArt(art, generation);
+  }
   void setSprites(const SpriteSet* set, uint64_t generation) { terrain_.setSprites(set, generation); }
   void setSmoke(const SmokeClouds* smoke, double now) { terrain_.setSmoke(smoke, now); }
   void setLights(const Lights* lights) { terrain_.setLights(lights); }
@@ -68,6 +71,7 @@ class Renderer {
   std::string texelCacheSummary() const { return terrain_.cacheSummary(); }
   // Tier B's far sun shadow (render/terrain_sunmap.cpp): side -1 off, 0 hard, else 4, 6, 8.
   void setSunMap(int side) { terrain_.setSunMap(side); }
+  void setTexelSlices(int sun, int sky) { terrain_.setTexelSlices(sun, sky); }
   std::string sunMapSummary() const { return terrain_.sunMapSummary(); }
   // Tone mapping (Tier B and up, the `tonemap` module): AgX's look; the
   // exposure, fixed or (the `autoexposure` module) metered and eased.

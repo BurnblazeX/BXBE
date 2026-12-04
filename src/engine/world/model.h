@@ -206,8 +206,9 @@ struct ModelPlacements {
   int treesGrown() const { return treesGrown_; }
   // The lights the placed models give (their lightSource cubes).
   std::vector<Light> lights() const;
-  // Every placed cube but the lights, in world texels: what the box light sees.
-  std::vector<ModelBox> boxes() const;
+  // Every placed cube but the lights (and a light's cards), in world texels:
+  // what the box light and the field see. Made once a rebuild.
+  const std::vector<ModelBox>& boxes() const { return boxes_; }
 
  private:
   struct GrownEntry {
@@ -219,6 +220,8 @@ struct ModelPlacements {
   };
   std::vector<GrownEntry> grown_;
   int treesGrown_ = 0;
+  std::vector<ModelBox> boxes_;
+  std::vector<ModelBox> makeBoxes() const;
 };
 
 }  // namespace bxbe

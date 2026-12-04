@@ -27,6 +27,7 @@ struct Params {
 [[vk::binding(14, 0)]] StructuredBuffer<uint> fieldTiles;
 [[vk::binding(15, 0)]] StructuredBuffer<uint> fieldBricks;
 #include "fieldcommon.slang"
+#include "fieldlamp.slang"
 #include "skycommon.slang"
 
 static const float kPi = 3.14159265;
@@ -38,7 +39,46 @@ static const float kAmbientDiffuse = 0.95;
 struct VertexOut {
   float4 position : SV_Position;
   float2 uv : TEXCOORD0;  // across the frame, 0..1, v up
+  nointerpolation float sky : TEXCOORD1;  // how much of the sky the sprite sees (Tier B: spriteSky)
 };
+
+// Tier B: the sky a sprite sees, as the texel cache's sky rays (texelsun.slang
+// skyMain) but a whole sprite at once: kSpriteSkyRays fixed directions over
+// the hemisphere (a golden-angle spiral, evenly spread) from its middle,
+// marched through the field; those that leave it, or end their reach above
+// their column's top, see the sky. The same in every vertex, every frame:
+// it doesn't shimmer.
+static const uint kSpriteSkyRays = 16;
+float spriteSky(float3 feet) {
+  const float3 o = fieldLocal(feet + float3(0.0, 0.75, 0.0));
+  const float voxel = asfloat(fieldTiles[3]);
+  const int3 tiles = fieldTileCount();
+  const int F = kFieldVoxels;
+  const float3 D = float3(tiles * F);
+  const int steps = (tiles.x + tiles.y + tiles.z) * F;
+  const float reach = 32.0 / voxel;
+  const uint tops = kFieldHeader + uint(tiles.x * tiles.y * tiles.z * fieldStride());
+  float seen = 0.0;
+  for (uint i = 0u; i < kSpriteSkyRays; ++i) {
+    const float z = 1.0 - (float(i) + 0.5) / float(kSpriteSkyRays);  // up, evenly in solid angle
+    const float r = sqrt(max(1.0 - z * z, 0.0)), phi = float(i) * 2.3999632;
+    const float3 d = float3(r * cos(phi), z, r * sin(phi));
+    const FieldHit h = fieldMarch(o, d, reach, steps, tiles, 0.0);
+    if (h.hit) continue;
+    float exit = 1.0e30;
+    [unroll] for (int a = 0; a < 3; ++a) {
+      if (d[a] != 0.0) exit = min(exit, ((d[a] > 0.0 ? D[a] : 0.0) - o[a]) / d[a]);
+    }
+    if (exit <= reach) {
+      seen += fieldPassOf(h);
+      continue;
+    }
+    const int3 v = int3(floor(o + d * reach));
+    const int3 tile = v / F;
+    if (any(v < 0) || any(v >= tiles * F) || tile.y > int(fieldTiles[tops + uint(tile.z * tiles.x + tile.x)])) seen += fieldPassOf(h);
+  }
+  return seen / float(kSpriteSkyRays);
+}
 
 [shader("vertex")]
 VertexOut vsMain(uint vertex : SV_VulkanVertexID) {
@@ -56,6 +96,8 @@ VertexOut vsMain(uint vertex : SV_VulkanVertexID) {
   const float4 q = float4(p, 1.0);
   out.position = float4(dot(params.row0, q), dot(params.row1, q), dot(params.row2, q), dot(params.row3, q));
   out.uv = uv;
+  out.sky = 1.0;
+  if (kFieldSun && (uint(params.light.z) & 4u) != 0u) out.sky = spriteSky(params.card.xyz);
   return out;
 }
 
@@ -69,7 +111,7 @@ float4 fsMain(VertexOut in) : SV_Target {
   const float3 toward = float3(sin(h), 0.0, cos(h));  // the card's face, toward the camera
   BoxLit lit;
   lit.sun = float3(1.0, 1.0, 1.0);
-  lit.sky = 1.0;
+  lit.sky = in.sky;  // Tier B's (spriteSky); 1 else
   lit.lamp = float3(0.0, 0.0, 0.0);
   if ((uint(params.light.z) & 1u) != 0) lit = boxLitAt(params.card.xyz + float3(0.0, 0.01, 0.0), float3(0.0, 1.0, 0.0));
   // A rounded body: the mean of the ambient over its normals.
@@ -83,8 +125,17 @@ float4 fsMain(VertexOut in) : SV_Target {
     const float size = kFrame / kPixelsPerMetre, below = (kFrame - params.frame.w) / kPixelsPerMetre;
     const float2 c = float2((float(pixel.x) + 0.5) / kFrame, 1.0 - (float(pixel.y) + 0.5) / kFrame);
     const float3 p = params.card.xyz + right * ((c.x - 0.5) * size) + up * (c.y * size - below);
-    const float v = fieldSun(p, params.sun.xyz, params.sun.xyz);
-    lit.sun = float3(v, v, v);
+    lit.sun = fieldSun(p, params.sun.xyz, params.sun.xyz);
+  }
+  if (kFieldSun && fieldLampList[0].x > 0.5) {
+    // Tier B's lights (fieldlamp.slang) at the pixel's centre, wrapped round the card as the sun is.
+    const float hh = params.card.w;
+    const float3 right = float3(cos(hh), 0.0, -sin(hh)), away = float3(-sin(hh), 0.0, -cos(hh));
+    const float3 up = float3(0.0, cos(kLean), 0.0) + away * sin(kLean);
+    const float size = kFrame / kPixelsPerMetre, below = (kFrame - params.frame.w) / kPixelsPerMetre;
+    const float2 c = float2((float(pixel.x) + 0.5) / kFrame, 1.0 - (float(pixel.y) + 0.5) / kFrame);
+    const float3 p = params.card.xyz + right * ((c.x - 0.5) * size) + up * (c.y * size - below);
+    lit.lamp = fieldLampsAt(p, toward, false, 1.0);
   }
   const float3 sun = skyLight(params.sun.w) * lit.sun * (0.5 + 0.5 * dot(toward, params.sun.xyz));
   return float4(skyAerial(albedo.rgb * (ambient + sun + lit.lamp) / kPi, params.card.xyz), 1.0);
