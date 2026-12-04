@@ -222,6 +222,7 @@ float4 shade(VertexOut in) {
   lit.sky = 1.0;
   lit.lamp = float3(0.0, 0.0, 0.0);
   if ((uint(params.light.z) & 1u) != 0 && (skip & kSkipBoxLight) == 0) lit = boxLitAt(texelCentre(in.world, n), n, (skip & kSkipTint) == 0, (skip & kSkipEdges) == 0);
+  if (kFieldSun && !gDeferSun && clouds.head.y > 0.5) lit.sky *= smokeSky(texelCentre(in.world, n), n);  // uncached Tier B: the smoke over it
   float3 ambient = skyIrradiance(n) * (ao * kAmbientDiffuse * lerp(params.light.y, 1.0, lit.sky));
   float3 sun = skyLight(params.sun.w) * lit.sun * max(dot(n, params.sun.xyz), 0.0);
   if (kFieldSun) {

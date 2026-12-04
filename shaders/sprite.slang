@@ -99,6 +99,8 @@ VertexOut vsMain(uint vertex : SV_VulkanVertexID) {
   out.uv = uv;
   out.sky = 1.0;
   if (kFieldSun && (uint(params.light.z) & 4u) != 0u) out.sky = spriteSky(params.card.xyz);
+  // Tier B: the smoke over it (Tier C's box light walks have it).
+  if (kFieldSun && clouds.head.y > 0.5) out.sky *= smokeSky(params.card.xyz + float3(0.0, 0.5, 0.0));
   return out;
 }
 
@@ -112,7 +114,7 @@ float4 fsMain(VertexOut in) : SV_Target {
   const float3 toward = float3(sin(h), 0.0, cos(h));  // the card's face, toward the camera
   BoxLit lit;
   lit.sun = float3(1.0, 1.0, 1.0);
-  lit.sky = in.sky;  // Tier B's (spriteSky); 1 else
+  lit.sky = in.sky;  // Tier B's (spriteSky, through the smoke); 1 else
   lit.lamp = float3(0.0, 0.0, 0.0);
   if ((uint(params.light.z) & 1u) != 0) lit = boxLitAt(params.card.xyz + float3(0.0, 0.01, 0.0), float3(0.0, 1.0, 0.0));
   // A rounded body: the mean of the ambient over its normals.

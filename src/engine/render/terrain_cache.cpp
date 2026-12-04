@@ -29,8 +29,9 @@ struct SunPush {
 };
 // 4 key words (check, claim, seen, the sun's rays), 4 data words, 4 of the
 // lights' shadows (fieldlamp.slang), 4 of the sky (texelsun.slang skyMain),
-// the glass's tint, 2 of the lights' part (texellamp.slang)
-constexpr VkDeviceSize kSlotBytes = 76;
+// the glass's tint, 2 of the lights' part (texellamp.slang), the sky through
+// the smoke (texelsun.slang blendMain)
+constexpr VkDeviceSize kSlotBytes = 80;
 constexpr uint32_t kKeepFrames = 30;     // a slot unseen this long is emptied (its rays forgotten)
 // A sun this far from last frame's is a jump (a time set, a zone): every texel's rays fired again.
 const double kSunJumpCos = std::cos(3.0 * 3.14159265358979 / 180);

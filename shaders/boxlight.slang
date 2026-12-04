@@ -12,10 +12,10 @@
 // brick it lies against, so a filtered read stays in one brick. A walk
 // crosses a block with no solid cell in one step (boxRaySkipping).
 // Each pane of glass entered multiplies in its cell's tint (boxRay).
-// The cloud spells' smoke (smokecommon.slang) shades the sun past it, a
-// quarter cube at a time, and the sky over it.
+// The cloud spells' smoke (smokecommon.slang) shades the sun past it (half
+// a cube at a time, blended between cubes) and the sky over it (smokeSky).
 //   smoke the light on each smoke cube drawn, every frame: the sun walked to
-//         from its centre, through the smoke, and the sky straight up.
+//         from its centre, through the smoke, and the sky over the dome.
 //   card  the sprites' shadows from the sun (render/terrain.h's cards), every
 //         frame they or the light change: each surface cell a card blocks
 //         toward the sun gets no sun; one it blocked last frame gets it back.
@@ -275,12 +275,12 @@ void composeMain(uint3 id: SV_DispatchThreadID) {
   const uint w = sunWalked[at];
   float3 sun = float3(float(w & 255u), float((w >> 8) & 255u), float((w >> 16) & 255u)) / 255.0;
   const float3 p = cellWorld(c);
-  if (any(sun > 0.0)) sun *= smokeSun(p, params.sun.xyz);
+  if (any(sun > 0.0)) sun *= smokeSun(p, params.sun.xyz, true);
   // a: the sun here is coloured by glass, so a read near it needs the tint
   // texture; elsewhere r is the whole answer (the tint holds the same grey).
   const float grey = dot(sun, float3(1.0, 1.0, 1.0)) / 3.0;
   const float tinted = any(abs(sun - grey) > 0.5 / 255.0) ? 1.0 : 0.0;
-  store(c, float4(grey, sky[at] * smokeSky(p), 1.0, tinted), sun);
+  store(c, float4(grey, sky[at] * smokeSky(p, float3(0.0, 1.0, 0.0), 4u, 0u, false, false, true), 1.0, tinted), sun);
 }
 
 // Whether a sprite's card blocks the sun at p: each card upright at the feet,
@@ -339,11 +339,11 @@ void cardMain(uint3 id: SV_DispatchThreadID) {
   // As composeMain lays it, with the card's shadow over it.
   const uint w = sunWalked[i];
   float3 sun = float3(float(w & 255u), float((w >> 8) & 255u), float((w >> 16) & 255u)) / 255.0;
-  if (any(sun > 0.0)) sun *= smokeSun(p, params.sun.xyz);
+  if (any(sun > 0.0)) sun *= smokeSun(p, params.sun.xyz, true);
   sun *= 1.0 - float(now) / 255.0;
   const float grey = dot(sun, float3(1.0, 1.0, 1.0)) / 3.0;
   const float tinted = any(abs(sun - grey) > 0.5 / 255.0) ? 1.0 : 0.0;
-  store(c, float4(grey, sky[i] * smokeSky(p), 1.0, tinted), sun);
+  store(c, float4(grey, sky[i] * smokeSky(p, float3(0.0, 1.0, 0.0), 4u, 0u, false, false, true), 1.0, tinted), sun);
 }
 
 // The lights on cell c (its world point p): rgb the brightest that gets
@@ -364,7 +364,7 @@ float4 lampsOn(int3 c, float3 p) {
     const float3 dir = d / max(len, 1e-4);
     float3 t = walk(c, dir, len);
     if (t.x + t.y + t.z <= 0.0) continue;
-    t *= exp(-smokeAlong(p, dir, len * params.world.w).y);
+    t *= exp(-smokeAlong(p, dir, len * params.world.w, true).y);
     rgb = max(rgb, b.rgb * k * t);
     level = max(level, k);
   }
@@ -411,11 +411,11 @@ void smokeMain(uint3 id: SV_DispatchThreadID) {
     const float open = inside ? dot(walk(c, float3(0.0, 1.0, 0.0), params.sun.w), float3(1.0, 1.0, 1.0)) / 3.0 : 1.0;
     // Through the smoke: the sun falls off to nothing at eight cubes, and
     // the glow spreads what gets through (WebBXB gpu/smoke.js).
-    const float transmission = smokeSun(p, params.sun.xyz);
+    const float transmission = smokeSun(p, params.sun.xyz, true);
     const float glow = transmission * (1.0 - transmission) * 0.8;
     direct = sunIn * (transmission - glow);
     scattered = sunIn * glow;
-    iso = float3(open, open, open) * smokeSky(p);
+    iso = float3(open, open, open) * smokeSky(p, float3(0.0, 1.0, 0.0), 8u, 0u, true, true, true);
     // The lights, their irradiance (the w's: smoke.slang).
     if (inside && lamps[0].x > 0.5) lamp = lampsOn(c, p).rgb * lamps[0].y;
   }
@@ -447,8 +447,8 @@ void roomMain(uint3 id: SV_DispatchThreadID) {
   if (maskByteAt(64u * 32u * 64u + uint(l.x + 64 * l.z)) == 0u) return;
   const uint w = sunWalked[at];
   const float3 sun = float3(float(w & 255u), float((w >> 8) & 255u), float((w >> 16) & 255u)) / 255.0 *
-                     smokeSun(cellWorld(c), params.sun.xyz);
-  const float open = sky[at] * smokeSky(cellWorld(c));
+                     smokeSun(cellWorld(c), params.sun.xyz, true);
+  const float open = sky[at] * smokeSky(cellWorld(c), float3(0.0, 1.0, 0.0), 4u, 0u, false, false, true);
   // The lights: walked (lampMain), or with the box light off (Tier B, which
   // doesn't walk them) taken here on the sampled cell.
   float3 lamp;

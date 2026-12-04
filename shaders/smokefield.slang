@@ -27,7 +27,7 @@ struct Params {
 [[vk::binding(3, 1)]] RWStructuredBuffer<float4> smokeLight;
 
 static const uint kSmokeSkyRays = 8;
-static const float kSmokeSkyReach = 32.0;  // metres (texelsun.slang kSkyReach)
+static const float kCubeSkyReach = 32.0;  // metres (texelsun.slang kSkyReach)
 
 // Tier B's lights at p in the cloud: fieldlamp.slang's falloff and shadow,
 // even all round, each through the smoke on the way to its flame as the sun
@@ -41,7 +41,7 @@ float3 smokeLamps(float3 p) {
     const float d = length(to);
     if (d >= b.w || !any(b.rgb > 0.0)) continue;
     const float3 dir = to / max(d, 1e-4);
-    const float through = 1.0 - saturate(smokeAlong(p, dir, max(d - a.w, 0.0)).x / kSunBoxes);
+    const float through = 1.0 - saturate(smokeAlong(p, dir, max(d - a.w, 0.0), true).x / kSunBoxes);
     if (through <= 0.0) continue;
     sum += b.rgb * (fieldLampFalloff(d, b.w) * through * fieldLampShadow(p, dir, a.xyz, a.w));
   }
@@ -67,12 +67,12 @@ void smokeMain(uint3 id: SV_DispatchThreadID) {
   if (shown) {
     const float3 L = params.sun.xyz;
     const float3 sunIn = params.sun.w > 0.0 && L.y > 0.0 ? fieldSun(p, L, L) : float3(0.0, 0.0, 0.0);
-    const float open = fieldSkySeen(p, float3(0.0, 1.0, 0.0), kSmokeSkyRays, kSmokeSkyReach);
-    const float transmission = smokeSun(p, L);
+    const float open = fieldSkySeen(p, float3(0.0, 1.0, 0.0), kSmokeSkyRays, kCubeSkyReach);
+    const float transmission = smokeSun(p, L, true);
     const float glow = transmission * (1.0 - transmission) * 0.8;
     direct = sunIn * (transmission - glow);
     scattered = sunIn * glow;
-    iso = float3(open, open, open) * smokeSky(p);
+    iso = float3(open, open, open) * smokeSky(p, float3(0.0, 1.0, 0.0), 8u, 0u, true, true, true);
   }
   smokeLight[3 * i] = float4(direct, lamp.r);
   smokeLight[3 * i + 1] = float4(scattered, lamp.g);

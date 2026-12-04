@@ -33,7 +33,9 @@
 // over it and its 8 neighbours on its face (found by their keys), those that
 // keep one: no steps between the rays' levels or the cone's. Times the cloud
 // spells' smoke toward the sun (smokecommon.slang smokeSun), every frame: the
-// smoke rolls out, so it's never in the stored shadow.
+// smoke rolls out, so it's never in the stored shadow. Its V likewise times
+// the sky through the smoke over its hemisphere (smokeSky), a mean over the
+// frames kept in the slot's last word (from 19 x slots).
 // The raw shadow is the slot's fourth key word: the top bit set, the epoch it
 // was made in the next 15, the shadow and how much it may blend in
 // the low 16 (rawShadow). The cone's contact hardening stays: a neighbour
@@ -70,6 +72,8 @@
 #include "fieldcommon.slang"
 #include "skycommon.slang"
 #include "smokecommon.slang"
+static const uint kSmokeSkyTexelRays = 8;
+static const float kSmokeSkyEase = 0.2;  // a frame's share of the kept smoke sky: ~70 rays' worth, a few frames behind
 
 [shader("compute")]
 [numthreads(1, 1, 1)]
@@ -434,6 +438,17 @@ void blendMain(uint3 id: SV_DispatchThreadID) {
     groundLit = skySum.w / skySum.z;
     const float len = length(bentSum);
     if (len > 1e-4) bentDir = bentSum / len;
+  }
+  // The sky through the cloud spells' smoke over its hemisphere (smokecommon.slang
+  // smokeSky): a frame's rays, turned each frame, into a mean kept in the slot
+  // (unorm16, and the frame it was kept in: a texel not seen last frame starts again).
+  if (clouds.head.y > 0.5) {
+    const uint sw = 19u * (params.mask + 1u) + slot, kept = table[sw];
+    const float now = smokeSky(c + n * 0.01, n, kSmokeSkyTexelRays, params.frame);
+    const bool going = (kept >> 16) == ((params.frame - 1u) & 0xFFFFu);
+    const float s = going ? lerp(float(kept & 0xFFFFu) / 65535.0, now, kSmokeSkyEase) : now;
+    table[sw] = ((params.frame & 0xFFFFu) << 16) | uint(round(saturate(s) * 65535.0));
+    V *= s;
   }
   const uint d = params.data + slot * 4u;
   if ((params.flags & 28u) != 0u) {  // sky_view: V, the AO or the lit ground, grey

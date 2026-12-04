@@ -100,6 +100,7 @@ VertexOut vsMain(uint vertex: SV_VulkanVertexID, uint instance: SV_VulkanInstanc
   // Tier B: the smoke on the way, every frame (the light above is relit only as the field or sun change).
   if (kFieldSun && clouds.head.y > 0.5 && any(a.xyz > 0.0)) out.sun *= smokeSun(rest, params.sun.xyz);
   out.sky = float4(b.xyz, a.w);
+  if (kFieldSun && clouds.head.y > 0.5) out.sky.a *= smokeSky(rest, float3(0.0, 1.0, 0.0), 4u);  // and the sky through it
   return out;
 }
 
