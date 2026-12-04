@@ -500,10 +500,14 @@ std::vector<std::pair<TreeCell, int>> growLeaves(const TreeSpecies& s, Rng& rng,
   for (const TreeNode& n : nodes.list) {
     if (hidden(n)) cells.push_back(atc(n.at));
   }
+  // A hidden twig's cell can be on the grid's floor (a young tree's root is
+  // thinner than a cell), so its step down leaves the grid: nothing there, as
+  // WebBXB's typed arrays read undefined.
+  auto inGrid = [&](int j) { return j >= 0 && static_cast<size_t>(j) < total; };
   for (const int i : cells) {
     if (!leaf[i]) continue;
     bool touches = false;
-    for (const int d : STEP) touches = touches || wood[i + d] == 1;
+    for (const int d : STEP) touches = touches || (inGrid(i + d) && wood[i + d] == 1);
     if (touches) {
       joined[i] = 1;
       queue.push_back(i);
@@ -514,7 +518,7 @@ std::vector<std::pair<TreeCell, int>> growLeaves(const TreeSpecies& s, Rng& rng,
     queue.pop_back();
     for (const int d : STEP) {
       const int j = i + d;
-      if (leaf[j] && !joined[j]) {
+      if (inGrid(j) && leaf[j] && !joined[j]) {
         joined[j] = 1;
         queue.push_back(j);
       }

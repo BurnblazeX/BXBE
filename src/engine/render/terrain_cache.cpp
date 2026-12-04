@@ -155,7 +155,10 @@ bool TerrainPass::createCachePass() {
   dsl.pBindings = sb;
   if (vkCreateDescriptorSetLayout(dev, &dsl, nullptr, &sunSetLayout_) != VK_SUCCESS) return false;
   const VkPushConstantRange sunPush{VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(SunPush)};
-  pl.pSetLayouts = &sunSetLayout_;
+  // Set 1 the smoke's (smokecommon.slang): the blend takes the clouds' shadow.
+  const VkDescriptorSetLayout sunLayouts[2] = {sunSetLayout_, smokeSetLayout_};
+  pl.setLayoutCount = 2;
+  pl.pSetLayouts = sunLayouts;
   pl.pPushConstantRanges = &sunPush;
   if (vkCreatePipelineLayout(dev, &pl, nullptr, &sunLayout_) != VK_SUCCESS) return false;
   const VkDescriptorPoolSize sizes[] = {{VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 2}, {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 9},
@@ -542,7 +545,8 @@ void TerrainPass::recordCache(VkCommandBuffer cmd, VkExtent2D extent, const void
     sp.flags = (frame_.skyOcclusion ? 1u : 0u) | (fieldChanges_ != skyChanges_ ? 2u : 0u) |
                (frame_.skyView == 1 ? 4u : frame_.skyView == 2 ? 8u : frame_.skyView == 3 ? 16u : 0u);
     skyChanges_ = fieldChanges_;
-    vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, sunLayout_, 0, 1, &sunSet_, 0, nullptr);
+    const VkDescriptorSet sunSets[2] = {sunSet_, smokeSet_};
+    vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, sunLayout_, 0, 2, sunSets, 0, nullptr);
     vkCmdPushConstants(cmd, sunLayout_, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof sp, &sp);
     vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, argsPipeline_);
     vkCmdDispatch(cmd, 1, 1, 1);

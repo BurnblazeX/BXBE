@@ -31,7 +31,9 @@
 //
 // Then the blend (blendMain): each listed texel's shadow is the 1-2-1 tent
 // over it and its 8 neighbours on its face (found by their keys), those that
-// keep one: no steps between the rays' levels or the cone's.
+// keep one: no steps between the rays' levels or the cone's. Times the cloud
+// spells' smoke toward the sun (smokecommon.slang smokeSun), every frame: the
+// smoke rolls out, so it's never in the stored shadow.
 // The raw shadow is the slot's fourth key word: the top bit set, the epoch it
 // was made in the next 15, the shadow and how much it may blend in
 // the low 16 (rawShadow). The cone's contact hardening stays: a neighbour
@@ -67,6 +69,7 @@
 #include "texelparams.slang"
 #include "fieldcommon.slang"
 #include "skycommon.slang"
+#include "smokecommon.slang"
 
 [shader("compute")]
 [numthreads(1, 1, 1)]
@@ -411,7 +414,10 @@ void blendMain(uint3 id: SV_DispatchThreadID) {
     // The shadow, and the glass's tint (sunMain) into the sun's share.
     const uint sd = params.data + slot * 4u;
     const uint tw = table[sd + 3u];
-    table[sd + 3u] = asuint(sum / weight);
+    // The cloud spells' smoke on the way, every frame (it rolls out and drifts; never stored).
+    float vis = sum / weight;
+    if (vis > 0.0 && clouds.head.y > 0.5) vis *= smokeSun(c + n * 0.01, params.sun.xyz);
+    table[sd + 3u] = asuint(vis);
     if ((tw >> 31) != 0u) {
       const uint w1 = table[sd + 1u], w2 = table[sd + 2u];
       const float3 sun = float3(halfValue(w1 >> 16), halfValue(w2 & 0xFFFFu), halfValue(w2 >> 16)) * tintOf(tw);

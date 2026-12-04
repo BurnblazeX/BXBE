@@ -28,6 +28,7 @@ struct Params {
 [[vk::binding(15, 0)]] StructuredBuffer<uint> fieldBricks;
 #include "fieldcommon.slang"
 #include "fieldlamp.slang"
+#include "smokecommon.slang"
 #include "skycommon.slang"
 
 static const float kPi = 3.14159265;
@@ -125,7 +126,7 @@ float4 fsMain(VertexOut in) : SV_Target {
     const float size = kFrame / kPixelsPerMetre, below = (kFrame - params.frame.w) / kPixelsPerMetre;
     const float2 c = float2((float(pixel.x) + 0.5) / kFrame, 1.0 - (float(pixel.y) + 0.5) / kFrame);
     const float3 p = params.card.xyz + right * ((c.x - 0.5) * size) + up * (c.y * size - below);
-    lit.sun = fieldSun(p, params.sun.xyz, params.sun.xyz);
+    lit.sun = fieldSun(p, params.sun.xyz, params.sun.xyz) * smokeSun(p, params.sun.xyz);
   }
   if (kFieldSun && fieldLampList[0].x > 0.5) {
     // Tier B's lights (fieldlamp.slang) at the pixel's centre, wrapped round the card as the sun is.

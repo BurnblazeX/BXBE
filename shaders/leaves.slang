@@ -25,12 +25,14 @@
 // frame ~4. The sun that gets through, T: a share T(1 - T) scattered, lighting
 // every face alike, so a half-lit crown glows; the rest direct, wrapped (a
 // face turned from the sun still takes kSss of it). The sky and the lamps
-// light every face evenly.
+// light every face evenly (Tier B: through the field, the lamps wrapped
+// round the face; leaflight.slang).
 
 #include "scale.slang"
 #include "interiorcommon.slang"
 #include "windcommon.slang"
 #include "skycommon.slang"
+#include "smokecommon.slang"
 
 struct Params {
   float4 row0, row1, row2, row3;  // the view-projection, by row
@@ -95,6 +97,8 @@ VertexOut vsMain(uint vertex: SV_VulkanVertexID, uint instance: SV_VulkanInstanc
   const uint at = index * 8u + k * 2u;
   const float4 a = leafLight[at], b = leafLight[at + 1u];
   out.sun = a.xyz;
+  // Tier B: the smoke on the way, every frame (the light above is relit only as the field or sun change).
+  if (kFieldSun && clouds.head.y > 0.5 && any(a.xyz > 0.0)) out.sun *= smokeSun(rest, params.sun.xyz);
   out.sky = float4(b.xyz, a.w);
   return out;
 }

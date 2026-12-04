@@ -99,6 +99,20 @@ TEST_CASE("our oak's own leaf rules grow a full crown on the same wood") {
   CHECK(again.leaves.size() == t.leaves.size());
 }
 
+// A young tree's root is a hidden twig on the leaf grid's floor; its step down
+// left the grid (Debug's vector check caught it at age 40).
+TEST_CASE("young trees grow at every age") {
+  const TreeSpecies* oak = findTreeSpecies("oak");
+  REQUIRE(oak);
+  for (const int64_t seed : {1, 4, 838729}) {
+    for (int age = 1; age <= 80; ++age) {
+      CAPTURE(seed);
+      CAPTURE(age);
+      CHECK(!growTree(*oak, seed, age).nodes.empty());
+    }
+  }
+}
+
 TEST_CASE("tree names") {
   const auto n = parseTreeName("tree_oak#-838729@500");
   REQUIRE(n);

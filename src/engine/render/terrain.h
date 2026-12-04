@@ -26,7 +26,7 @@
 // cells go up to an atlas slot when they change, the cubes that can be seen to
 // a list. The sun's walks march the smoke (rerun while a cloud rolls out), so
 // the ground and sprites under it are in its shadow; a kernel lights each cube
-// every frame from the box light's walks; the cubes are drawn after the
+// from the box light's walks (Tier B: through the field, smokefield.slang); the cubes are drawn after the
 // sprites (shaders/smoke.slang, smokecommon.slang).
 //
 // Interiors (world/interior.h; terrain_interior.cpp): a mask round the player
@@ -269,6 +269,7 @@ class TerrainPass {
   bool growSmoke(uint32_t cubes);
   void recordSmokeUploads(VkCommandBuffer cmd);
   void recordSmokeLight(VkCommandBuffer cmd, bool full);
+  void recordSmokeField(VkCommandBuffer cmd, bool newList);  // Tier B's (smokefield.slang)
   // terrain_interior.cpp
   bool createLift();
   void destroyLift();
@@ -322,6 +323,11 @@ class TerrainPass {
   VkPipeline skyDrawPipeline_ = VK_NULL_HANDLE;
   VkPipeline skyPipeline_ = VK_NULL_HANDLE, sunPipeline_ = VK_NULL_HANDLE, composePipeline_ = VK_NULL_HANDLE;
   VkPipeline smokeLightPipeline_ = VK_NULL_HANDLE;
+  // Tier B's smoke light (smokefield.slang): what it was lit for.
+  VkPipeline smokeFieldPipeline_ = VK_NULL_HANDLE;
+  bool smokeFieldDue_ = true;
+  uint64_t smokeLitField_ = UINT64_MAX, smokeLampsLit_ = UINT64_MAX;
+  Vec3 smokeLitSun_{};
   VkBuffer sunWalkedBuffer_ = VK_NULL_HANDLE;  // per surface cell: the sun walk, kept for the smoke
   VmaAllocation sunWalkedMemory_ = VK_NULL_HANDLE;
   // The smoke (set 1 of the draws and the walks): the atlas, the clouds'
@@ -374,7 +380,8 @@ class TerrainPass {
   uint64_t fieldLampsRevision_ = UINT64_MAX;
   float fieldLampsStrength_ = -1;
   double fieldLampsAt_ = -1;  // the wall clock at the last update, seconds
-  void recordFieldLamps(VkCommandBuffer cmd);
+  bool recordFieldLamps(VkCommandBuffer cmd);  // true when the list went up
+  uint64_t fieldLampUploads_ = 0;               // counts the uploads: the leaves and smoke relight their lamps on one
   const ShaderLibrary* shaders_ = nullptr;
   const PipelineCache* cache_ = nullptr;
   // The texel cache.
@@ -468,6 +475,8 @@ class TerrainPass {
   uint32_t leafCount_ = 0;
   bool writeLeaves(const std::vector<float>& cubes);
   void recordLeafLight(VkCommandBuffer cmd);
+  void dispatchLeafLight(VkCommandBuffer cmd, uint32_t first, uint32_t n, float mode);
+  uint64_t leafLampsLit_ = UINT64_MAX;  // fieldLampUploads_ the leaves' Tier B lamps were lit for
   // Their light (shaders/leaflight.slang), lit when what it reads changes.
   VkPipeline leafLightPipeline_ = VK_NULL_HANDLE;
   VkPipelineLayout leafLightLayout_ = VK_NULL_HANDLE;

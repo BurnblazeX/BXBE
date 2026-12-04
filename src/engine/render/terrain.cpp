@@ -267,7 +267,7 @@ bool TerrainPass::create(Gpu& gpu) {
       {21, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT | VK_SHADER_STAGE_COMPUTE_BIT, nullptr},  // the sun map
       {22, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_FRAGMENT_BIT | VK_SHADER_STAGE_COMPUTE_BIT, nullptr},  // its numbers
       {23, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},  // the sheets' silhouette distances
-      {24, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr}};  // Tier B's lights
+      {24, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_FRAGMENT_BIT | VK_SHADER_STAGE_COMPUTE_BIT, nullptr}};  // Tier B's lights
   VkDescriptorSetLayoutCreateInfo dsl{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
   dsl.bindingCount = 25;
   dsl.pBindings = drawBindings;
@@ -717,6 +717,26 @@ bool TerrainPass::buildPipeline(const ShaderLibrary& shaders, const PipelineCach
       leafLightPipeline_ = built;
       leafLightLeft_ = leafCount_;
       leafSunOnly_ = false;
+      leafLampsLit_ = UINT64_MAX;
+    }
+  }
+  // Tier B's smoke light (smokefield.slang), on the leaves' layout: the draw's sets.
+  if (fieldSun_) {
+    VkComputePipelineCreateInfo cp{VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO};
+    cp.stage = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO};
+    cp.stage.stage = VK_SHADER_STAGE_COMPUTE_BIT;
+    cp.stage.module = shaders.module("smoke.field");
+    cp.stage.pName = "main";
+    cp.stage.pSpecializationInfo = scaleSpecialization(true);
+    cp.layout = leafLightLayout_;
+    VkPipeline built = VK_NULL_HANDLE;
+    if (vkCreateComputePipelines(dev, cache.handle(), 1, &cp, nullptr, &built) != VK_SUCCESS) {
+      log::error("the smoke.field pipeline didn't build");
+      ok = ok && smokeFieldPipeline_ != VK_NULL_HANDLE;
+    } else {
+      if (smokeFieldPipeline_) vkDestroyPipeline(dev, smokeFieldPipeline_, nullptr);
+      smokeFieldPipeline_ = built;
+      smokeFieldDue_ = true;
     }
   }
   // The box light's walks, and the smoke cubes' light.
@@ -1485,6 +1505,64 @@ void TerrainPass::recordWalks(VkCommandBuffer cmd) {
   }
 }
 
+// Tier B's smoke light (smokefield.slang): all of it when the list or the
+// field changed; a slice a frame while a cloud rolls out or the sun turns;
+// the lamps alone, all of them, when Tier B's lights' list changed.
+void TerrainPass::recordSmokeField(VkCommandBuffer cmd, bool newList) {
+  if (!smokeCount_ || !smokeFieldPipeline_) return;
+  const Vec3& L = frame_.sunDir;
+  const bool turned = L.x * smokeLitSun_.x + L.y * smokeLitSun_.y + L.z * smokeLitSun_.z < std::cos(0.001);
+  const bool full = newList || smokeFieldDue_ || fieldChanges_ != smokeLitField_;
+  const bool part = turned || (smoke_ && smoke_->growing(smokeNow_));
+  if (smokeCursor_ >= smokeCount_) smokeCursor_ = 0;
+  // Last frame's draw has read the light before this writes it.
+  VkBufferMemoryBarrier b{VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER};
+  b.srcQueueFamilyIndex = b.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+  b.buffer = smokeLight_;
+  b.size = VK_WHOLE_SIZE;
+  const auto run = [&](uint32_t first, uint32_t n, float mode) {
+    Push push{};
+    push.sun[0] = static_cast<float>(L.x);
+    push.sun[1] = static_cast<float>(L.y);
+    push.sun[2] = static_cast<float>(L.z);
+    push.sun[3] = static_cast<float>(frame_.sun);
+    push.misc[0] = static_cast<float>(first);
+    push.misc[1] = static_cast<float>(n);
+    push.misc[2] = static_cast<float>(smokeCount_);
+    push.misc[3] = mode;
+    b.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+    b.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
+    vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                         VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 0, nullptr, 1, &b, 0, nullptr);
+    const VkDescriptorSet sets[2] = {drawSet_, smokeSet_};
+    vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, leafLightLayout_, 0, 2, sets, 0, nullptr);
+    vkCmdPushConstants(cmd, leafLightLayout_, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(push), &push);
+    vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, smokeFieldPipeline_);
+    vkCmdDispatch(cmd, (n + 63) / 64, 1, 1);
+  };
+  bool ran = false;
+  if (full || part) {
+    const uint32_t n = full ? smokeCount_ : slice(smokeCount_);
+    run(full ? 0 : smokeCursor_, n, 0.0f);
+    smokeCursor_ = full ? 0 : (smokeCursor_ + n) % smokeCount_;
+    if (full) smokeLampsLit_ = fieldLampUploads_;
+    smokeFieldDue_ = false;
+    smokeLitField_ = fieldChanges_;
+    if (turned) smokeLitSun_ = L;
+    ran = true;
+  }
+  if (smokeLampsLit_ != fieldLampUploads_) {
+    smokeLampsLit_ = fieldLampUploads_;
+    run(0, smokeCount_, 2.0f);
+    ran = true;
+  }
+  if (!ran) return;
+  b.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+  b.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+  vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_VERTEX_SHADER_BIT, 0, 0, nullptr, 1, &b,
+                       0, nullptr);
+}
+
 uint32_t TerrainPass::slice(uint32_t total) const {
   const double share = std::clamp(sliceShare_, 0.0, 1.0);
   return std::clamp<uint32_t>(static_cast<uint32_t>(std::ceil(total * share)), std::min(total, kWalkGroup), total);
@@ -1525,6 +1603,16 @@ void TerrainPass::recordLeafLight(VkCommandBuffer cmd) {
   constexpr uint32_t kLeafSlice = 2048;  // faces
   if (!leafLightPipeline_ || !leafCount_ || !leafLightLeft_) return;
   const uint32_t n = leafLightFull_ ? leafLightLeft_ : std::min(leafLightLeft_, kLeafSlice);
+  const uint32_t first = leafLightCursor_;
+  leafLightCursor_ = (leafLightCursor_ + n) % leafCount_;
+  leafFacesLit_ += n;
+  leafLightLeft_ -= n;
+  if (!leafLightLeft_) leafLightFull_ = false;
+  dispatchLeafLight(cmd, first, n, leafSunOnly_ ? 1.0f : 0.0f);
+}
+
+// The leaves' kernel over n faces from `first`; mode 0 all, 1 the sun alone, 2 Tier B's lamps alone.
+void TerrainPass::dispatchLeafLight(VkCommandBuffer cmd, uint32_t first, uint32_t n, float mode) {
   Push push{};
   push.light[2] = frame_.boxLight && light_ ? 1.0f : 0.0f;
   push.debug[0] = static_cast<float>(skip_);
@@ -1532,14 +1620,10 @@ void TerrainPass::recordLeafLight(VkCommandBuffer cmd) {
   push.sun[1] = static_cast<float>(frame_.sunDir.y);
   push.sun[2] = static_cast<float>(frame_.sunDir.z);
   push.sun[3] = static_cast<float>(frame_.sun);
-  push.misc[0] = static_cast<float>(leafLightCursor_);
+  push.misc[0] = static_cast<float>(first);
   push.misc[1] = static_cast<float>(n);
   push.misc[2] = static_cast<float>(leafCount_);
-  push.misc[3] = leafSunOnly_ ? 1.0f : 0.0f;
-  leafLightCursor_ = (leafLightCursor_ + n) % leafCount_;
-  leafFacesLit_ += n;
-  leafLightLeft_ -= n;
-  if (!leafLightLeft_) leafLightFull_ = false;
+  push.misc[3] = mode;
   // The walks' writes before the reads; last frame's draw before the writes.
   VkMemoryBarrier m{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
   m.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
@@ -1615,6 +1699,7 @@ bool TerrainPass::writeLeaves(const std::vector<float>& cubes) {
   leafCount_ = count;
   leafLightCursor_ = 0;
   leafLightLeft_ = count;
+  leafLampsLit_ = UINT64_MAX;
   leafSunOnly_ = false;
   leafLightFull_ = true;
   const VkDescriptorBufferInfo info{leafBuffer_, 0, VK_WHOLE_SIZE};
@@ -1856,8 +1941,8 @@ bool TerrainPass::makeLampImage(bool full) {
 // The lights (shaders/boxlight.slang lampMain): their list up when they or
 // their strength change; walked when they or the world do, or the smoke is
 // cast or cleared, and a slice a frame (a tick's worth) while it rolls out.
-void TerrainPass::recordFieldLamps(VkCommandBuffer cmd) {
-  if (!fieldLampsBuffer_) return;
+bool TerrainPass::recordFieldLamps(VkCommandBuffer cmd) {
+  if (!fieldLampsBuffer_) return false;
   const double now = std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
   const bool first = fieldLampsAt_ < 0;
   const double step = first ? 1.0 : std::min(now - fieldLampsAt_, 0.1) / kFieldLampFade;
@@ -1867,7 +1952,7 @@ void TerrainPass::recordFieldLamps(VkCommandBuffer cmd) {
   const bool easing = std::any_of(fieldLamps_.begin(), fieldLamps_.end(), [](const FieldLamp& f) { return f.weight < 1; });
   if (!first && revision == fieldLampsRevision_ && strength == fieldLampsStrength_ && !easing &&
       fieldChanges_ == fieldLampsChanges_) {
-    return;
+    return false;
   }
   // Those that give the player (else the camera) most: their brightness over (1 + (d / reach)^2).
   std::vector<std::pair<double, FieldLamp>> now_;
@@ -1967,6 +2052,8 @@ void TerrainPass::recordFieldLamps(VkCommandBuffer cmd) {
   vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT,
                        VK_PIPELINE_STAGE_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
                        0, 0, nullptr, 1, &b, 0, nullptr);
+  ++fieldLampUploads_;
+  return true;
 }
 
 bool TerrainPass::recordLamps(VkCommandBuffer cmd) {
@@ -2173,6 +2260,8 @@ void TerrainPass::record(VkCommandBuffer cmd, VkExtent2D extent) {
   // The lights first: the cubes' light reads their list.
   const bool lampsChanged = recordLamps(cmd);
   if (lampsChanged) relight = fullLight = true;
+  // Tier B's lights' list, before the leaves' and the smoke's light read it.
+  recordFieldLamps(cmd);
   // The leaves' light, when what it reads changed: all of it when the
   // lights did, else (the sun rolling round) a slice a frame.
   const uint32_t leafSkip = skip_ & 4u;
@@ -2200,8 +2289,17 @@ void TerrainPass::record(VkCommandBuffer cmd, VkExtent2D extent) {
     leafLitSkip_ = leafSkip;
   }
   recordLeafLight(cmd);
-  // The cubes' light changes only with the walks, the list, the lights, or a cloud rolling out.
-  if (relight) recordSmokeLight(cmd, fullLight);
+  // Tier B's lights on the leaves, all of them whenever the list changes.
+  if (fieldSun_ && leafLampsLit_ != fieldLampUploads_ && leafCount_) {
+    leafLampsLit_ = fieldLampUploads_;
+    dispatchLeafLight(cmd, 0, leafCount_, 2.0f);
+  }
+  if (fieldSun_) {
+    recordSmokeField(cmd, newList);
+  } else if (relight) {
+    // The cubes' light changes only with the walks, the list, the lights, or a cloud rolling out.
+    recordSmokeLight(cmd, fullLight);
+  }
   recordRoom(cmd);
   // The wind and the player, for the leaves and the smoke (windcommon.slang's head).
   {
@@ -2250,7 +2348,6 @@ void TerrainPass::record(VkCommandBuffer cmd, VkExtent2D extent) {
                          VK_PIPELINE_STAGE_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, 0, 0, nullptr, 1, &b,
                          0, nullptr);
   }
-  recordFieldLamps(cmd);
   // This frame's shadow cards, after the last frames' reads of them.
   {
     const size_t count = std::min<size_t>(frame_.sprites.size(), kMaxSpriteCards);
@@ -2666,7 +2763,7 @@ void TerrainPass::destroy() {
   for (VkPipeline* p : {&pipeline_, &opaquePipeline_, &blendPipeline_, &spritePipeline_, &markerPipeline_, &outlinePipeline_, &pathPipeline_, &smokePipeline_, &skyPipeline_,
                         &sunPipeline_, &composePipeline_, &smokeLightPipeline_, &roomPipeline_, &roomEasePipeline_,
                         &lampPipeline_, &cardPipeline_, &modelPipeline_, &modelBlendPipeline_, &leafPipeline_, &leafLightPipeline_,
-                        &keyPipeline_, &keyCutPipeline_, &keyModelPipeline_, &shadePipeline_, &shadeModelPipeline_, &readPipeline_}) {
+                        &smokeFieldPipeline_, &keyPipeline_, &keyCutPipeline_, &keyModelPipeline_, &shadePipeline_, &shadeModelPipeline_, &readPipeline_}) {
     if (*p) vkDestroyPipeline(dev, *p, nullptr);
     *p = VK_NULL_HANDLE;
   }

@@ -392,14 +392,6 @@ void lampMain(uint3 id: SV_DispatchThreadID) {
   }
 }
 
-// Whether smoke cube i is seen now (smoke.slang has the same test).
-bool cubeShown(int i) {
-  const float4 a = smokeCubes[3 * i], e = smokeCubes[3 * i + 1], s = smokeCubes[3 * i + 2];
-  const int k = int(a.w);
-  const float since = clouds.head.x - clouds.slot[k].lo.w;
-  return since < e.y * clouds.slot[k].hi.w + kGrowIn + kEnclosedDelay || clouds.head.x < s.x;
-}
-
 [shader("compute")]
 [numthreads(64, 1, 1)]
 void smokeMain(uint3 id: SV_DispatchThreadID) {

@@ -71,6 +71,14 @@ float2 smokeAlong(float3 p, float3 dir, float reach) {
   return sum;
 }
 
+// Whether cube i (of smokeCubes) is drawn now: rolling out, or open to air.
+bool cubeShown(int i) {
+  const float4 a = smokeCubes[3 * i], e = smokeCubes[3 * i + 1], s = smokeCubes[3 * i + 2];
+  const int k = int(a.w);
+  const float since = clouds.head.x - clouds.slot[k].lo.w;
+  return since < e.y * clouds.slot[k].hi.w + kGrowIn + kEnclosedDelay || clouds.head.x < s.x;
+}
+
 // The sun through the smoke from p: falling off linearly to nothing at kSunBoxes cubes.
 float smokeSun(float3 p, float3 sunDir) { return 1.0 - saturate(smokeAlong(p, sunDir, 1e4).x / kSunBoxes); }
 // The sky through the smoke over p.

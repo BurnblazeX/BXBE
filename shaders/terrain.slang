@@ -70,6 +70,7 @@ static const float kAmbientDiffuse = 0.95;   // of three's ambient, what reaches
 [[vk::binding(15, 0)]] StructuredBuffer<uint> fieldBricks;
 #include "fieldcommon.slang"
 #include "texelcache.slang"
+#include "smokecommon.slang"
 #define FIELD_LAMP_CARDS
 #include "fieldlamp.slang"
 #include "skycommon.slang"
@@ -228,7 +229,7 @@ float4 shade(VertexOut in) {
     sun = float3(0.0, 0.0, 0.0);
     if (nl > 0.0 && params.sun.w > 0.0 && params.sun.y > 0.0) {
       const float3 at = texelCentre(in.world, n);
-      float3 v = gDeferSun ? float3(1.0, 1.0, 1.0) : fieldSun(at, n, params.sun.xyz);  // deferred: texelsun.slang marches it
+      float3 v = gDeferSun ? float3(1.0, 1.0, 1.0) : fieldSun(at, n, params.sun.xyz) * smokeSun(at, params.sun.xyz);  // deferred: texelsun.slang marches it
       if (any(v > 0.0) && cards[0].x > 0.5 && (skip & kSkipSpriteShadow) == 0) v *= sunCards(at, asfloat(fieldTiles[9]), asfloat(fieldTiles[11]) * asfloat(fieldTiles[3]));
       sun = v * skyLight(params.sun.w * nl);
     }

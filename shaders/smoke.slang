@@ -9,7 +9,8 @@
 // the ones open to air (enclosed share 1e9), and one a newcomer covers until
 // the newcomer has grown over it.
 //
-// Its light is the box light kernel's (boxlight.slang smokeMain): the sun
+// Its light is the box light kernel's (boxlight.slang smokeMain; Tier B's
+// through the field, smokefield.slang): the sun
 // direct, taking the face's N.L; the sun scattered in the smoke, which shows
 // a soft value noise on the texel grid drifting through the cloud; and the
 // sky, lighting it evenly. The colour is the spell's. Each cube has a sliver

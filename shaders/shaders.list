@@ -24,6 +24,7 @@ boxlight.sun boxlight.slang  sunMain compute
 boxlight.compose boxlight.slang composeMain compute
 boxlight.card boxlight.slang    cardMain compute
 boxlight.smoke boxlight.slang smokeMain compute
+smoke.field  smokefield.slang smokeMain compute
 boxlight.room boxlight.slang roomMain compute
 boxlight.roomease boxlight.slang roomEase compute
 boxlight.lamp boxlight.slang lampMain compute
