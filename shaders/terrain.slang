@@ -70,8 +70,11 @@ static const float kAmbientDiffuse = 0.95;   // of three's ambient, what reaches
 [[vk::binding(15, 0)]] StructuredBuffer<uint> fieldBricks;
 #include "fieldcommon.slang"
 #include "texelcache.slang"
+#define GI_READ
+#include "gicommon.slang"
 #include "smokecommon.slang"
 #define FIELD_LAMP_CARDS
+#define FIELD_LAMP_SMOKE
 #include "fieldlamp.slang"
 #include "skycommon.slang"
 
@@ -224,6 +227,12 @@ float4 shade(VertexOut in) {
   if ((uint(params.light.z) & 1u) != 0 && (skip & kSkipBoxLight) == 0) lit = boxLitAt(texelCentre(in.world, n), n, (skip & kSkipTint) == 0, (skip & kSkipEdges) == 0);
   if (kFieldSun && !gDeferSun && clouds.head.y > 0.5) lit.sky *= smokeSky(texelCentre(in.world, n), n);  // uncached Tier B: the smoke over it
   float3 ambient = skyIrradiance(n) * (ao * kAmbientDiffuse * lerp(params.light.y, 1.0, lit.sky));
+  // GI's bounce for a texel the cache has no slot for (misc.w its gain, 0 with no GI): the entries round it, read.
+  float3 gE;
+  float gAO;
+  if (kFieldSun && !gDeferSun && params.misc.w > 0.0 && giBounceAt(texelCentre(in.world, n), n, gE, gAO)) {
+    ambient += gE * (ao * kAmbientDiffuse * params.misc.w);
+  }
   float3 sun = skyLight(params.sun.w) * lit.sun * max(dot(n, params.sun.xyz), 0.0);
   if (kFieldSun) {
     const float nl = max(dot(n, params.sun.xyz), 0.0);
@@ -335,12 +344,11 @@ void fsShade(VertexOut in) {
   v.ab = abAtCentre;
   gDeferSun = true;
   const float outside = outsideShade(c, params.debug.yzw, params.light.w);
-  const float3 base = shade(v).rgb * outside;
+  const float3 base = shade(v).rgb;
   const float3 n = normalize(float3(snorm8(in.packed), snorm8(in.packed >> 8), snorm8(in.packed >> 16)));
   float3 at, as;
-  skyAerialParts(c, at, as);  // the read adds the parts: the aerial goes on both
-  texelStore(slot, base * at + as, gSunPart * outside * at, gSkyPart * outside * at, gLampPart * outside * at, gLampCards,
-             texelCentre(c, n), n, faceCode(n));
+  skyAerialParts(c, at, as);  // the view's parts: the read puts them on the texel's light
+  texelStore(slot, base, gSunPart, gSkyPart, gLampPart, gLampCards, texelCentre(c, n), n, faceCode(n), at * outside, as);
 }
 
 // Opaque art: no discard, so the GPU can drop hidden fragments early (a

@@ -27,6 +27,8 @@ float halfValue(uint h) {
   return e == 0u ? 0.0 : asfloat(((h & 0x8000u) << 16) | ((e + 112u) << 23) | ((h & 1023u) << 13));
 }
 
+float3 rgbValue(uint w) { return float3(halfValue((w & 2047u) << 4), halfValue(((w >> 11) & 2047u) << 4), halfValue((w >> 22) << 5)); }
+
 struct VertexOut {
   float4 position : SV_Position;
 };
@@ -47,5 +49,7 @@ float4 fsMain(VertexOut in) : SV_Target {
   const uint w0 = texelTable[d], w1 = texelTable[d + 1u], w2 = texelTable[d + 2u];
   const float3 base = float3(halfValue(w0 & 0xFFFFu), halfValue(w0 >> 16), halfValue(w1 & 0xFFFFu));
   const float3 sun = float3(halfValue(w1 >> 16), halfValue(w2 & 0xFFFFu), halfValue(w2 >> 16));
-  return float4(base + sun * asfloat(texelTable[d + 3u]), 1.0);
+  // The view's parts on the texel's light (texelcache.slang).
+  const uint v = uint(params.misc.z) / 4u * 21u + slot * 2u;
+  return float4(rgbValue(texelTable[v]) * (base + sun * asfloat(texelTable[d + 3u])) + rgbValue(texelTable[v + 1u]), 1.0);
 }

@@ -7,14 +7,20 @@
 // lights (fieldlamp.slang), even all round (no N.L: a cube is a lump of
 // smoke). Through the smoke as Tier C: the sun falls off to nothing at
 // kSunBoxes cubes and the glow spreads what gets through, each light the
-// same toward its flame; the sky by the smoke over it. Writes the same smokeLight words: (direct, lamp r),
-// (scattered, lamp g), (sky, lamp b). misc.w 2: the lamps alone, the rest kept.
+// same toward its flame; the sky by the smoke over it; GI's bounce (gicommon.slang
+// giHitEntry: kSmokeBounceRays rays all round, each through the smoke to what
+// it hit, gained). Writes the same smokeLight words: (direct, lamp r),
+// (scattered, lamp g), (sky, lamp b), (bounce, -). misc.w 2: the lamps alone,
+// 3: the bounce alone (a slice a frame while GI runs), the rest kept.
 
 #include "smokecommon.slang"
 [[vk::binding(14, 0)]] StructuredBuffer<uint> fieldTiles;
 [[vk::binding(15, 0)]] StructuredBuffer<uint> fieldBricks;
 #include "fieldcommon.slang"
 #include "fieldlamp.slang"
+#include "texelkey.slang"
+#define GI_READ
+#include "gicommon.slang"
 
 struct Params {
   float4 row0, row1, row2, row3;
@@ -27,6 +33,30 @@ struct Params {
 [[vk::binding(3, 1)]] RWStructuredBuffer<float4> smokeLight;
 
 static const uint kSmokeSkyRays = 8;
+static const uint kSmokeBounceRays = 12;
+static const float kSmokeBounceReach = 16.0;  // metres
+
+// GI's bounce on a cube at p, even all round (gicommon.slang giBounceAround,
+// each ray through the smoke to what it hit as a light's is), gained; 0
+// without GI.
+float3 smokeBounce(float3 p) {
+  if (!kFieldSun || giGain() <= 0.0) return float3(0.0, 0.0, 0.0);
+  const float3 o = fieldLocal(p);
+  const int3 tiles = fieldTileCount();
+  if (any(o < 0.0) || any(o >= float3(tiles * kFieldVoxels))) return float3(0.0, 0.0, 0.0);
+  const int steps = (tiles.x + tiles.y + tiles.z) * kFieldVoxels;
+  const float voxel = asfloat(fieldTiles[3]);
+  float3 sum = float3(0.0, 0.0, 0.0);
+  for (uint i = 0u; i < kSmokeBounceRays; ++i) {
+    const float z = 1.0 - 2.0 * (float(i) + 0.5) / float(kSmokeBounceRays);
+    const float r = sqrt(max(1.0 - z * z, 0.0)), phi = float(i) * 2.3999632;
+    const float3 d = float3(r * cos(phi), z, r * sin(phi));
+    const FieldHit h = fieldMarch(o, d, kSmokeBounceReach / voxel, steps, tiles, 0.0);
+    float3 L;
+    if (giHitEntry(o, d, h, L)) sum += L * (1.0 - saturate(smokeAlong(p, d, h.t * voxel).x / kSunBoxes));
+  }
+  return sum * (kGiPi / float(kSmokeBounceRays) * giGain());
+}
 static const float kCubeSkyReach = 32.0;  // metres (texelsun.slang kSkyReach)
 
 // Tier B's lights at p in the cloud: fieldlamp.slang's falloff and shadow,
@@ -55,12 +85,16 @@ void smokeMain(uint3 id: SV_DispatchThreadID) {
   const int i = int((uint(params.misc.x) + id.x) % uint(params.misc.z));
   const bool shown = cubeShown(i);
   const float3 p = smokeCubes[3 * i].xyz;
+  if (params.misc.w > 2.5) {
+    smokeLight[4 * i + 3] = float4(shown ? smokeBounce(p) : float3(0.0, 0.0, 0.0), 0.0);
+    return;
+  }
   float3 lamp = float3(0.0, 0.0, 0.0);
   if (shown && fieldLampList[0].x > 0.5) lamp = smokeLamps(p);
   if (params.misc.w > 1.5) {
-    smokeLight[3 * i].w = lamp.r;
-    smokeLight[3 * i + 1].w = lamp.g;
-    smokeLight[3 * i + 2].w = lamp.b;
+    smokeLight[4 * i].w = lamp.r;
+    smokeLight[4 * i + 1].w = lamp.g;
+    smokeLight[4 * i + 2].w = lamp.b;
     return;
   }
   float3 direct = float3(0.0, 0.0, 0.0), scattered = direct, iso = direct;
@@ -74,7 +108,8 @@ void smokeMain(uint3 id: SV_DispatchThreadID) {
     scattered = sunIn * glow;
     iso = float3(open, open, open) * smokeSky(p, float3(0.0, 1.0, 0.0), 8u, 0u, true, true, true);
   }
-  smokeLight[3 * i] = float4(direct, lamp.r);
-  smokeLight[3 * i + 1] = float4(scattered, lamp.g);
-  smokeLight[3 * i + 2] = float4(iso, lamp.b);
+  smokeLight[4 * i] = float4(direct, lamp.r);
+  smokeLight[4 * i + 1] = float4(scattered, lamp.g);
+  smokeLight[4 * i + 2] = float4(iso, lamp.b);
+  smokeLight[4 * i + 3] = float4(shown ? smokeBounce(p) : float3(0.0, 0.0, 0.0), 0.0);
 }

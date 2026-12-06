@@ -71,6 +71,9 @@ struct ModelBox {
   // 0: solid cubes. Above 0, a medium (a tree's leaf cell): what it lets
   // through along a box light cell, any way (render/boxlight.h addModelCells).
   double medium = 0;
+  // A solid cube's model's mean albedo, a leaf cell's its species' leaves' (linear RGB8 | render/field.h
+  // kKnownAlbedo; 0 none): GI's surface cache.
+  uint32_t albedo = 0;
 };
 // What a leaf cell lets through a quarter-metre box light cell: 0.7 through
 // its half metre (WebBXB's leaf strength, 0.36 optical depth a box).

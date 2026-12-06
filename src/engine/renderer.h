@@ -72,6 +72,12 @@ class Renderer {
   // Tier B's far sun shadow (render/terrain_sunmap.cpp): side -1 off, 0 hard, else 4, 6, 8.
   void setSunMap(int side) { terrain_.setSunMap(side); }
   void setTexelSlices(int sun, int sky) { terrain_.setTexelSlices(sun, sky); }
+  // Tier B's GI (the `gi` module): a gain a bounce, its entries lit a frame in
+  // so many, the debug view (0 off, 1 the bounce, 2 the entries' light).
+  void setGI(double strength, double floor, int slices, int view) {
+    giStrength_ = strength, giFloor_ = floor, giSlices_ = slices, giView_ = view;
+  }
+  std::string giSummary() const { return terrain_.giSummary(); }
   std::string sunMapSummary() const { return terrain_.sunMapSummary(); }
   // Tone mapping (Tier B and up, the `tonemap` module): AgX's look; the
   // exposure, fixed or (the `autoexposure` module) metered and eased.
@@ -79,10 +85,18 @@ class Renderer {
     double fixed = 0;                 // EV, when auto exposure is off
     double bias = -0.5, minEV = -2, maxEV = 5;
     double brighten = 1.5, darken = 0.5;  // seconds into the dark, into the light
+    double low = 0.1, high = 0.9;         // the histogram's share metered: the darkest and brightest tails left out
+    // Partial adaptation: past anchor (EV, about daylight's), a darker scene
+    // gets only adapt of the rest, so a dark room stays dark and its sunlit
+    // patch keeps its colour. A brighter one adapts all the way.
+    double anchor = 1.0, adapt = 0.4;
+    double step = 0;                      // seconds a frame for the ease (headless: a tick), 0 the wall clock
   };
   void setAgX(double power, double saturation) { agxPower_ = power, agxSaturation_ = saturation; }
   void setExposure(const Exposure& e) { exposure_ = e; }
   double exposureEV() const { return exposureEV_; }
+  // `ae`: whether it's metering, the exposure now, its target and the metered mean (log2).
+  std::string exposureSummary() const;
   std::string fieldSummary() const { return field_.summary(); }
   std::string fieldProbe(double px, double py) const { return field_.probe(px, py, graph_.extent()); }
   const Field* field() const { return field_.field(); }
@@ -129,8 +143,11 @@ class Renderer {
   TerrainPass terrain_;
   FieldPass field_;
   double agxPower_ = 1.1, agxSaturation_ = 1.05;
+  double giStrength_ = 1;
+  double giFloor_ = 0.05;
+  int giSlices_ = 2, giView_ = 0;
   Exposure exposure_;
-  double exposureEV_ = 0, exposureTarget_ = 0;
+  double exposureEV_ = 0, exposureTarget_ = 0, meteredLog2_ = 0;
   bool metered_ = false;
   uint64_t exposureAt_ = 0;
   std::vector<bool> meterPending_;

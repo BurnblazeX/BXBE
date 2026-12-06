@@ -10,6 +10,7 @@
 #include <utility>
 
 #include "engine/gpu.h"
+#include "engine/hitch.h"
 #include "engine/log.h"
 #include "engine/pipecache.h"
 #include "engine/render/scale_spec.h"
@@ -71,10 +72,7 @@ void FieldPass::destroy() {
   if (!gpu_) return;
   waitEdit();
   edit_.reset();
-  if (job_) {
-    job_->result.wait();
-    job_.reset();
-  }
+  dropJob();
   VkDevice dev = gpu_->device;
   vkDeviceWaitIdle(dev);
   freeBuffers();
@@ -135,9 +133,10 @@ static std::shared_ptr<World> copyChunks(const World& world, int x0, int x1, int
 }
 
 // A whole build, off the main thread on a copy of the window's chunks (the
-// distance band takes most of a second on a big zone). Until it lands the
-// old field stays (a moved window), or there's none (a load: the box light's
-// sun stands in). Edits made meanwhile are applied to it after, from the log.
+// distance band takes most of a second on a big zone), and its buffers made
+// and filled there (a 100 MB copy held the frame up 20 ms as it landed).
+// Until it lands the old field stays (a moved window), or there's none (a
+// load: the box light's sun stands in). Edits made meanwhile are applied to it after, from the log.
 void FieldPass::rebuild(const std::array<int, 2>* centre) {
   std::array<int, 2> keep{};
   if (!centre && built_ && builtWorld_ == world_ && world_->loads() == loads_ && field_.region.clipped) {
@@ -149,6 +148,7 @@ void FieldPass::rebuild(const std::array<int, 2>* centre) {
     focus = {static_cast<int>(std::lround(focus_->x / kBlockMetres)), static_cast<int>(std::lround(focus_->z / kBlockMetres))};
     centre = &focus;
   }
+  HITCH_SCOPE("field: rebuild (copy chunks)");
   const BoxRegion region = boxLightRegion(*world_, fieldLayout().voxels, centre);
   auto copy = copyChunks(*world_, region.lo[0] - 1, region.lo[0] + region.size[0], region.lo[2] - 1, region.lo[2] + region.size[2]);
   Job job;
@@ -158,8 +158,45 @@ void FieldPass::rebuild(const std::array<int, 2>* centre) {
   job.boxes = boxes_;
   job.models = modelRevision_;
   job.art = artGeneration_;
-  job.result = std::async(std::launch::async,
-                          [copy, boxes = boxes_, region, art = art_] { return buildField(*copy, boxes, region, art); });
+  // The spare given to the thread (no frame reads it); none, and none in use: a load.
+  const bool load = !tiles_.buffer;
+  Buffer spareTiles = std::exchange(spareTiles_, Buffer{}), spareBricks = std::exchange(spareBricks_, Buffer{});
+  job.result = std::async(std::launch::async, [copy, boxes = boxes_, region, art = art_, allocator = gpu_->allocator, load,
+                                               spareTiles, spareBricks]() mutable {
+    Built b{buildField(*copy, boxes, region, art), {}, {}, {}, {}};
+    const VkDeviceSize tb = tileBytes(b.field), bb = brickBytes(b.field);
+    const auto drop = [&](Buffer& x) {
+      if (x.buffer) vmaDestroyBuffer(allocator, x.buffer, x.memory);
+      x = Buffer{};
+    };
+    // The spare if it has the room, else new ones.
+    const auto take = [&](Buffer& spare, VkDeviceSize bytes, Buffer& to) {
+      if (spare.buffer && spare.size >= bytes) {
+        to = std::exchange(spare, Buffer{});
+        return true;
+      }
+      drop(spare);
+      return makeMapped(allocator, bytes, to);
+    };
+    const bool made = take(spareTiles, tb, b.tiles) && take(spareBricks, bb, b.bricks);
+    drop(spareTiles), drop(spareBricks);
+    if (made) {
+      HITCH_SCOPE("field thread: fill");
+      fill(allocator, b.field, b.tiles, b.bricks);
+    } else {  // uploaded on the main thread as it lands, into the old buffers if they fit
+      drop(b.tiles), drop(b.bricks);
+    }
+    // A load (behind its loading screen): the first spare made and its pages touched.
+    if (made && load) {
+      if (makeMapped(allocator, tb, b.spareTiles) && makeMapped(allocator, bb, b.spareBricks)) {
+        std::memset(b.spareTiles.mapped, 0, b.spareTiles.size);
+        std::memset(b.spareBricks.mapped, 0, b.spareBricks.size);
+      } else {
+        drop(b.spareTiles), drop(b.spareBricks);
+      }
+    }
+    return b;
+  });
   job_ = std::move(job);
   ++rebuilds_;
 }
@@ -191,10 +228,12 @@ void FieldPass::update() {
   }
   // A whole build landed: the field it was of, brought up to date below.
   if (job_ && job_->result.wait_for(std::chrono::seconds(0)) == std::future_status::ready) {
+    HITCH_SCOPE("field: build landed");
     Job job = std::move(*job_);
     job_.reset();
+    Built b = job.result.get();
     if (job.world == world_ && job.loads == world_->loads()) {
-      field_ = job.result.get();
+      field_ = std::move(b.field);
       fieldBoxes_ = std::move(job.boxes);
       fieldModels_ = job.models;
       fieldArt_ = job.art;
@@ -203,13 +242,35 @@ void FieldPass::update() {
       revision_ = job.revision;
       built_ = dirty_ = true;
       editsSince_.whole = true;
+      if (b.tiles.buffer) {
+        // Its buffers swapped in, the old ones the next spare (once no frame in flight reads them).
+        vkDeviceWaitIdle(gpu_->device);
+        for (Buffer* x : {&spareTiles_, &spareBricks_}) {
+          if (x->buffer) vmaDestroyBuffer(gpu_->allocator, x->buffer, x->memory);
+          *x = Buffer{};
+        }
+        spareTiles_ = std::exchange(tiles_, b.tiles), spareBricks_ = std::exchange(bricks_, b.bricks);
+        if (!spareTiles_.buffer || !spareBricks_.buffer) {
+          for (Buffer* x : {&spareTiles_, &spareBricks_}) {
+            if (x->buffer) vmaDestroyBuffer(gpu_->allocator, x->buffer, x->memory);
+          }
+          spareTiles_ = std::exchange(b.spareTiles, Buffer{}), spareBricks_ = std::exchange(b.spareBricks, Buffer{});
+        }
+        b.tiles = b.bricks = Buffer{};
+        writeHeader();
+        writeBuffers();
+        ++changes_;
+        dirty_ = false;
+      }
+    }
+    for (Buffer* x : {&b.tiles, &b.bricks, &b.spareTiles, &b.spareBricks}) {
+      if (x->buffer) vmaDestroyBuffer(gpu_->allocator, x->buffer, x->memory);
     }
   }
   const bool stale = !built_ || builtWorld_ != world_ || world_->loads() != loads_;
   if (stale) {
     if (!job_ || job_->world != world_ || job_->loads != world_->loads()) {
-      if (job_) job_->result.wait();  // its world may be going away
-      job_.reset();
+      dropJob();  // its world may be going away
       if (built_) release();
       rebuild(nullptr);
       // A zone loading: behind its loading screen, so waited for.
@@ -283,10 +344,7 @@ void FieldPass::release() {
   edit_.reset();
   editWhole_ = false;
   editsSince_.whole = true;
-  if (job_) {
-    job_->result.wait();
-    job_.reset();
-  }
+  dropJob();
   if (!built_ && !tiles_.buffer) return;
   if (gpu_) vkDeviceWaitIdle(gpu_->device);
   freeBuffers();
@@ -299,41 +357,64 @@ void FieldPass::release() {
 }
 
 void FieldPass::freeBuffers() {
-  for (Buffer* b : {&tiles_, &bricks_}) {
+  for (Buffer* b : {&tiles_, &bricks_, &spareTiles_, &spareBricks_}) {
     if (b->buffer) vmaDestroyBuffer(gpu_->allocator, b->buffer, b->memory);
     *b = Buffer{};
   }
 }
 
+void FieldPass::dropJob() {
+  if (!job_) return;
+  Built b = job_->result.get();
+  for (Buffer* x : {&b.tiles, &b.bricks, &b.spareTiles, &b.spareBricks}) {
+    if (x->buffer) vmaDestroyBuffer(gpu_->allocator, x->buffer, x->memory);
+  }
+  job_.reset();
+}
+
+VkDeviceSize FieldPass::tileBytes(const Field& f) {
+  return (kHeaderWords + f.tiles.size() + f.tops.size() + f.groupTops.size()) * sizeof(uint32_t);
+}
+
+VkDeviceSize FieldPass::brickBytes(const Field& f) {
+  return std::max<VkDeviceSize>(64, (f.bricks.size() + f.dists.size() + f.glass.size() + f.albedos.size()) * sizeof(uint32_t));
+}
+
+bool FieldPass::makeMapped(VmaAllocator allocator, VkDeviceSize bytes, Buffer& b) {
+  // Room to grow by edits without making it again.
+  const VkDeviceSize size = bytes + bytes / 4;
+  VkBufferCreateInfo bi{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
+  bi.size = size;
+  bi.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
+  VmaAllocationCreateInfo ai{};
+  ai.usage = VMA_MEMORY_USAGE_AUTO;
+  ai.flags = VMA_ALLOCATION_CREATE_HOST_ACCESS_SEQUENTIAL_WRITE_BIT | VMA_ALLOCATION_CREATE_MAPPED_BIT;
+  VmaAllocationInfo info{};
+  if (vmaCreateBuffer(allocator, &bi, &ai, &b.buffer, &b.memory, &info) != VK_SUCCESS) {
+    log::error("field: no memory for {} bytes", size);
+    b = Buffer{};
+    return false;
+  }
+  b.mapped = info.pMappedData;
+  b.size = size;
+  return true;
+}
+
 bool FieldPass::upload() {
+  HITCH_SCOPE("field: upload");
   // A frame in flight may be reading them.
   vkDeviceWaitIdle(gpu_->device);
   ++changes_;
-  const VkDeviceSize tileBytes =
-      (kHeaderWords + field_.tiles.size() + field_.tops.size() + field_.groupTops.size()) * sizeof(uint32_t);
-  const VkDeviceSize brickBytes = std::max<VkDeviceSize>(64, brickWords() * sizeof(uint32_t));
   bool rewrite = false;
-  for (auto [b, bytes] : {std::pair{&tiles_, tileBytes}, std::pair{&bricks_, brickBytes}}) {
+  for (auto [b, bytes] : {std::pair{&tiles_, tileBytes(field_)}, std::pair{&bricks_, brickBytes(field_)}}) {
     if (b->buffer && b->size >= bytes) continue;
     if (b->buffer) vmaDestroyBuffer(gpu_->allocator, b->buffer, b->memory);
     *b = Buffer{};
-    // Room to grow by edits without making it again.
-    const VkDeviceSize size = bytes + bytes / 4;
-    VkBufferCreateInfo bi{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
-    bi.size = size;
-    bi.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
-    VmaAllocationCreateInfo ai{};
-    ai.usage = VMA_MEMORY_USAGE_AUTO;
-    ai.flags = VMA_ALLOCATION_CREATE_HOST_ACCESS_SEQUENTIAL_WRITE_BIT | VMA_ALLOCATION_CREATE_MAPPED_BIT;
-    VmaAllocationInfo info{};
-    if (vmaCreateBuffer(gpu_->allocator, &bi, &ai, &b->buffer, &b->memory, &info) != VK_SUCCESS) {
-      log::error("field: no memory for {} bytes", size);
+    if (!makeMapped(gpu_->allocator, bytes, *b)) {
       freeBuffers();
       built_ = false;
       return false;
     }
-    b->mapped = info.pMappedData;
-    b->size = size;
     rewrite = true;
   }
   copyIn();
@@ -342,33 +423,31 @@ bool FieldPass::upload() {
 }
 
 bool FieldPass::fits() const {
-  const VkDeviceSize tileBytes =
-      (kHeaderWords + field_.tiles.size() + field_.tops.size() + field_.groupTops.size()) * sizeof(uint32_t);
-  const VkDeviceSize brickBytes = std::max<VkDeviceSize>(64, brickWords() * sizeof(uint32_t));
-  return tiles_.buffer && bricks_.buffer && tiles_.size >= tileBytes && bricks_.size >= brickBytes;
+  return tiles_.buffer && bricks_.buffer && tiles_.size >= tileBytes(field_) && bricks_.size >= brickBytes(field_);
+}
+
+void FieldPass::fill(VmaAllocator allocator, const Field& f, const Buffer& tiles, const Buffer& bricks) {
+  uint32_t* t = static_cast<uint32_t*>(tiles.mapped) + kHeaderWords;
+  if (!f.tiles.empty()) {
+    std::memcpy(t, f.tiles.data(), f.tiles.size() * sizeof(uint32_t));
+    std::memcpy(t + f.tiles.size(), f.tops.data(), f.tops.size() * sizeof(int32_t));
+    std::memcpy(t + f.tiles.size() + f.tops.size(), f.groupTops.data(), f.groupTops.size() * sizeof(int32_t));
+  }
+  uint32_t* b = static_cast<uint32_t*>(bricks.mapped);
+  if (!f.bricks.empty()) std::memcpy(b, f.bricks.data(), f.bricks.size() * sizeof(uint32_t));
+  b += f.bricks.size();
+  if (!f.dists.empty()) std::memcpy(b, f.dists.data(), f.dists.size() * sizeof(uint32_t));
+  b += f.dists.size();
+  if (!f.glass.empty()) std::memcpy(b, f.glass.data(), f.glass.size() * sizeof(uint32_t));
+  b += f.glass.size();
+  if (!f.albedos.empty()) std::memcpy(b, f.albedos.data(), f.albedos.size() * sizeof(uint32_t));
+  vmaFlushAllocation(allocator, tiles.memory, 0, VK_WHOLE_SIZE);
+  vmaFlushAllocation(allocator, bricks.memory, 0, VK_WHOLE_SIZE);
 }
 
 void FieldPass::copyIn() {
-  if (!field_.tiles.empty()) {
-    std::memcpy(static_cast<uint32_t*>(tiles_.mapped) + kHeaderWords, field_.tiles.data(),
-                field_.tiles.size() * sizeof(uint32_t));
-    std::memcpy(static_cast<uint32_t*>(tiles_.mapped) + kHeaderWords + field_.tiles.size(), field_.tops.data(),
-                field_.tops.size() * sizeof(int32_t));
-    std::memcpy(static_cast<uint32_t*>(tiles_.mapped) + kHeaderWords + field_.tiles.size() + field_.tops.size(),
-                field_.groupTops.data(), field_.groupTops.size() * sizeof(int32_t));
-  }
+  fill(gpu_->allocator, field_, tiles_, bricks_);
   writeHeader();
-  if (!field_.bricks.empty()) std::memcpy(bricks_.mapped, field_.bricks.data(), field_.bricks.size() * sizeof(uint32_t));
-  if (!field_.dists.empty()) {
-    std::memcpy(static_cast<uint32_t*>(bricks_.mapped) + field_.bricks.size(), field_.dists.data(),
-                field_.dists.size() * sizeof(uint32_t));
-  }
-  if (!field_.glass.empty()) {
-    std::memcpy(static_cast<uint32_t*>(bricks_.mapped) + field_.bricks.size() + field_.dists.size(), field_.glass.data(),
-                field_.glass.size() * sizeof(uint32_t));
-  }
-  vmaFlushAllocation(gpu_->allocator, tiles_.memory, 0, VK_WHOLE_SIZE);
-  vmaFlushAllocation(gpu_->allocator, bricks_.memory, 0, VK_WHOLE_SIZE);
 }
 
 void FieldPass::setSun(SunShadow mode, double angular) {
@@ -399,6 +478,7 @@ void FieldPass::writeHeader() {
   f(11, sunPenumbraCapVoxels(field_.layout.voxelMetres()));  // the penumbra's widest, voxels
   h[12] = static_cast<uint32_t>(field_.bricks.size() + field_.dists.size());  // where the glass's images start
   h[13] = field_.hasGlass ? 1u : 0u;
+  h[14] = static_cast<uint32_t>(field_.bricks.size() + field_.dists.size() + field_.glass.size());  // where the albedos start
   std::memcpy(tiles_.mapped, h, sizeof h);
   vmaFlushAllocation(gpu_->allocator, tiles_.memory, 0, sizeof h);
 }

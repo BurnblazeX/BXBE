@@ -36,7 +36,13 @@ static const uint kNoSlot = 0xFFFFFFFFu;
 // (texelsun.slang skyMain); from 4 misc.z the glass's tint on the sun's
 // way, 1 a slot (texelsun.slang sunMain); from 17 misc.z / 4 the lights'
 // part, 2 a slot: what they'd light (rgb as halves; the fourth half 1 with
-// the cards), for texellamp.slang. The list: [0] the count, [4..6] the kernels'
+// the cards), for texellamp.slang; from 19 misc.z / 4 the sky through the
+// smoke (blendMain); from 20 misc.z / 4 the texel's light (R11G11B10: what
+// leaves it, without the view's parts; blendMain), which GI's rays read where
+// they hit it (texelgi.slang); from 21 misc.z / 4 the view's parts, its
+// light times the first (the aerial's transmittance and the interiors'
+// darkening) plus the second (the aerial's own), R11G11B10 each. The colours
+// and parts above are the light's, without them: the read puts them on. The list: [0] the count, [4..6] the kernels'
 // dispatch, then 5 words a texel from 8: slot, centre xyz, normal (snorm8 x 3)
 // and its key's face code (the top 8 bits; the top bit set when the sun
 // reaches it). Every texel shaded is listed, for its sky.
@@ -53,8 +59,13 @@ bool texelClaimed(float2 frag, uint width, uint2 key, out uint slot) {
 // The slot's colour but for the field's sun and the sky, the sun's share and
 // the sky's; listed for texelsun.slang (the sun marched only where it
 // reaches: else its visibility is 0, never read as more).
-void texelStore(uint slot, float3 base, float3 sun, float3 sky, float3 lamp, bool lampCards, float3 centre, float3 n, uint face) {
+void texelStore(uint slot, float3 base, float3 sun, float3 sky, float3 lamp, bool lampCards, float3 centre, float3 n, uint face,
+                float3 view, float3 aerial) {
   const uint d = uint(params.misc.z) + slot * 4u;
+  const uint slots = uint(params.misc.z) / 4u;
+  texelTable[slots * 20u + slot] = rgbBits(base);  // till the blend (texelsun.slang): hits see at least this
+  texelTable[slots * 21u + slot * 2u] = rgbBits(view);
+  texelTable[slots * 21u + slot * 2u + 1u] = rgbBits(aerial);
   texelTable[d] = halfBits(base.r) | (halfBits(base.g) << 16);
   texelTable[d + 1u] = halfBits(base.b) | (halfBits(sun.r) << 16);
   texelTable[d + 2u] = halfBits(sun.g) | (halfBits(sun.b) << 16);

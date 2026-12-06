@@ -37,8 +37,11 @@ static const float kAmbientDiffuse = 0.95;
 [[vk::binding(15, 0)]] StructuredBuffer<uint> fieldBricks;
 #include "fieldcommon.slang"
 #include "texelcache.slang"
+#define GI_READ
+#include "gicommon.slang"
 #include "smokecommon.slang"
 #define FIELD_LAMP_CARDS
+#define FIELD_LAMP_SMOKE
 #include "fieldlamp.slang"
 #include "skycommon.slang"
 
@@ -114,7 +117,8 @@ float4 shadeModel(VertexOut in) {
   const float3 n = normalOf(dir);
   const float4 albedo = modelAlbedo(in);
   if (albedo.a < 1.0 / 255.0) discard;
-  const float outside = outsideShade(in.world, params.debug.yzw, params.light.w);
+  // The texel cache keeps the light without the view's parts (texelcache.slang): the read darkens it.
+  const float outside = gDeferSun ? 1.0 : outsideShade(in.world, params.debug.yzw, params.light.w);
   if (((in.q0.w >> 3) & 1) != 0) return float4(albedo.rgb * outside, albedo.a);  // a light: unlit
 
   BoxLit lit;
@@ -126,6 +130,10 @@ float4 shadeModel(VertexOut in) {
   if (kFieldSun && !gDeferSun && clouds.head.y > 0.5) lit.sky *= smokeSky(at, n);  // uncached Tier B: the smoke over it
   const float contact = cards[0].x > 0.5 ? spriteContact(at) : 1.0;  // a sprite beside or on it
   float3 ambient = skyIrradiance(n) * (kAmbientDiffuse * lerp(params.light.y, 1.0, lit.sky));
+  // GI's bounce for a texel the cache has no slot for (misc.w its gain, 0 with no GI; terrain.slang has the same).
+  float3 gE;
+  float gAO;
+  if (kFieldSun && !gDeferSun && params.misc.w > 0.0 && giBounceAt(at, n, gE, gAO)) ambient += gE * (kAmbientDiffuse * params.misc.w);
   float3 sun = skyLight(params.sun.w) * lit.sun * max(dot(n, params.sun.xyz), 0.0);
   if (kFieldSun) {
     // Tier B: the field's sun at the texel (terrain.slang has the same).
@@ -198,8 +206,9 @@ void fsShade(VertexOut in) {
   const float3 base = shadeModel(v).rgb;
   const float3 n = normalOf(in.q0.w & 7);
   float3 at, as;
-  skyAerialParts(c, at, as);  // the read adds the parts: the aerial goes on both
-  texelStore(slot, base * at + as, gSunPart * at, gSkyPart * at, gLampPart * at, gLampCards, c, n, faceCode(n) + 8u);
+  skyAerialParts(c, at, as);  // the view's parts: the read puts them on the texel's light
+  const float outside = outsideShade(c, params.debug.yzw, params.light.w);
+  texelStore(slot, base, gSunPart, gSkyPart, gLampPart, gLampCards, c, n, faceCode(n) + 8u, at * outside, as);
 }
 
 // The sun map (terrain.slang fsSunMap): the model's solid faces, through vsMain

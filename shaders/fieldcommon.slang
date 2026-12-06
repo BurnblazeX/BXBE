@@ -1,4 +1,5 @@
 #pragma once
+#define FIELD_COMMON_IN  // for the shaders it's optional in (gicommon.slang)
 
 // --- The field's march (render/field.h marchField, line for line) ---
 //
@@ -18,7 +19,8 @@
 // sun's cone on or off and its radius, where the band's bricks start in
 // fieldBricks (after the solid ones), the penumbra's widest (voxels), where
 // the glass's images start in fieldBricks (after the band's; a material's
-// six faces of kTexelCount² linear RGB8 texels), whether any glass is in the field. Coordinates are the field's local voxels;
+// six faces of kTexelCount² linear RGB8 texels), whether any glass is in the field, where the
+// albedo pool starts in fieldBricks (fieldAlbedo). Coordinates are the field's local voxels;
 // the including shader declares fieldTiles and fieldBricks
 // (StructuredBuffer<uint>) before including this. After the tiles, each tile
 // column's top (local tile y, -1 empty: int), x fastest; then each group's of
@@ -32,7 +34,48 @@ static const int kFieldBand = 15;  // render/field.h
 // u32s of a tile's entry (render/field.h FieldLayout::stride).
 int fieldStride() {
   const int G = kGridCells;
-  return 3 + 3 * kFieldWords + 2 * ((G * G * G + 31) / 32);
+  return 6 + 3 * kFieldWords + 2 * ((G * G * G + 31) / 32);
+}
+
+// The albedo GI's surface cache lights a face of local voxel v's tile with
+// (render/field.h): its block's material's mean on that face (header word
+// 14: where the albedo pool starts in fieldBricks), else its models' texture's
+// mean, else a mid grey. face: +x -x +y -y +z -z.
+float3 fieldAlbedo(int3 v, uint face) {
+  const int3 tiles = int3(int(fieldTiles[4]), int(fieldTiles[5]), int(fieldTiles[6]));
+  const int3 tile = clamp(v / kFieldVoxels, int3(0, 0, 0), tiles - 1);
+  const int G = kGridCells;
+  const uint e = kFieldHeader + uint(((tile.z * tiles.y + tile.y) * tiles.x + tile.x) * fieldStride()) +
+                 uint(3 + 3 * kFieldWords + 2 * ((G * G * G + 31) / 32));
+  const uint slot = fieldTiles[e];
+  uint w = slot != 0u ? fieldBricks[fieldTiles[14] + (slot - 1u) * 6u + face] : fieldTiles[e + 1u];
+  if (w == 0u) w = fieldTiles[e + 1u];
+  if (w == 0u) return float3(0.35, 0.35, 0.35);
+  return float3(float(w & 255u), float((w >> 8) & 255u), float((w >> 16) & 255u)) / 255.0;
+}
+
+// The leaves' albedo in local voxel v's tile (its species' mean: world/model.cpp
+// leafAlbedo, the entry's third albedo word), else a mid green.
+float3 fieldLeafAlbedo(int3 v) {
+  const int3 tiles = int3(int(fieldTiles[4]), int(fieldTiles[5]), int(fieldTiles[6]));
+  const int3 tile = clamp(v / kFieldVoxels, int3(0, 0, 0), tiles - 1);
+  const int G = kGridCells;
+  const uint w = fieldTiles[kFieldHeader + uint(((tile.z * tiles.y + tile.y) * tiles.x + tile.x) * fieldStride()) +
+                            uint(5 + 3 * kFieldWords + 2 * ((G * G * G + 31) / 32))];
+  if (w == 0u) return float3(0.05, 0.12, 0.03);
+  return float3(float(w & 255u), float((w >> 8) & 255u), float((w >> 16) & 255u)) / 255.0;
+}
+
+// Whether local voxel v is in a Grid cell of leaves.
+bool fieldIsLeaf(int3 v) {
+  const int3 tiles = int3(int(fieldTiles[4]), int(fieldTiles[5]), int(fieldTiles[6]));
+  if (any(v < 0) || any(v >= tiles * kFieldVoxels)) return false;
+  const int3 tile = v / kFieldVoxels;
+  const int G = kGridCells, gs = kFieldVoxels / kGridCells;
+  const int3 gc = (v - tile * kFieldVoxels) / gs;
+  const int gi = gc.x + G * (gc.y + G * gc.z);
+  const uint e = kFieldHeader + uint(((tile.z * tiles.y + tile.y) * tiles.x + tile.x) * fieldStride());
+  return ((fieldTiles[e + 1u + uint(2 * kFieldWords + (gi >> 5))] >> uint(gi & 31)) & 1u) != 0u;
 }
 
 struct FieldHit {
@@ -46,15 +89,36 @@ struct FieldHit {
   float3 tint; // what the glass crossed let through
   float vis;   // the cone's: min (d - 1/2) / (R t) over the band's voxels it crossed
   float visT;  // the t it was least at (the blocker, for the penumbra's width there); at a hit, t
+  bool seeThrough;  // it crossed a tile with leaves or glass (a lamp's shadow then fires its disc's rays)
+  bool leafed;      // it went into leaves: the first leaf voxel, the axis it came in by (-1 it started in them), the t
+  int3 leafVoxel;
+  int leafAxis;
+  float leafT;
 };
 
 bool fieldBit(uint word, int i) { return ((word >> uint(i & 31)) & 1u) != 0; }
 
+// A face image's texel (linear RGB) at (u, w) of the K x K face at base.
+float3 fieldPaneTexel(uint base, int u, int w) {
+  const int K = kTexelCount;
+  const uint c = fieldBricks[base + uint(clamp(w, 0, K - 1) * K + clamp(u, 0, K - 1))];
+  return float3(float(c & 255u), float((c >> 8) & 255u), float((c >> 16) & 255u)) / 255.0;
+}
+
+// The glass image's blur, voxels across per voxel along the march (0 none):
+// a lamp's cone (fieldlamp.slang) sets its own, so a pane's tint is its image
+// averaged over the cone's width where the cone crosses it, the flame's
+// penumbra of the leading, not one ray's sharp copy of it (or a few rays'
+// copies side by side: streaks).
+static float gPaneBlur = 0.0;
+
 // A pane a march entered at t across axis (-1: along the ray's longest) into
 // voxel v, from its tile's image word (render/field.cpp paneEntered): the
 // log of the entry texel's tint (the face it came in by, at the point it
-// did; laid out as the terrain mesh lays a face's texels) in xyz, what its two
-// faces let through ((1 - F)^2, f0 0.04, at the angle it met them) in w.
+// did; laid out as the terrain mesh lays a face's texels; with gPaneBlur, the
+// image's mean over a square as wide as the cone there, bilinear taps, so it
+// runs on smoothly as the cone slides across it) in xyz, what its two faces
+// let through ((1 - F)^2, f0 0.04, at the angle it met them) in w.
 float4 fieldPaneEntered(uint word, int3 v, float3 o, float3 d, float t, int axis) {
   int a = axis;
   if (a < 0) a = abs(d.x) >= abs(d.y) && abs(d.x) >= abs(d.z) ? 0 : (abs(d.y) >= abs(d.z) ? 1 : 2);
@@ -68,10 +132,30 @@ float4 fieldPaneEntered(uint word, int3 v, float3 o, float3 d, float t, int axis
   const int ua = a == 0 ? 1 : 0, wa = a == 2 ? 1 : 2;
   const float qu = clamp(o[ua] + d[ua] * t, float(v[ua]), float(v[ua]) + 0.999);
   const float qw = clamp(o[wa] + d[wa] * t, float(v[wa]), float(v[wa]) + 0.999);
-  const int u = clamp(int(floor((qu - float((v[ua] / F) * F)) * float(K) / float(F))), 0, K - 1);
-  const int w = clamp(int(floor((qw - float((v[wa] / F) * F)) * float(K) / float(F))), 0, K - 1);
-  const uint c = fieldBricks[fieldTiles[12] + (word - 1u) * uint(6 * K * K) + uint((face * K + w) * K + u)];
-  pane.xyz = log(max(float3(float(c & 255u), float((c >> 8) & 255u), float((c >> 16) & 255u)) / 255.0, 1e-3));
+  const float fu = (qu - float((v[ua] / F) * F)) * float(K) / float(F);
+  const float fw = (qw - float((v[wa] / F) * F)) * float(K) / float(F);
+  const uint base = fieldTiles[12] + (word - 1u) * uint(6 * K * K) + uint(face * K * K);
+  const float r = gPaneBlur * t * float(K) / float(F);  // the cone's half width there, texels
+  float3 c;
+  if (r < 0.5) {
+    c = fieldPaneTexel(base, int(floor(fu)), int(floor(fw)));
+  } else {
+    // N x N bilinear taps over the square, at most 1.5 texels apart (up to 8 x 8).
+    const int N = clamp(int(ceil(2.0 * r / 1.5)), 2, 8);
+    const float step = 2.0 * r / float(N);
+    c = float3(0.0, 0.0, 0.0);
+    for (int j = 0; j < N; ++j) {
+      for (int i = 0; i < N; ++i) {
+        const float x = fu - r + (float(i) + 0.5) * step - 0.5, y = fw - r + (float(j) + 0.5) * step - 0.5;
+        const int x0 = int(floor(x)), y0 = int(floor(y));
+        const float ax = x - float(x0), ay = y - float(y0);
+        c += lerp(lerp(fieldPaneTexel(base, x0, y0), fieldPaneTexel(base, x0 + 1, y0), ax),
+                  lerp(fieldPaneTexel(base, x0, y0 + 1), fieldPaneTexel(base, x0 + 1, y0 + 1), ax), ay);
+      }
+    }
+    c /= float(N * N);
+  }
+  pane.xyz = log(max(c, 1e-3));
   return pane;
 }
 
@@ -160,6 +244,11 @@ FieldHit fieldMarch(float3 o, float3 d, float maxT, int maxSteps, int3 tiles, fl
   h.tint = float3(1.0, 1.0, 1.0);
   h.vis = 1.0;
   h.visT = 1.0e30;
+  h.seeThrough = false;
+  h.leafed = false;
+  h.leafVoxel = int3(0);
+  h.leafAxis = -1;
+  h.leafT = 0.0;
   const int G = kGridCells;
   const int LW = (G * G * G + 31) / 32;
   const int F = kFieldVoxels, b = kFieldBrick, n = kFieldBricks, W = kFieldWords, S = fieldStride();
@@ -239,6 +328,13 @@ FieldHit fieldMarch(float3 o, float3 d, float maxT, int maxSteps, int3 tiles, fl
     const int gi = gc.x + G * (gc.y + G * gc.z);
     const bool leafy = leafBits != 0 && fieldBit(fieldTiles[e + 1 + uint(2 * W + (gi >> 5))], gi);
     const bool glassy = glassBits != 0 && fieldBit(fieldTiles[e + uint(GA + (gi >> 5))], gi);
+    if ((leafBits | glassBits) != 0u) h.seeThrough = true;
+    if (leafy && !h.leafed) {
+      h.leafed = true;
+      h.leafVoxel = v;
+      h.leafAxis = axis;
+      h.leafT = t;
+    }
     if (glassy && !inGlass) {  // a pane entered: the texel it came in by
       const float4 p = fieldPaneEntered(fieldTiles[e + uint(IA)], v, o, d, t, axis);
       pane = p.xyz;
@@ -367,6 +463,10 @@ static const uint kSunRays = 9;  // a 3 x 3 grid (fieldSunJitter)
 float3 fieldLocal(float3 p) {
   const float voxel = asfloat(fieldTiles[3]);
   return (p - float3(asfloat(fieldTiles[0]), asfloat(fieldTiles[1]), asfloat(fieldTiles[2]))) / voxel;
+}
+
+float3 fieldWorld(float3 v) {
+  return float3(asfloat(fieldTiles[0]), asfloat(fieldTiles[1]), asfloat(fieldTiles[2])) + v * asfloat(fieldTiles[3]);
 }
 
 int3 fieldTileCount() { return int3(int(fieldTiles[4]), int(fieldTiles[5]), int(fieldTiles[6])); }
@@ -549,7 +649,9 @@ float fieldSunCone(float3 p, float3 n, float3 L, out float soft, out float3 tint
 float2 fieldSunJitter(uint i) { return (float2(float(i % 3u), float(i / 3u)) - 1.0) * (2.0 / 3.0); }
 
 // Its near part (fieldSunNear): the far part is the texel's, once (fieldSunFar).
-// tint: the glass's on it.
+// tint: the glass's on it, the pane's image blurred over the ray's ninth of
+// the disc's square (gPaneBlur), so the nine tile it: one soft projection of
+// the pane, not nine sharp copies a little apart (jagged patches).
 float fieldSunRay(float3 p, float3 n, float3 L, uint i, out float3 tint) {
   const float R = asfloat(fieldTiles[9]);
   const float2 q = fieldSunJitter(i);
@@ -561,7 +663,9 @@ float fieldSunRay(float3 p, float3 n, float3 L, uint i, out float3 tint) {
   const int3 tiles = fieldTileCount();
   const int steps = (tiles.x + tiles.y + tiles.z) * kFieldVoxels;
   const SunReach r = fieldSunReach(p);
+  gPaneBlur = R / 3.0;
   const FieldHit h = fieldMarch(fieldSunOrigin(p + (t1 * q.x + t2 * q.y) * (0.5 * kTexelMetres), n), d, r.maxT, steps, tiles, 0.0);
+  gPaneBlur = 0.0;
   tint = h.tint;
   return fieldSunNearHit(h, r);
 }

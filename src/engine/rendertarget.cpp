@@ -1,3 +1,4 @@
+#include "engine/hitch.h"
 #include "engine/rendertarget.h"
 
 #include <stb_image_write.h>
@@ -142,7 +143,10 @@ RenderTarget::Frame RenderTarget::draw(const std::array<float, 4>& clear, const 
   };
 
   auto waited = Clock::now();
-  vkWaitForFences(dev, 1, &done_[f], VK_TRUE, UINT64_MAX);
+  {
+    HITCH_SCOPE("draw: the frame's fence");
+    vkWaitForFences(dev, 1, &done_[f], VK_TRUE, UINT64_MAX);
+  }
   waitMs_ = msSince(waited);
   if (!captures_.empty() && captures_.front().recorded && captures_.front().frame == f) finishCapture();
   waited = Clock::now();

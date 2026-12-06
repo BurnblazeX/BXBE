@@ -40,6 +40,7 @@
 #include "engine/caps.h"
 #include "engine/console.h"
 #include "engine/control.h"
+#include "engine/hitch.h"
 #include "engine/cvar.h"
 #include "engine/devui.h"
 #include "engine/gpu.h"
@@ -301,6 +302,8 @@ int run(const Args& args, const Store& store) {
   // The frame time graph (engine/perf.h, WebBXB tools/perf.js): sampled every
   // frame, shown with perf_graph; `perf` prints the window's numbers (headless too).
   PerfGraph perfGraph;
+  cvars.addFloat("hitch_ms", 0.0, 0.0, 1000.0, "logs any probed frame step (engine/hitch.h) that takes this long (ms); 0, off")
+      .onChange([](Cvar& c) { g_hitchMs = c.getFloat(); });
   Cvar& perfGraphOn = cvars.addBool("perf_graph", kDevBuild,
                                     "the perf panel, top right: the frame time graph, device, tier and GPU passes");
   Cvar& perfSize = cvars.addFloat("perf_size", kTouch ? 0.6 : 1.0, 0.3, 2, "the perf panel's size, text and all");
@@ -382,13 +385,26 @@ int run(const Args& args, const Store& store) {
   Cvar& exposureMax = cvars.addFloat("exposure_max", 5.0, 0.0, 10.0, "auto exposure: the brightest it goes (EV)");
   Cvar& exposureDark = cvars.addFloat("exposure_dark", 1.5, 0.0, 10.0, "auto exposure: seconds to adapt into the dark");
   Cvar& exposureLight = cvars.addFloat("exposure_light", 0.5, 0.0, 10.0, "auto exposure: seconds to adapt into the light");
+  Cvar& exposureLow = cvars.addFloat("exposure_low", 0.1, 0.0, 0.9,
+                                     "auto exposure: the darkest share of the picture it leaves out of the meter");
+  Cvar& exposureHigh = cvars.addFloat("exposure_high", 0.9, 0.1, 1.0,
+                                      "auto exposure: the meter's top (the brightest 1 - this left out: the sun on a window, the sky)");
+  Cvar& exposureAnchor = cvars.addFloat("exposure_anchor", 1.0, -2.0, 8.0,
+                                        "auto exposure: up to this (EV, about daylight's) it adapts in full; a darker scene "
+                                        "only by exposure_adapt of the rest");
+  Cvar& exposureAdapt = cvars.addFloat("exposure_adapt", 0.4, 0.0, 1.0,
+                                       "auto exposure: the share it adapts past exposure_anchor (0 a dark room stays as dark, "
+                                       "1 lit to middle grey)");
   auto exposureChanged = [&](Cvar&) {
     renderer.setExposure({exposureFixed.getFloat(), exposureBias.getFloat(), exposureMin.getFloat(), exposureMax.getFloat(),
-                          exposureDark.getFloat(), exposureLight.getFloat()});
+                          exposureDark.getFloat(), exposureLight.getFloat(), exposureLow.getFloat(), exposureHigh.getFloat(),
+                          exposureAnchor.getFloat(), exposureAdapt.getFloat(), windowed ? 0.0 : kTickSeconds});
   };
-  for (Cvar* c : {&exposureFixed, &exposureBias, &exposureMin, &exposureMax, &exposureDark, &exposureLight}) {
+  for (Cvar* c : {&exposureFixed, &exposureBias, &exposureMin, &exposureMax, &exposureDark, &exposureLight, &exposureLow,
+                  &exposureHigh, &exposureAnchor, &exposureAdapt}) {
     c->onChange(exposureChanged);
   }
+  exposureChanged(exposureFixed);
   Cvar& sunShadow = cvars.addEnum("sun_shadow", "cone", {"cone", "rays", "hard"},
                                   "Tier B's sun: cone (WebBXB's), rays (9, a 3 x 3 grid over the sun's disc and the texel, all a tick), hard (one ray)");
   Cvar& sunSize = cvars.addFloat("sun_size", 0.12, 0.0, 0.5,
@@ -418,6 +434,25 @@ int run(const Args& args, const Store& store) {
   };
   sunSlices.onChange(slicesChanged);
   skySlices.onChange(slicesChanged);
+  Cvar& giStrength = cvars.addFloat("gi_strength", 1, 0, 8,
+                                  "Tier B's GI: a gain on the bounce you see (the light that goes round stays physical)");
+  Cvar& giFloor = cvars.addFloat("gi_floor", 0.05, 0, 0.5,
+                               "Tier B's GI: a share of the sky's ambient left however shut in (GI off has 0.1)");
+  Cvar& giSlices = cvars.addInt("gi_slices", 2, 1, 64,
+                                "Tier B's GI: a surface cache entry is lit a frame in this many (new ones at once)");
+  Cvar& giView = cvars.addEnum("gi_view", "off", {"off", "bounce", "entries"},
+                               "debug view (Tier B's GI): the bounce alone on a grey surface, or the light leaving the "
+                               "surface cache's entries (the half-metre faces the bounce comes from)",
+                               CvarSession);
+  auto giChanged = [&](Cvar&) {
+    const std::string& v = giView.getString();
+    renderer.setGI(giStrength.getFloat(), giFloor.getFloat(), static_cast<int>(giSlices.getInt()), v == "bounce" ? 1 : v == "entries" ? 2 : 0);
+  };
+  giStrength.onChange(giChanged);
+  giFloor.onChange(giChanged);
+  giSlices.onChange(giChanged);
+  giView.onChange(giChanged);
+  giChanged(giView);
   fieldView.onChange([&](Cvar& c) {
     const std::string& v = c.getString();
     renderer.setFieldView(v == "voxels"    ? FieldView::Voxels
@@ -593,6 +628,19 @@ int run(const Args& args, const Store& store) {
                      [&](const CommandArgs&, CommandOutput& out) { out.print(renderer.sunMapSummary()); });
   console.addCommand("texelcache", "texelcache", "Tier B's texel cache: its visible-texel table",
                      [&](const CommandArgs&, CommandOutput& out) { out.print(renderer.texelCacheSummary()); });
+  console.addCommand("ae", "ae", "auto exposure: the exposure now, where it's easing to and what it metered",
+                     [&](const CommandArgs&, CommandOutput& out) { out.print(renderer.exposureSummary()); });
+  console.addCommand("gi", "gi [0|1]",
+                     "Tier B's GI: the surface cache's entries and those lit a frame; 0 or 1 turns the `gi` module off "
+                     "or on",
+                     [&](const CommandArgs& a, CommandOutput& out) {
+                       if (a.size() == 2 && (a[1] == "0" || a[1] == "1")) {
+                         if (Cvar* c = cvars.find("gi")) c->set(a[1]);
+                         return;
+                       }
+                       if (a.size() > 1) return out.print("usage: gi [0|1]");
+                       out.print(renderer.giSummary());
+                     });
   console.addCommand("field", "field [ray <px> <py>]",
                      "Tier B's field: its window, tiles, bricks, memory and build time; ray: what the CPU march of "
                      "that scene pixel's ray hits",
@@ -963,10 +1011,20 @@ int run(const Args& args, const Store& store) {
     }
     game.reload(drawn);
     lap(PerfGraph::Scene);
-    game.update(frameSeconds);
+    ++g_hitchFrame;
+    {
+      HITCH_SCOPE("game: update");
+      game.update(frameSeconds);
+    }
     lap(PerfGraph::Logic);
-    game.scene(frameSeconds);
-    renderer.update(shaderWatch.getBool());
+    {
+      HITCH_SCOPE("game: scene");
+      game.scene(frameSeconds);
+    }
+    {
+      HITCH_SCOPE("renderer: update");
+      renderer.update(shaderWatch.getBool());
+    }
     lap(PerfGraph::Scene);
     const auto before = [&](VkCommandBuffer cmd, uint32_t f) { renderer.recordOffscreen(cmd, f); };
     const auto inPass = [&](VkCommandBuffer cmd, uint32_t f) { renderer.recordInPass(cmd, f); };
@@ -976,6 +1034,7 @@ int run(const Args& args, const Store& store) {
     RenderTarget::Frame result;
     {
       ZoneScopedN("draw");
+      HITCH_SCOPE("draw");
       result = stack.target().draw(clear, before, inPass, after);
     }
     if (capturing) {

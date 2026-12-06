@@ -18,6 +18,12 @@ struct Params {
   uint boxCount;   // the edits this frame (render/terrain_cache.cpp kSunEditBoxes at most)
   uint workAt;     // where in the list the sun's work list starts (the sky's after it: 8 + slots on)
   uint lampAt;   // where the slots' lamp parts start (17 x slots: texellamp.slang)
+  float sunLight;  // the sun's (or moon's) luminance: skyLight's (GI's entries, texelgi.slang)
+  uint giMask;     // GI's surface cache: its slots less one (gicommon.slang)
+  uint giFlags;    // 1 GI on; 2 / 4 show the bounce / the entries; the second byte its slices (gi_slices)
+  float giStrength;  // a gain on the bounce the texels show (gi_strength; the light that goes round stays physical)
+  float giFloor;    // the sky's floor with GI on (gi_floor): a little of the ambient however shut in
+  uint giPad;
   uint2 boxes[4];  // their tiles (world blocks), each corner x + 1024 | (y + 512) << 11 | (z + 1024) << 21
 };
 [[vk::push_constant]] ConstantBuffer<Params> params;

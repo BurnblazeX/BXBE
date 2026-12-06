@@ -25,13 +25,21 @@ constexpr int kSunEditBoxes = 4;  // more are one box round them all
 struct SunPush {
   float sun[4];  // w the sky's floor
   uint32_t data, frame, epoch, mask, skyAt, slices, flags, tintAt, fieldEpoch, boxCount, workAt, lampAt;
+  float sunLight;  // GI (texelparams.slang): the sun's luminance, the cache's slots less one, its flags, the gain
+  uint32_t giMask, giFlags;
+  float giStrength, giFloor;
+  uint32_t giPad;
   uint32_t boxes[kSunEditBoxes][2];  // the edits' tiles, packed (texelsun.slang editBox)
 };
+static_assert(sizeof(SunPush) <= 128);
+constexpr VkDeviceSize kGiWords = 13;  // a surface cache slot's (gicommon.slang)
+constexpr VkDeviceSize kGiCards = 8;   // the sprites' cards' light after the slots, two words each (gicommon.slang)
 // 4 key words (check, claim, seen, the sun's rays), 4 data words, 4 of the
 // lights' shadows (fieldlamp.slang), 4 of the sky (texelsun.slang skyMain),
 // the glass's tint, 2 of the lights' part (texellamp.slang), the sky through
-// the smoke (texelsun.slang blendMain)
-constexpr VkDeviceSize kSlotBytes = 80;
+// the smoke (texelsun.slang blendMain), the texel's light (what GI's rays
+// read), 2 of the view's parts, one spare (texelcache.slang)
+constexpr VkDeviceSize kSlotBytes = 96;
 constexpr uint32_t kKeepFrames = 30;     // a slot unseen this long is emptied (its rays forgotten)
 // A sun this far from last frame's is a jump (a time set, a zone): every texel's rays fired again.
 const double kSunJumpCos = std::cos(3.0 * 3.14159265358979 / 180);
@@ -142,8 +150,10 @@ bool TerrainPass::createCachePass() {
   // The sun kernel: the table, the list, the field's tiles and bricks.
   // And the sun map (terrain_sunmap.cpp): 21 the map, 22 its numbers; the
   // sky's (19, terrain_sky.cpp) for the sky's share; the lamp kernel's
-  // lights (24), cards (25) and the sheets' distances (26: writeLampSet).
-  VkDescriptorSetLayoutBinding sb[10] = {};
+  // lights (24), cards (25) and the sheets' distances (26: writeLampSet);
+  // GI's surface cache (27, gicommon.slang); the sheets (28: GI's rays that hit a card, writeLampSet);
+  // the leaf quads (13: GI's leaf asks, writeLeaves).
+  VkDescriptorSetLayoutBinding sb[13] = {};
   for (uint32_t i = 0; i < 6; ++i) {
     sb[i] = {i < 4 ? i : 17 + i, i == 4 ? VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER : VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1,
              VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
@@ -152,7 +162,10 @@ bool TerrainPass::createCachePass() {
   sb[7] = {24, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
   sb[8] = {25, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
   sb[9] = {26, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
-  dsl.bindingCount = 10;
+  sb[10] = {27, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
+  sb[11] = {28, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
+  sb[12] = {13, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
+  dsl.bindingCount = 13;
   dsl.pBindings = sb;
   if (vkCreateDescriptorSetLayout(dev, &dsl, nullptr, &sunSetLayout_) != VK_SUCCESS) return false;
   const VkPushConstantRange sunPush{VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(SunPush)};
@@ -162,7 +175,7 @@ bool TerrainPass::createCachePass() {
   pl.pSetLayouts = sunLayouts;
   pl.pPushConstantRanges = &sunPush;
   if (vkCreatePipelineLayout(dev, &pl, nullptr, &sunLayout_) != VK_SUCCESS) return false;
-  const VkDescriptorPoolSize sizes[] = {{VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 2}, {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 9},
+  const VkDescriptorPoolSize sizes[] = {{VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 3}, {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 11},
                                         {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1}, {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1}};
   VkDescriptorPoolCreateInfo dp{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
   dp.maxSets = 2;
@@ -206,7 +219,10 @@ bool TerrainPass::buildInsertPipeline(const ShaderLibrary& shaders, const Pipeli
   for (auto [name, slot] : {std::pair{"texel.args", &argsPipeline_}, std::pair{"texel.pick", &texelPickPipeline_},
                             std::pair{"texel.work", &workArgsPipeline_}, std::pair{"texel.lamp", &texelLampPipeline_},
                             std::pair{"texel.sun", &texelSunPipeline_},
-                            std::pair{"texel.blend", &texelBlendPipeline_}, std::pair{"texel.sky", &texelSkyPipeline_}}) {
+                            std::pair{"texel.blend", &texelBlendPipeline_}, std::pair{"texel.sky", &texelSkyPipeline_},
+                            std::pair{"texel.gipick", &giPickPipeline_}, std::pair{"texel.giargs", &giArgsPipeline_},
+                            std::pair{"texel.gileaf", &giLeafPipeline_},
+                            std::pair{"texel.gi", &giPipeline_}}) {
     cp.stage.module = shaders.module(name);
     cp.stage.pSpecializationInfo = scaleSpecialization();
     cp.layout = sunLayout_;
@@ -275,6 +291,26 @@ bool TerrainPass::makeCacheTarget(VkExtent2D extent) {
     log::error("texel cache: no memory for {} slots", slots_);
     return false;
   }
+  // GI's surface cache: a slot an eighth of the table's (an entry a Grid face is about 64 texels).
+  giSlots_ = std::max(1024u, slots_ / 8);
+  if (!buffer((16 + giSlots_ + VkDeviceSize{giSlots_} * kGiWords + 2 * kGiCards) * 4,
+              VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT, &gi_,
+              &giMemory_)) {
+    log::error("texel cache: no memory for GI's {} slots", giSlots_);
+    return false;
+  }
+  {
+    VkBufferCreateInfo bi{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
+    bi.size = 64;
+    bi.usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+    VmaAllocationCreateInfo ri{};
+    ri.usage = VMA_MEMORY_USAGE_AUTO;
+    ri.flags = VMA_ALLOCATION_CREATE_HOST_ACCESS_RANDOM_BIT | VMA_ALLOCATION_CREATE_MAPPED_BIT;
+    VmaAllocationInfo info{};
+    if (vmaCreateBuffer(gpu_->allocator, &bi, &ri, &giRead_, &giReadMemory_, &info) != VK_SUCCESS) return false;
+    giReadMapped_ = static_cast<const uint32_t*>(info.pMappedData);
+    giRan_ = false;
+  }
   VkFramebufferCreateInfo fb{VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO};
   fb.width = extent.width;
   fb.height = extent.height;
@@ -300,6 +336,18 @@ bool TerrainPass::makeCacheTarget(VkExtent2D extent) {
     else w[i].pBufferInfo = infos[i];
   }
   vkUpdateDescriptorSets(dev, 8, w, 0, nullptr);
+  // GI's cache: the kernels' 27, and the draws' 25 (read: a texel the cache has no slot for takes its bounce).
+  const VkDescriptorBufferInfo giInfo{gi_, 0, VK_WHOLE_SIZE};
+  VkWriteDescriptorSet gw[2] = {};
+  for (int i = 0; i < 2; ++i) {
+    gw[i].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+    gw[i].dstSet = i == 0 ? sunSet_ : drawSet_;
+    gw[i].dstBinding = i == 0 ? 27 : 25;
+    gw[i].descriptorCount = 1;
+    gw[i].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+    gw[i].pBufferInfo = &giInfo;
+  }
+  vkUpdateDescriptorSets(dev, 2, gw, 0, nullptr);
   writeField();  // the sun kernel's field
   writeSunMap();  // and the sun map
   writeLampSet();  // and the lamp kernel's lights and cards
@@ -345,6 +393,11 @@ void TerrainPass::freeCacheTarget() {
   if (pixelSlots_) vmaDestroyBuffer(gpu_->allocator, pixelSlots_, pixelSlotMemory_);
   if (list_) vmaDestroyBuffer(gpu_->allocator, list_, listMemory_);
   list_ = VK_NULL_HANDLE, listMemory_ = VK_NULL_HANDLE;
+  if (gi_) vmaDestroyBuffer(gpu_->allocator, gi_, giMemory_);
+  if (giRead_) vmaDestroyBuffer(gpu_->allocator, giRead_, giReadMemory_);
+  gi_ = giRead_ = VK_NULL_HANDLE, giMemory_ = giReadMemory_ = VK_NULL_HANDLE;
+  giReadMapped_ = nullptr;
+  giSlots_ = 0;
   table_ = pixelSlots_ = VK_NULL_HANDLE;
   tableMemory_ = pixelSlotMemory_ = VK_NULL_HANDLE;
   cacheExtent_ = {};
@@ -362,7 +415,8 @@ void TerrainPass::destroyCache() {
   }
   if (insertPipeline_) vkDestroyPipeline(dev, insertPipeline_, nullptr);
   for (VkPipeline* p : {&evictPipeline_, &argsPipeline_, &texelPickPipeline_, &workArgsPipeline_, &texelSunPipeline_,
-                        &texelBlendPipeline_, &texelSkyPipeline_, &texelLampPipeline_}) {
+                        &texelBlendPipeline_, &texelSkyPipeline_, &texelLampPipeline_, &giPickPipeline_, &giArgsPipeline_,
+                        &giPipeline_, &giLeafPipeline_}) {
     if (*p) vkDestroyPipeline(dev, *p, nullptr);
     *p = VK_NULL_HANDLE;
   }
@@ -452,19 +506,39 @@ void TerrainPass::recordCache(VkCommandBuffer cmd, VkExtent2D extent, const void
   ++cacheFrame_;
   VkMemoryBarrier mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
   mb.srcAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
-  mb.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
-  vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
-                       VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 1, &mb, 0, nullptr,
-                       0, nullptr);
-  if (tableFresh_) vkCmdFillBuffer(cmd, table_, 0, VK_WHOLE_SIZE, 0u);
+  mb.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_TRANSFER_READ_BIT;
+  vkCmdPipelineBarrier(cmd,
+                       VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_VERTEX_SHADER_BIT |
+                           VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT,
+                       VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 1, &mb, 0, nullptr, 0, nullptr);
+  if (tableFresh_) {
+    vkCmdFillBuffer(cmd, table_, 0, VK_WHOLE_SIZE, 0u);
+    vkCmdFillBuffer(cmd, gi_, 0, VK_WHOLE_SIZE, 0u);
+    giRan_ = false;
+  } else if (giRead_) {
+    const VkBufferCopy copy{0, 0, 64};  // GI's counters, last frame's (giSummary)
+    vkCmdCopyBuffer(cmd, gi_, giRead_, 1, &copy);
+  }
   tableFresh_ = false;
+  vkCmdFillBuffer(cmd, gi_, 0, 64, 0u);  // GI's update list and counters
+  {
+    // The bounce's gain the draws give it (gicommon.slang giGain, header
+    // word 12): gi_strength while GI runs this frame (as below), else 0.
+    const bool giNow = fieldSun_ && frame_.gi && argsPipeline_ && texelPickPipeline_ && workArgsPipeline_ &&
+                       texelSunPipeline_ && texelBlendPipeline_ && texelSkyPipeline_ && giPickPipeline_ &&
+                       giArgsPipeline_ && giPipeline_;
+    const float gain = giNow ? static_cast<float>(frame_.giStrength) : 0.0f;
+    vkCmdFillBuffer(cmd, gi_, 48, 4, std::bit_cast<uint32_t>(gain));
+  }
   vkCmdFillBuffer(cmd, list_, 0, 16, 0u);
   vkCmdFillBuffer(cmd, list_, VkDeviceSize{workAt()} * 4, 16, 0u);              // the sun's work list
   vkCmdFillBuffer(cmd, list_, (VkDeviceSize{workAt()} + 8 + slots_) * 4, 16, 0u);  // the sky's
   mb.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
   mb.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
-  vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &mb, 0, nullptr, 0,
-                       nullptr);
+  vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                       VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_VERTEX_SHADER_BIT |
+                           VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
+                       0, 1, &mb, 0, nullptr, 0, nullptr);
   const InsertPush ip{extent.width, extent.height, slots_ - 1, cacheFrame_, kKeepFrames, sunJumped ? 1u : 0u, {8 * slots_, 0}};
   vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, insertLayout_, 0, 1, &insertSet_, 0, nullptr);
   vkCmdPushConstants(cmd, insertLayout_, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof ip, &ip);
@@ -543,6 +617,15 @@ void TerrainPass::recordCache(VkCommandBuffer cmd, VkExtent2D extent, const void
     sp.tintAt = 16 * slots_;
     sp.lampAt = 17 * slots_;
     sp.slices = static_cast<uint32_t>(sunSlices_) | (static_cast<uint32_t>(skySlices_) << 8);
+    const bool gi = frame_.gi && giPickPipeline_ && giArgsPipeline_ && giPipeline_ && gi_;
+    sp.sunLight = static_cast<float>(frame_.sun);
+    sp.giMask = giSlots_ - 1;
+    sp.giFlags = gi ? 1u | (frame_.giView == 1 ? 2u : frame_.giView == 2 ? 4u : 0u) |
+                          (static_cast<uint32_t>(std::clamp(frame_.giSlices, 1, 255)) << 8)
+                    : 0u;
+    sp.giStrength = static_cast<float>(frame_.giStrength);
+    sp.giFloor = static_cast<float>(frame_.giFloor);
+    sp.giPad = 0;
     sp.flags = (frame_.skyOcclusion ? 1u : 0u) | (fieldChanges_ != skyChanges_ ? 2u : 0u) |
                (frame_.skyView == 1 ? 4u : frame_.skyView == 2 ? 8u : frame_.skyView == 3 ? 16u : 0u);
     skyChanges_ = fieldChanges_;
@@ -587,37 +670,74 @@ void TerrainPass::recordCache(VkCommandBuffer cmd, VkExtent2D extent, const void
     vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, texelBlendPipeline_);
     vkCmdDispatchIndirect(cmd, list_, 16);
     readers = VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT;
+    vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, stepQueries_, 8);
+    giRan_ = gi;
+  } else {
+    vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, stepQueries_, 8);
+    giRan_ = false;
   }
   mb.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
   mb.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
   vkCmdPipelineBarrier(cmd, readers, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, 0, 1, &mb, 0, nullptr, 0, nullptr);
   vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, stepQueries_, 4);
+  // GI's surface cache (texelgi.slang): the entries due listed, then lit,
+  // after the blend asked for them and wrote the texels' light. After the
+  // barrier above, so the main pass doesn't wait for it: a few of its
+  // threads march far, and they'd hold the frame up; it runs beside the
+  // main pass, and the next frame's blend reads it. (Its time can't be
+  // stamped apart: texelcache's GI is ~0, the frame's total says.)
+  if (giRan_) {
+    mb.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+    mb.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
+    vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &mb, 0,
+                         nullptr, 0, nullptr);
+    if (giLeafPipeline_ && leafCount_ > 0 && leafAskSet_) {
+      // The leaves near the player ask for their faces' entries (leaves.slang reads them).
+      vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, giLeafPipeline_);
+      vkCmdDispatch(cmd, (leafCount_ + 63) / 64, 1, 1);
+      vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &mb, 0,
+                           nullptr, 0, nullptr);
+    }
+    vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, giPickPipeline_);
+    vkCmdDispatch(cmd, (giSlots_ + 255) / 256, 1, 1);
+    vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &mb, 0,
+                         nullptr, 0, nullptr);
+    vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, giArgsPipeline_);
+    vkCmdDispatch(cmd, 1, 1, 1);
+    mb.dstAccessMask = VK_ACCESS_INDIRECT_COMMAND_READ_BIT | VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
+    vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                         VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &mb, 0, nullptr,
+                         0, nullptr);
+    vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, giPipeline_);
+    vkCmdDispatchIndirect(cmd, gi_, 16);
+  }
   vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, stepQueries_, 5);
 }
 
 // Profiling the terrain's steps: the last frame's times read, the queries
 // reset, the frame's start stamped (6; the cache's steps 0-5, the main
-// pass's end 7). texelcache prints them.
+// pass's end 7, the blend's end 8). texelcache prints them.
 void TerrainPass::beginSteps(VkCommandBuffer cmd) {
   if (!stepQueries_) {
     VkQueryPoolCreateInfo qi{VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO};
     qi.queryType = VK_QUERY_TYPE_TIMESTAMP;
-    qi.queryCount = 8;
+    qi.queryCount = 9;
     if (vkCreateQueryPool(gpu_->device, &qi, nullptr, &stepQueries_) != VK_SUCCESS) return;
   } else if (stepsWritten_) {
-    uint64_t t[16] = {};  // each with its availability
-    vkGetQueryPoolResults(gpu_->device, stepQueries_, 0, 8, sizeof t, t, 2 * sizeof(uint64_t),
+    uint64_t t[18] = {};  // each with its availability
+    vkGetQueryPoolResults(gpu_->device, stepQueries_, 0, 9, sizeof t, t, 2 * sizeof(uint64_t),
                           VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WITH_AVAILABILITY_BIT);
     bool ready = true;  // a frame still in flight keeps the last times
-    for (int i = 0; i < 8; ++i) ready = ready && t[2 * i + 1] != 0;
+    for (int i = 0; i < 9; ++i) ready = ready && t[2 * i + 1] != 0;
     auto ms = [&](int a, int b) { return static_cast<double>(t[2 * b] - t[2 * a]) * gpu_->caps.timestampPeriod / 1e6; };
     if (ready) {
       stepMs_[0] = ms(6, 0);
-      for (int i = 0; i < 4; ++i) stepMs_[1 + i] = ms(i, i + 1);
+      for (int i = 0; i < 3; ++i) stepMs_[1 + i] = ms(i, i + 1);
+      stepMs_[4] = ms(3, 8);  // the sun, the sky, the lights and the blend
       stepMs_[5] = ms(4, 7);
     }
   }
-  vkCmdResetQueryPool(cmd, stepQueries_, 0, 8);
+  vkCmdResetQueryPool(cmd, stepQueries_, 0, 9);
   vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, stepQueries_, 6);
   stepsWritten_ = true;
 }
@@ -630,6 +750,17 @@ std::string TerrainPass::cacheSummary() const {
   if (!cacheWanted_) return "texel cache: off (Tier B and A: the `texelcache` module)";
   return std::format("texel cache: before it {:.2f} ms; keys {:.2f}, insert {:.2f}, shade {:.2f}, sun {:.2f}; the main pass {:.2f}; the visible-texel table, {} slots for {} x {} pixels", stepMs_[0], stepMs_[1], stepMs_[2], stepMs_[3], stepMs_[4], stepMs_[5], slots_, cacheExtent_.width,
                      cacheExtent_.height);
+}
+
+std::string TerrainPass::giSummary() const {
+  if (!cacheWanted_ || !gi_) return "gi: off (Tier B and A: the `gi` module, with the texel cache and the field's sun)";
+  if (!frame_.gi) return "gi: off (`gi 0` or a module it needs is off)";
+  if (!giRan_ || !giReadMapped_) return std::format("gi: starting ({} slots)", giSlots_);
+  vmaInvalidateAllocation(gpu_->allocator, giReadMemory_, 0, 64);
+  const uint32_t* c = giReadMapped_;
+  return std::format("gi: {} entries of {} slots ({:.0f}%), {} lit a frame, {} asks out of probes (it runs beside the main pass: "
+                     "`gi 0` against `gi 1` in perf stats is its cost); gi_strength {:.2f}, gi_floor {:.2f}, gi_slices {}",
+                     c[8], giSlots_, 100.0 * c[8] / giSlots_, c[9], c[10], frame_.giStrength, frame_.giFloor, frame_.giSlices);
 }
 
 }  // namespace bxbe

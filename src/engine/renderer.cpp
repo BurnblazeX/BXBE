@@ -1,5 +1,7 @@
 #include "engine/renderer.h"
 
+#include "engine/hitch.h"
+
 #include <SDL3/SDL.h>
 
 #include <algorithm>
@@ -16,6 +18,9 @@ namespace bxbe {
 namespace {
 
 constexpr VkClearColorValue kClear{{0.06f, 0.07f, 0.09f, 1.0f}};
+// Auto exposure's histogram (shaders/exposure.slang): its bins over log2 luminance.
+constexpr int kMeterBins = 128;
+constexpr double kMeterLogMin = -16.0, kMeterLogMax = 8.0;
 
 class TestPatternModule : public Module {
  public:
@@ -62,11 +67,11 @@ class AutoExposureModule : public Module {
  public:
   std::string_view name() const override { return "autoexposure"; }
   std::string_view help() const override {
-    return "auto exposure: the scene's mean log luminance metered on a 64 x 64 grid, eased toward middle grey";
+    return "auto exposure: a histogram of the scene's log luminance (the middle counting most), its mean between "
+           "two percentiles eased toward middle grey";
   }
   std::string_view fallback() const override { return "the fixed exposure (cvar exposure)"; }
   ModuleNeeds needs() const override { return {{"tonemap"}, Tier::B, {}}; }
-  bool onByDefault() const override { return false; }
 };
 
 class FieldModule : public Module {
@@ -87,6 +92,16 @@ class TexelCacheModule : public Module {
   ModuleNeeds needs() const override {
     return {{"terrain"}, Tier::B, {{"fragment storage writes", [](const DeviceCaps& c) { return c.fragmentStoresAndAtomics; }}}};
   }
+};
+
+class GIModule : public Module {
+ public:
+  std::string_view name() const override { return "gi"; }
+  std::string_view help() const override {
+    return "Tier B's bounce: a surface cache of Grid faces lit through the field, its rays reading the texel cache";
+  }
+  std::string_view fallback() const override { return "no bounce (the sky's floor stands in)"; }
+  ModuleNeeds needs() const override { return {{"texelcache", "fieldsun"}, Tier::B, {}}; }
 };
 
 class FieldSunModule : public Module {
@@ -142,6 +157,7 @@ Renderer::Renderer(ModuleRegistry& modules, RecordFn uiPass)
   modules_.add(std::make_unique<FieldModule>());
   modules_.add(std::make_unique<FieldSunModule>());
   modules_.add(std::make_unique<TexelCacheModule>());
+  modules_.add(std::make_unique<GIModule>());
   modules_.add(std::make_unique<ToneMapModule>());
   modules_.add(std::make_unique<AutoExposureModule>());
 
@@ -191,7 +207,7 @@ Renderer::Renderer(ModuleRegistry& modules, RecordFn uiPass)
   fieldView.when = [this] { return field_.viewing(); };
   graph_.addPass(std::move(fieldView));
 
-  // Auto exposure's meter (shaders/exposure.slang): this frame slot's sum, read when it comes round.
+  // Auto exposure's meter (shaders/exposure.slang): this frame slot's histogram, read when it comes round.
   PassDesc meter;
   meter.name = "exposure meter";
   meter.module = "autoexposure";
@@ -199,7 +215,7 @@ Renderer::Renderer(ModuleRegistry& modules, RecordFn uiPass)
   meter.uses = {{scene_, Access::ComputeRead}};
   meter.record = [this](VkCommandBuffer cmd, const PassContext& ctx) {
     if (!p_->meter || !p_->meterBuffer) return;
-    vkCmdFillBuffer(cmd, p_->meterBuffer, ctx.frame * 8ull, 8, 0u);
+    vkCmdFillBuffer(cmd, p_->meterBuffer, ctx.frame * kMeterBins * 4ull, kMeterBins * 4ull, 0u);
     VkMemoryBarrier mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
     mb.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
     mb.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
@@ -209,7 +225,7 @@ Renderer::Renderer(ModuleRegistry& modules, RecordFn uiPass)
     vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, p_->meterLayout, 0, 1, &p_->meterSet, 0, nullptr);
     const uint32_t push[4] = {ctx.extent.width, ctx.extent.height, ctx.frame, 0};
     vkCmdPushConstants(cmd, p_->meterLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof push, push);
-    vkCmdDispatch(cmd, 8, 8, 1);
+    vkCmdDispatch(cmd, (ctx.extent.width / 4 + 15) / 16, (ctx.extent.height / 4 + 15) / 16, 1);  // a pixel a 4 x 4 block
     mb.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
     mb.dstAccessMask = VK_ACCESS_HOST_READ_BIT;
     vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_HOST_BIT, 0, 1, &mb, 0, nullptr, 0,
@@ -537,6 +553,8 @@ void Renderer::setScene(const World* world, const TerrainFrame& frame) {
   TerrainFrame f = frame;
   f.boxLight = f.boxLight && modules_.active("boxlight");
   f.voxelAO = modules_.active("voxelao");
+  f.gi = modules_.active("gi");
+  f.giStrength = giStrength_, f.giFloor = giFloor_, f.giSlices = giSlices_, f.giView = giView_;
   terrain_.setFrame(f);
   field_.setWorld(world);
   field_.setFrame(f.viewProjection, f.focus);
@@ -545,8 +563,12 @@ void Renderer::setScene(const World* world, const TerrainFrame& frame) {
 void Renderer::update(bool watchShaders) {
   if (!gpu_) return;
   terrain_.setTexelCache(modules_.active("texelcache"));
-  terrain_.update();
+  {
+    HITCH_SCOPE("terrain: update");
+    terrain_.update();
+  }
   if (modules_.active("field")) {
+    HITCH_SCOPE("field: update");
     field_.update();
   } else {
     field_.release();
@@ -570,11 +592,30 @@ bool Renderer::reloadShaders() {
   return ok;
 }
 
-// Auto exposure (WebBXB core/exposure.js): this slot's meter from its last
-// use (its fence has passed), the target EV, and the ease toward it.
+// The mean log2 luminance of a histogram (shaders/exposure.slang's bins)
+// between two percentiles of its weight: the darkest low and brightest
+// 1 - high left out. NaN when it's empty.
+static double meterMean(const uint32_t* bins, double low, double high) {
+  double total = 0;
+  for (int b = 0; b < kMeterBins; ++b) total += bins[b];
+  if (total <= 0) return std::nan("");
+  const double from = total * std::clamp(low, 0.0, 1.0), to = total * std::clamp(std::max(high, low + 0.01), 0.0, 1.0);
+  double at = 0, sum = 0, weight = 0;
+  for (int b = 0; b < kMeterBins; ++b) {
+    const double take = std::max(0.0, std::min(at + bins[b], to) - std::max(at, from));
+    sum += take * (kMeterLogMin + (b + 0.5) * (kMeterLogMax - kMeterLogMin) / kMeterBins);
+    weight += take;
+    at += bins[b];
+  }
+  return weight > 0 ? sum / weight : std::nan("");
+}
+
+// Auto exposure (WebBXB core/exposure.js, metered by a histogram): this
+// slot's meter from its last use (its fence has passed), the target EV, and
+// the ease toward it (headless: a fixed step a frame, so a run is the same each time).
 void Renderer::updateExposure(uint32_t frame) {
   const uint64_t now = SDL_GetTicksNS();
-  const double dt = exposureAt_ ? static_cast<double>(now - exposureAt_) / 1e9 : 0.0;
+  const double dt = exposure_.step > 0 ? exposure_.step : exposureAt_ ? static_cast<double>(now - exposureAt_) / 1e9 : 0.0;
   exposureAt_ = now;
   if (!modules_.active("autoexposure") || !p_->meterWords) {
     exposureEV_ = exposure_.fixed;
@@ -583,10 +624,12 @@ void Renderer::updateExposure(uint32_t frame) {
   if (frame < meterPending_.size() && meterPending_[frame]) {
     meterPending_[frame] = false;
     vmaInvalidateAllocation(gpu_->allocator, p_->meterMemory, 0, VK_WHOLE_SIZE);
-    const uint32_t sum = p_->meterWords[frame * 2], count = p_->meterWords[frame * 2 + 1];
-    if (count) {
-      const double meanLog2 = static_cast<double>(sum) / count / 256.0 - 16.0;
-      exposureTarget_ = std::clamp(std::log2(0.18) - meanLog2 + exposure_.bias, exposure_.minEV, exposure_.maxEV);
+    const double meanLog2 = meterMean(p_->meterWords + static_cast<size_t>(frame) * kMeterBins, exposure_.low, exposure_.high);
+    if (!std::isnan(meanLog2)) {
+      meteredLog2_ = meanLog2;
+      double ev = std::log2(0.18) - meanLog2 + exposure_.bias;
+      if (ev > exposure_.anchor) ev = exposure_.anchor + (ev - exposure_.anchor) * exposure_.adapt;
+      exposureTarget_ = std::clamp(ev, exposure_.minEV, exposure_.maxEV);
       metered_ = true;
     }
   }
@@ -597,6 +640,16 @@ void Renderer::updateExposure(uint32_t frame) {
   const double tau = exposureTarget_ > exposureEV_ ? exposure_.brighten : exposure_.darken;
   exposureEV_ = tau > 0 ? exposureEV_ + (exposureTarget_ - exposureEV_) * (1 - std::exp(-std::max(0.0, dt) / tau))
                         : exposureTarget_;
+}
+
+std::string Renderer::exposureSummary() const {
+  if (!modules_.active("autoexposure")) return std::format("auto exposure: off (`autoexposure 1`); the exposure {:+.2f} EV", exposureEV_);
+  if (!metered_) return std::format("auto exposure: metering (the exposure {:+.2f} EV till then)", exposureEV_);
+  const double full = std::log2(0.18) - meteredLog2_ + exposure_.bias;
+  return std::format("auto exposure: {:+.2f} EV, easing to {:+.2f} (in full {:+.2f}: past {:+.1f} it takes {:.0f}% of the rest; the "
+                     "scene's mean log2 luminance {:.2f} between its {:.0f}% and {:.0f}%, bias {:+.2f}, {:+.1f} to {:+.1f})",
+                     exposureEV_, exposureTarget_, full, exposure_.anchor, exposure_.adapt * 100, meteredLog2_, exposure_.low * 100,
+                     exposure_.high * 100, exposure_.bias, exposure_.minEV, exposure_.maxEV);
 }
 
 bool Renderer::createMeter() {
@@ -626,7 +679,7 @@ bool Renderer::createMeter() {
   da.pSetLayouts = &p_->meterSetLayout;
   if (vkAllocateDescriptorSets(dev, &da, &p_->meterSet) != VK_SUCCESS) return false;
   VkBufferCreateInfo bi{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
-  bi.size = 8 * RenderTarget::kFramesInFlight;
+  bi.size = kMeterBins * 4ull * RenderTarget::kFramesInFlight;
   bi.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
   VmaAllocationCreateInfo ai{};
   ai.usage = VMA_MEMORY_USAGE_AUTO;

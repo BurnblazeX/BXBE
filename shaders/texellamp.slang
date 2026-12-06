@@ -4,8 +4,8 @@
 // they'd light (its albedo, AO, contact and the aerial's share: the slot's
 // lamp part, two words from params.lampAt, the fourth half 1 with the cards);
 // here each listed texel takes fieldLampsAt (fieldlamp.slang: the falloff,
-// N.L, the cards, and each light's shadow, kept in the slot's lanes and
-// marched again when its light moved) times its part into its colour. Before
+// N.L, the cards, each light's shadow, kept in the slot's lanes and
+// marched again when its light moved, and the smoke on its way, each frame) times its part into its colour. Before
 // the blend (texelsun.slang blendMain), alongside the sun's and sky's marches
 // (other words of the slot). Dispatched only while there are lights.
 
@@ -16,6 +16,8 @@
 #include "lightcards.slang"
 #define FIELD_LAMP_CARDS
 #define FIELD_LAMP_CACHE
+#include "smokecommon.slang"
+#define FIELD_LAMP_SMOKE
 #include "fieldlamp.slang"
 
 [shader("compute")]

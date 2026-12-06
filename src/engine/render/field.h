@@ -25,7 +25,10 @@
 // the bricks full (every voxel solid, nothing stored); then the Grid cells
 // holding leaves, a bit each (block.h cellAt), and those holding glass; then
 // the glass's images (its material's number + 1 in the glass pool; 0 none:
-// white). A brick is 16 u32s,
+// white); after the band's words (below), the albedos GI's surface cache
+// lights a face with (texelgi.slang): its block's material's number + 1 in
+// the albedo pool (six faces' means, linear RGB8; 0 none) and the mean of
+// its models' textures (linear RGB8, the top byte 1; 0 none). A brick is 16 u32s,
 // b³ bits used, voxel (x, y, z) bit x + b (y + b z). An empty tile's masks are
 // zero; a tile of full blocks stores nothing.
 //
@@ -72,13 +75,14 @@ struct FieldLayout {
   int bricks = 3;   // along a tile, in bricks
   int words = 1;    // u32s of a tile's brick mask
   int leafWords = 1;  // u32s of a tile's leaf mask, and of its glass mask (a bit a Grid cell)
-  int stride() const { return 3 + 3 * words + 2 * leafWords; }  // u32s of a tile's entry
+  int stride() const { return 6 + 3 * words + 2 * leafWords; }  // u32s of a tile's entry
   // Where in an entry: the leaf mask, the glass mask, the glass's image, the first band brick, the band mask.
   int leafAt() const { return 1 + 2 * words; }
   int glassAt() const { return 1 + 2 * words + leafWords; }
   int imageAt() const { return 1 + 2 * words + 2 * leafWords; }
   int distFirstAt() const { return 2 + 2 * words + 2 * leafWords; }
   int distMaskAt() const { return 3 + 2 * words + 2 * leafWords; }
+  int albedoAt() const { return 3 + 3 * words + 2 * leafWords; }  // the block's albedos, the models', the leaves'
   int tileBricks() const { return bricks * bricks * bricks; }
   double voxelMetres() const;
 };
@@ -97,6 +101,7 @@ inline constexpr double kSunPenumbraCap = 0.75;
 double sunPenumbraCapVoxels(double voxelMetres);
 inline constexpr int kDistWords = 64;  // u32s of a band brick: 4 bits a voxel  // tile columns a side of a group (its top skips them together)  // u32s of a brick: 512 bits
 inline constexpr uint32_t kNoBricks = 0xFFFFFFFF;
+inline constexpr uint32_t kKnownAlbedo = 0x01000000;  // an albedo word's top byte: set
 // How much light a metre of leaves lets through, as exp(-k metres): kLeafPass a box light cell.
 double leafExtinction();
 
@@ -139,6 +144,10 @@ class Field {
   static size_t imageWords();    // a material's: six faces of kTextureTexels² u32s (linear RGB8)
   // Material m's images' word, made from the art the first time (0: white, or no art).
   uint32_t glassSlot(MaterialId m, const TerrainArt* art);
+  std::vector<uint32_t> albedos;      // the albedo pool: by slot, six faces' mean albedo (linear RGB8, kKnownAlbedo set)
+  std::vector<uint32_t> albedoSlots;  // by material: its number + 1 in albedos, UINT32_MAX not looked at yet
+  // Material m's albedos' word, made from the art the first time (0: no art; the surface cache takes grey).
+  uint32_t albedoSlot(MaterialId m, const TerrainArt* art);
   void findTop(int lx, int lz);           // a column's top worked out again
 };
 

@@ -28,6 +28,8 @@ smoke.field  smokefield.slang smokeMain compute
 boxlight.room boxlight.slang roomMain compute
 boxlight.roomease boxlight.slang roomEase compute
 boxlight.lamp boxlight.slang lampMain compute
+boxcarry.bricks boxcarry.slang bricksMain compute
+boxcarry.runs boxcarry.slang runsMain compute
 smoke.vert   smoke.slang     vsMain  vertex
 smoke.frag   smoke.slang     fsMain  fragment
 leaves.vert  leaves.slang    vsMain  vertex
@@ -55,4 +57,8 @@ texel.lamp   texellamp.slang lampMain compute
 texel.sun    texelsun.slang  sunMain compute
 texel.blend  texelsun.slang  blendMain compute
 texel.sky    texelsun.slang  skyMain compute
+texel.gipick texelgi.slang   pickMain compute
+texel.gileaf texelgi.slang   leafAskMain compute
+texel.giargs texelgi.slang   argsMain compute
+texel.gi     texelgi.slang   updateMain compute
 exposure.meter exposure.slang meterMain compute

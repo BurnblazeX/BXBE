@@ -29,6 +29,7 @@ SidePanel::SidePanel(Host& host, Editor& editor, const Cvar& phone) : host_(host
     cvarControl(cvars, "debug_hitboxes", "hitboxes");
     cvarControl(cvars, "debug_occupancy", "occupancy");
     cvarControl(cvars, "field_view", "field (tier b)");
+    cvarControl(cvars, "gi_view", "GI (tier b)");
   });
   addDebugSection("View", [&cvars] {
     cvarControl(cvars, "tier");
@@ -49,6 +50,10 @@ SidePanel::SidePanel(Host& host, Editor& editor, const Cvar& phone) : host_(host
     cvarControl(cvars, "sun_map", "far sun shadow");
     cvarControl(cvars, "sun_slices", "stale sun: a frame in", true);
     cvarControl(cvars, "sky_slices", "sky rays: a frame in", true);
+    cvarControl(cvars, "gi", "GI (bounce)");
+    cvarControl(cvars, "gi_strength", "GI strength", true);
+    cvarControl(cvars, "gi_floor", "GI floor", true);
+    cvarControl(cvars, "gi_slices", "GI entries: a frame in", true);
     ImGui::SeparatorText("tier c");
     cvarControl(cvars, "boxlight", "box light");
     cvarControl(cvars, "voxelao", "voxel AO");
@@ -65,6 +70,10 @@ SidePanel::SidePanel(Host& host, Editor& editor, const Cvar& phone) : host_(host
     cvarControl(cvars, "exposure_max", "auto: brightest (EV)", true);
     cvarControl(cvars, "exposure_dark", "auto: into the dark (s)", true);
     cvarControl(cvars, "exposure_light", "auto: into the light (s)", true);
+    cvarControl(cvars, "exposure_low", "auto: dark share left out", true);
+    cvarControl(cvars, "exposure_high", "auto: metered up to", true);
+    cvarControl(cvars, "exposure_anchor", "auto: adapts in full to (EV)", true);
+    cvarControl(cvars, "exposure_adapt", "auto: share past that", true);
   });
   addDebugSection("Sky", [&cvars] {  // render/skylight.h
     cvarControl(cvars, "sky_brightness", "brightness", true);

@@ -27,9 +27,13 @@ struct Params {
 [[vk::binding(14, 0)]] StructuredBuffer<uint> fieldTiles;
 [[vk::binding(15, 0)]] StructuredBuffer<uint> fieldBricks;
 #include "fieldcommon.slang"
-#include "fieldlamp.slang"
 #include "smokecommon.slang"
+#define FIELD_LAMP_SMOKE
+#include "fieldlamp.slang"
 #include "skycommon.slang"
+#include "texelkey.slang"
+#define GI_READ
+#include "gicommon.slang"
 
 static const float kPi = 3.14159265;
 static const float kFrame = 32.0;           // pixels a side
@@ -41,7 +45,14 @@ struct VertexOut {
   float4 position : SV_Position;
   float2 uv : TEXCOORD0;  // across the frame, 0..1, v up
   nointerpolation float sky : TEXCOORD1;  // how much of the sky the sprite sees (Tier B: spriteSky)
+  nointerpolation float3 bounce : TEXCOORD2;  // Tier B's GI: the bounce on its rounded body, gained
 };
+
+// Tier B's GI: the bounce the sprite takes, from its middle, kSpriteBounceRays
+// rays all round reading the entries of the faces they hit (gicommon.slang
+// giBounceAround), as its sky: the same every vertex and frame.
+static const uint kSpriteBounceRays = 32;
+static const float kSpriteBounceReach = 16.0;  // metres
 
 // Tier B: the sky a sprite sees, as the texel cache's sky rays (texelsun.slang
 // skyMain) but a whole sprite at once: kSpriteSkyRays fixed directions over
@@ -99,6 +110,9 @@ VertexOut vsMain(uint vertex : SV_VulkanVertexID) {
   out.uv = uv;
   out.sky = 1.0;
   if (kFieldSun && (uint(params.light.z) & 4u) != 0u) out.sky = spriteSky(params.card.xyz);
+  out.bounce = float3(0.0, 0.0, 0.0);
+  if (kFieldSun && giGain() > 0.0)
+    out.bounce = giBounceAround(params.card.xyz + float3(0.0, 0.75, 0.0), kSpriteBounceRays, kSpriteBounceReach) * giGain();
   // Tier B: the smoke over it (Tier C's box light walks have it).
   if (kFieldSun && clouds.head.y > 0.5) out.sky *= smokeSky(params.card.xyz + float3(0.0, 0.5, 0.0));
   return out;
@@ -118,7 +132,7 @@ float4 fsMain(VertexOut in) : SV_Target {
   lit.lamp = float3(0.0, 0.0, 0.0);
   if ((uint(params.light.z) & 1u) != 0) lit = boxLitAt(params.card.xyz + float3(0.0, 0.01, 0.0), float3(0.0, 1.0, 0.0));
   // A rounded body: the mean of the ambient over its normals.
-  const float3 ambient = skyIrradianceMean() * (kAmbientDiffuse * lerp(params.light.y, 1.0, lit.sky));
+  const float3 ambient = skyIrradianceMean() * (kAmbientDiffuse * lerp(params.light.y, 1.0, lit.sky)) + in.bounce * kAmbientDiffuse;
   if (kFieldSun && params.sun.w > 0.0 && params.sun.y > 0.0) {
     // The pixel's centre on the card (vsMain's mapping), a voxel toward the
     // sun: the field's shadow there, in whole sprite pixels.

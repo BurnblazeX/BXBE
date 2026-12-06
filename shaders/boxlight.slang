@@ -69,7 +69,7 @@ struct Params {
 #include "lampcommon.slang"
 
 #include "smokecommon.slang"
-// Per smoke cube, three float4: the sun direct, the sun scattered in the smoke, the sky (smoke.slang).
+// Per smoke cube, four float4: the sun direct, the sun scattered in the smoke, the sky, (Tier B's bounce) (smoke.slang).
 [[vk::binding(3, 1)]] RWStructuredBuffer<float4> smokeLight;
 
 // A light cell's centre in world metres.
@@ -419,9 +419,10 @@ void smokeMain(uint3 id: SV_DispatchThreadID) {
     // The lights, their irradiance (the w's: smoke.slang).
     if (inside && lamps[0].x > 0.5) lamp = lampsOn(c, p).rgb * lamps[0].y;
   }
-  smokeLight[3 * i] = float4(direct, lamp.r);
-  smokeLight[3 * i + 1] = float4(scattered, lamp.g);
-  smokeLight[3 * i + 2] = float4(iso, lamp.b);
+  smokeLight[4 * i] = float4(direct, lamp.r);
+  smokeLight[4 * i + 1] = float4(scattered, lamp.g);
+  smokeLight[4 * i + 2] = float4(iso, lamp.b);
+  smokeLight[4 * i + 3] = float4(0.0, 0.0, 0.0, 0.0);  // GI's bounce: Tier B's
 }
 
 // --- The room meter (WebBXB gpu/roommeter.js) ---

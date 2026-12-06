@@ -82,6 +82,7 @@ void evictMain(uint3 id: SV_DispatchThreadID) {
     table[s * 4u + 3u] = 0u;
     for (uint i = 0u; i < 4u; ++i) table[params.lamps + s * 4u + i] = 0u;
     for (uint i = 0u; i < 4u; ++i) table[params.lamps + (params.mask + 1u) * 4u + s * 4u + i] = 0u;  // the sky's
+    table[(params.mask + 1u) * 23u + s] = 0u;  // GI's bounce, eased (texelsun.slang blendMain)
   } else if (params.restart != 0u) {
     table[s * 4u + 3u] = 0u;
   }

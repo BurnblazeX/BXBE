@@ -58,6 +58,7 @@
 
 #include <array>
 #include <map>
+#include <memory>
 #include <cstdint>
 #include <future>
 #include <optional>
@@ -154,6 +155,14 @@ struct TerrainFrame {
   double lampLightField = 2.4;  // Tier B's lights' (fieldlamp.slang), at the flame
   int skyView = 0;              // debug: 1 the sky each texel sees, 2 its AO, 3 its lit ground, as grey (texelsun.slang)
   bool skyOcclusion = true;     // Tier B's texel cache: the sky's rays (AO and the sky seen); off, the ambient open
+  // Tier B's GI (the `gi` module: shaders/texelgi.slang, gicommon.slang): on, a
+  // gain a bounce, its entries lit a frame in so many, and the debug views
+  // (1 the bounce on grey, 2 the entries' light).
+  bool gi = false;
+  double giStrength = 1;
+  double giFloor = 0.05;  // the sky's floor with GI on
+  int giSlices = 2;
+  int giView = 0;
   bool boxLight = true;   // off: the sun unshadowed, the sky open
   bool voxelAO = true;    // the corners' Grid AO (Tier C)
   SkyFrame sky;                // the sky's light, its view and the aerial (render/skylight.h)
@@ -202,6 +211,7 @@ class TerrainPass {
   // The texel cache (Tier B's `texelcache`): on or off.
   void setTexelCache(bool on);
   std::string cacheSummary() const;
+  std::string giSummary() const;  // GI's surface cache: entries, lit, asks that ran out, its time
   // Tier B's far sun shadow (terrain_sunmap.cpp): side -1 off, 0 one hard
   // tap, else the softening grid's widest (4, 6, 8); reach, metres the
   // field's march goes before the map takes over.
@@ -246,7 +256,15 @@ class TerrainPass {
   // A build made the light's: uploaded, and walked. carry: a moved window, the
   // old light's cells it shares copied across (recordCarry) and the rest
   // walked over frames.
-  bool installLight(BoxLightBuild b, uint64_t revision, bool carry);
+  // What a moved window's build thread works out besides the build, so the
+  // install has less to do on the main thread: the carry from the build it
+  // started from (taken only if that's still the one installed), and the walks' tables.
+  struct LightPrep {
+    std::shared_ptr<const BoxLightBuild> from;
+    std::optional<BoxCarry> carry;
+    std::vector<uint32_t> solidBits, zStarts;
+  };
+  bool installLight(BoxLightBuild b, uint64_t revision, bool carry, LightPrep* prep = nullptr);
   void recordCarry(VkCommandBuffer cmd);
   void freeCarry();
   // The window moved when the player nears its side: a build started off the
@@ -427,9 +445,19 @@ class TerrainPass {
   VkPipelineLayout sunLayout_ = VK_NULL_HANDLE;
   VkDescriptorSet sunSet_ = VK_NULL_HANDLE;
   VkPipeline argsPipeline_ = VK_NULL_HANDLE, texelSunPipeline_ = VK_NULL_HANDLE, texelBlendPipeline_ = VK_NULL_HANDLE;
+  // GI's surface cache (shaders/gicommon.slang): its buffer, a slot an eighth
+  // of the texel table's; its counters copied back each frame (giSummary).
+  VkBuffer gi_ = VK_NULL_HANDLE, giRead_ = VK_NULL_HANDLE;
+  VmaAllocation giMemory_ = VK_NULL_HANDLE, giReadMemory_ = VK_NULL_HANDLE;
+  const uint32_t* giReadMapped_ = nullptr;
+  uint32_t giSlots_ = 0;
+  bool giRan_ = false;  // last frame ran it (its counters mean something)
+  VkPipeline giPickPipeline_ = VK_NULL_HANDLE, giArgsPipeline_ = VK_NULL_HANDLE, giPipeline_ = VK_NULL_HANDLE;
+  VkPipeline giLeafPipeline_ = VK_NULL_HANDLE;  // the leaves ask for their entries (texelgi.slang leafAskMain)
+  bool leafAskSet_ = false;                     // the sun set's 13 holds the leaf quads
   VkQueryPool stepQueries_ = VK_NULL_HANDLE;  // profiling: the cache's steps
   bool stepsWritten_ = false;
-  double stepMs_[6] = {};  // before the cache, its keys, insert, shade, sun; the main pass
+  double stepMs_[7] = {};  // before the cache, its keys, insert, shade, sun; the main pass; GI
   VkPipeline keyPipeline_ = VK_NULL_HANDLE, keyCutPipeline_ = VK_NULL_HANDLE, keyModelPipeline_ = VK_NULL_HANDLE;
   VkPipeline shadePipeline_ = VK_NULL_HANDLE, shadeModelPipeline_ = VK_NULL_HANDLE, readPipeline_ = VK_NULL_HANDLE;
   // Interiors: the lift mask (set 0, binding 7) and the faces lifted blocks hide.
@@ -502,7 +530,7 @@ class TerrainPass {
   std::vector<ModelBox> modelBoxes_;
   // The last box light build, kept so an edit updates it rather than building
   // it all again (updateBoxLight): the world, revision and model boxes it was of.
-  BoxLightBuild lightBuild_;
+  std::shared_ptr<const BoxLightBuild> lightBuild_;
   bool lightBuilt_ = false, lightFull_ = true;  // full: the next build is whole (new art)
   const World* lightWorld_ = nullptr;
   uint64_t lightRevision_ = 0;
@@ -513,14 +541,15 @@ class TerrainPass {
   std::optional<std::array<int, 2>> lightCentre_;
   uint64_t lightLoads_ = UINT64_MAX;
   struct LightJob {
-    std::future<BoxLightBuild> result;
+    std::future<std::pair<BoxLightBuild, LightPrep>> result;
     const World* world = nullptr;
     uint64_t revision = 0, models = 0;
     std::array<int, 2> centre{};
   };
   std::optional<LightJob> lightJob_;
   // The old light while a moved window's takes over: its images and per-cell
-  // buffers, copied from in the first frame (recorded), freed after it.
+  // buffers, copied from in the first frame (recorded, shaders/boxcarry.slang),
+  // freed once that frame is surely done (kCarryFrames records on).
   struct LightCarry {
     VkImage light = VK_NULL_HANDLE, tint = VK_NULL_HANDLE;
     VmaAllocation lightMemory = VK_NULL_HANDLE, tintMemory = VK_NULL_HANDLE;
@@ -529,7 +558,10 @@ class TerrainPass {
     std::array<VmaAllocation, 4> memory{};
     std::array<int, 3> atlas{1, 1, 1};
     bool glassy = false, recorded = false;
+    uint64_t recordedAt = 0;  // recordCount_ when it was
     BoxCarry carry;
+    VkBuffer pairs = VK_NULL_HANDLE, runs = VK_NULL_HANDLE;  // carry's bricks and runs, for the kernels
+    VmaAllocation pairsMemory = VK_NULL_HANDLE, runsMemory = VK_NULL_HANDLE;
   };
   std::optional<LightCarry> carry_;
   bool rollSky_ = false;            // the roll walks the sky too (a moved window)
@@ -544,6 +576,13 @@ class TerrainPass {
   // their walk, and its texture and per-cell buffer (for the room meter).
   const Lights* lights_ = nullptr;
   VkPipeline lampPipeline_ = VK_NULL_HANDLE;
+  // The carry's kernels (shaders/boxcarry.slang), their set (written as a window moves) and layout.
+  VkPipeline carryBricksPipeline_ = VK_NULL_HANDLE, carryRunsPipeline_ = VK_NULL_HANDLE;
+  VkDescriptorSetLayout carrySetLayout_ = VK_NULL_HANDLE;
+  VkDescriptorPool carryPool_ = VK_NULL_HANDLE;
+  VkDescriptorSet carrySet_ = VK_NULL_HANDLE;
+  VkPipelineLayout carryLayout_ = VK_NULL_HANDLE;
+  uint64_t recordCount_ = 0;  // record() calls: frames recorded
   VkPipeline cardPipeline_ = VK_NULL_HANDLE;  // the cards' sun shadows into the light cells (boxlight.slang cardMain)
   VkBuffer cardedBuffer_ = VK_NULL_HANDLE;    // per cell: 1 where a card shadowed it
   VmaAllocation cardedMemory_ = VK_NULL_HANDLE;
@@ -590,7 +629,7 @@ class TerrainPass {
   bool lightReady_ = false;  // the texture has been walked at least once
   bool walkSky_ = false, walkSun_ = false, composeSun_ = false, composeFull_ = false;
   // Work spread over frames: where compose and the smoke light go on from, and this frame's share of a tick.
-  uint32_t composeCursor_ = 0, smokeCursor_ = 0;
+  uint32_t composeCursor_ = 0, smokeCursor_ = 0, smokeBounceCursor_ = 0;
   double sliceShare_ = 1, slicedAt_ = 0;
   uint64_t sunWalks_ = 0;  // since the world was built
   int walkEveryFrame_ = 0;

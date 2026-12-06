@@ -72,6 +72,7 @@
 #include "fieldcommon.slang"
 #include "skycommon.slang"
 #include "smokecommon.slang"
+#include "gicommon.slang"
 static const uint kSmokeSkyTexelRays = 8;
 static const float kSmokeSkyEase = 0.2;  // a frame's share of the kept smoke sky: ~70 rays' worth, a few frames behind
 
@@ -298,8 +299,8 @@ void skyMain(uint3 id: SV_DispatchThreadID) {
       ao += min(h.t * voxel / kAOReach, 1.0);
       // The ground out in the open (the ambient's lower half: nothing over
       // the air above the hit), else a roof, a wall or a room.
-      if (d.y >= 0.0) {
-        seen = 0.0;
+      if (d.y >= 0.0 || (params.giFlags & 1u) != 0u) {
+        seen = 0.0;  // with GI, the ground's light is the bounce's (the entries' rays bring it)
       } else {
         const float3 up = o + d * max(h.t - 1.0, 0.0);
         if (fieldMarch(up, float3(0.0, 1.0, 0.0), reach, steps, tiles, 0.0).hit) {
@@ -385,8 +386,10 @@ void blendMain(uint3 id: SV_DispatchThreadID) {
       bentSum = float3(halfValue(b0 & 0xFFFFu), halfValue(b0 >> 16), halfValue(b1 >> 16)) * 4.0;
     }
   }
-  if (face < 6u && (soft > 0.0 || skyOn)) {
-    const uint axis = face >> 1;
+  // An axis face's neighbours on its plane (a model's too: its face code + 8,
+  // keyed alike), so a model's top isn't each texel's own few rays.
+  if ((face & 7u) < 6u && (soft > 0.0 || skyOn)) {
+    const uint axis = (face & 7u) >> 1;
     const float3 a = axis == 0u ? float3(0.0, 1.0, 0.0) : float3(1.0, 0.0, 0.0);
     const float3 b = axis == 2u ? float3(0.0, 1.0, 0.0) : float3(0.0, 0.0, 1.0);
     for (int y = -1; y <= 1; ++y) {
@@ -451,20 +454,52 @@ void blendMain(uint3 id: SV_DispatchThreadID) {
     V *= s;
   }
   const uint d = params.data + slot * 4u;
-  if ((params.flags & 28u) != 0u) {  // sky_view: V, the AO or the lit ground, grey
-    const float g = ((params.flags & 4u) != 0u ? V : (params.flags & 8u) != 0u ? ao : groundLit) * 0.3;  // tone mapped mid grey at 1
-    table[d] = halfBits(g) | (halfBits(g) << 16);
-    table[d + 1u] = halfBits(g);
+  const uint lightAt = params.data / 4u * 20u + slot;  // the texel's light, for GI's rays (texelcache.slang)
+  // GI's bounce: the entries round it (gicommon.slang), darkened where the
+  // texel is more shut in than their middles (its AO against theirs), eased
+  // at the texel (its slot's word 23, 0 when it's new: texeltable.slang
+  // evictMain) so an entry's update or a new one doesn't flicker.
+  float3 bounce = float3(0.0, 0.0, 0.0);
+  const bool giOn = (params.giFlags & 1u) != 0u;
+  if (giOn) {
+    float aoE;
+    float3 now = float3(0.0, 0.0, 0.0);
+    if (giBounceAt(c, n, now, aoE)) now *= min(ao / max(aoE, 0.05), 1.0);
+    const uint bw = params.data / 4u * 23u + slot;
+    const uint kept = table[bw];
+    bounce = kept != 0u ? lerp(rgbValue(kept), now, kGiTexelEase) : now;
+    table[bw] = rgbBits(bounce);
+  }
+  if ((params.flags & 28u) != 0u || (params.giFlags & 6u) != 0u) {
+    // sky_view: V, the AO or the lit ground, grey; gi_view: the bounce on grey (albedo 0.5), the entries' light.
+    float3 g = float3(1.0, 1.0, 1.0) * (((params.flags & 4u) != 0u ? V : (params.flags & 8u) != 0u ? ao : groundLit) * 0.3);  // tone mapped mid grey at 1
+    if ((params.giFlags & 2u) != 0u) g = bounce * (params.giStrength * 0.5 / kGiPi);
+    if ((params.giFlags & 4u) != 0u) {
+      const uint s = giFind(giCellOf(c - n * (giCellMetres() * 0.25)), giFaceOf(n));
+      g = s != kGiNone && giLit(giAt(s)) ? rgbValue(gi[giAt(s) + 5u]) : float3(0.0, 0.0, 0.0);
+    }
+    table[d] = halfBits(g.r) | (halfBits(g.g) << 16);
+    table[d + 1u] = halfBits(g.b);
     table[d + 3u] = 0u;
+    table[lightAt] = rgbBits(g);
     return;  // (the sun's share stays: its visibility is 0)
   }
   const float3 part = rgbValue(table[at]);
-  if (!any(part > 0.0)) return;
-  // The ambient at the bent normal, less the sun's bounce off ground in shadow.
-  const float3 amb = max(skyIrradiance(bentDir) - skyGroundLights(bentDir) * (1.0 - groundLit), float3(0.0, 0.0, 0.0));
-  const float3 add = part * amb * lerp(params.sun.w * ao, 1.0, V);
   const uint w0 = table[d], w1 = table[d + 1u];
-  const float3 base = float3(halfValue(w0 & 0xFFFFu), halfValue(w0 >> 16), halfValue(w1 & 0xFFFFu)) + add;
-  table[d] = halfBits(base.r) | (halfBits(base.g) << 16);
-  table[d + 1u] = halfBits(base.b) | (w1 & 0xFFFF0000u);
+  float3 base = float3(halfValue(w0 & 0xFFFFu), halfValue(w0 >> 16), halfValue(w1 & 0xFFFFu));
+  float3 leaving = base;  // without gi_strength's gain: the light GI's rays bring back stays physical
+  if (any(part > 0.0)) {
+    // The ambient at the bent normal, less the sun's bounce off ground in
+    // shadow; the floor stands in for the bounce where GI is off (with it, gi_floor's little).
+    const float3 amb = max(skyIrradiance(bentDir) - skyGroundLights(bentDir) * (1.0 - groundLit), float3(0.0, 0.0, 0.0));
+    leaving = base + part * (amb * lerp((giOn ? params.giFloor : params.sun.w) * ao, 1.0, V) + bounce);
+    base = leaving + part * bounce * (params.giStrength - 1.0);
+    table[d] = halfBits(base.r) | (halfBits(base.g) << 16);
+    table[d + 1u] = halfBits(base.b) | (w1 & 0xFFFF0000u);
+  }
+  // The light leaving the texel (the view's parts aren't in it): the colour and the sun's share.
+  const uint w2 = table[d + 2u];
+  const float3 sun = lit ? float3(halfValue(w1 >> 16), halfValue(w2 & 0xFFFFu), halfValue(w2 >> 16)) * asfloat(table[d + 3u])
+                         : float3(0.0, 0.0, 0.0);
+  table[lightAt] = rgbBits(leaving + sun);
 }

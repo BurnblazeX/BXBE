@@ -1,0 +1,532 @@
+// --- GI's surface cache lit: Tier B's bounce (gicommon.slang has the cache) ---
+//
+// After the texel cache's blend (texelsun.slang blendMain), which asked for
+// the entries its texels read and wrote each texel's light (texelcache.slang):
+//   pickMain: a thread a slot. One unasked for kGiKeep frames is emptied;
+//     the rest are counted, their kept updates cut short when the field
+//     changed, and listed when they're new or it's their slice of the frames
+//     (giFlags' second byte: cvar gi_slices; kGiLeafSlices times that for a
+//     face of leaves).
+//   updateMain: kGiRays threads a listed entry, a cosine-weighted ray each
+//     through the field (the sky's rays' way, texelsun.slang skyMain),
+//     stratified, a 4 x 4 grid over the hemisphere and another over the face
+//     for their origins, both turned each frame. A ray that leaves the field,
+//     or ends its reach above the tops, sees the sky (V); one that hits brings
+//     back the light leaving what it hit, through the leaves and glass it
+//     crossed: the texel cache's texel there (its light word), else the hit
+//     face's entry (asked for, if this entry is one a texel asked for: no
+//     further, so the cache doesn't spread through the field); a hit within
+//     kGiAOReach is also the AO's. A ray that starts in something solid says
+//     nothing; an entry whose rays all do is buried. Their means are kept over
+//     the last kGiHistory updates, cut short when an update strays far from
+//     them (a torch lit or carried by). The sun's share is a hard ray from
+//     each of the face's quarters, kept while nothing it depends on moves; the
+//     lights at the face's middle are fresh each update. The light leaving
+//     it: the face's albedo (fieldcommon.slang fieldAlbedo) / pi times the
+//     sun, the sky's SH at the face times V, the lights and the bounce (physical: gi_strength is a gain on what the
+//     texels show, texelsun.slang blendMain).
+//     What moves is fresh each update, not kept: the sprites' cards on the
+//     sun (lightCards from each quarter) and on the lights, and the cloud
+//     spells' smoke (smokeSun on the sun, smokeSky on the sky and the
+//     bounce: what comes from the hemisphere comes through it).
+//     A ray that meets a sprite's card (giCardHit: upright at its feet, turned
+//     to the ray's start, its frame's texel opaque) before anything else brings
+//     back the card's light (cardsMain) times that texel: Bob blocks and
+//     bounces. One that goes into leaves brings back, of what they stop
+//     (1 - their share let through), the light leaving the leaves' face it
+//     went in by: an entry of its own (gicommon.slang), lit as any with the
+//     species' albedo. One that leaves through glass sees the sky tinted
+//     (word 12), as the sun is.
+//   leafAskMain: before pickMain, a thread a leaf quad (windcommon.slang)
+//     within kGiLeafReach of the player and turned toward the camera (those
+//     turned away are mostly inside the crown): each of its cells' faces asked for
+//     (as a texel asks), so the leaves have their bounce to read (leaves.slang:
+//     a corner's cell's entry).
+//   cardsMain (in argsMain's group): each sprite card's light, 8 threads a
+//     card: the sun (a hard ray from its chest, half of it on a card), the
+//     sky (8 fixed cosine rays up from the chest, the SH round the card), the
+//     lights (wrapped, as a sprite takes them) and the smoke on its way.
+
+#include "texelparams.slang"
+#include "fieldcommon.slang"
+#include "skycommon.slang"
+#include "smokecommon.slang"
+[[vk::binding(25, 0)]] StructuredBuffer<float4> cards;
+[[vk::binding(26, 0)]] Texture2DArray<float> sheetDist;
+[[vk::binding(28, 0)]] Texture2DArray<float4> sheets;  // sRGB, read linear
+#include "lightcards.slang"
+#define FIELD_LAMP_CARDS
+#define FIELD_LAMP_SMOKE
+#include "fieldlamp.slang"
+#include "gicommon.slang"
+#include "windcommon.slang"  // the leaf quads (sun set binding 13)
+
+static const uint kGiRays = 16;       // a 4 x 4 grid (updateMain)
+static const uint kGiHistory = 32;    // updates the means are kept over
+static const uint kGiGroupEntries = 64u / kGiRays;  // updateMain's group: a thread a ray
+static const uint kGiCut = kGiFadeIn; // updates kept when the field changes or an update strays (no dip at the texels)
+static const float kGiReach = 32.0;   // metres: a ray this long above the tops sees the sky (texelsun.slang kSkyReach)
+
+// A 2D point of R2 (fixed point), turned by shift: a Cranley-Patterson rotation a frame.
+float2 giR2(uint i, uint shift) {
+  return float2(float((i * 3242174889u + shift) >> 8), float((i * 2447445413u + shift * 0x9E3779B9u) >> 8)) / 16777216.0;
+}
+
+static const float kGiLeafReach = 32.0;  // metres from the player: farther leaves ask for nothing
+static const uint kGiLeafSlices = 4;     // a face of leaves is lit this many times less often (there are as many as the rest)
+static const uint kGiLeafCells = 256;    // the most cells of a quad asked for
+
+[shader("compute")]
+[numthreads(64, 1, 1)]
+void leafAskMain(uint3 id: SV_DispatchThreadID) {
+  const uint count = uint(leafCubes[3].x);
+  if (id.x >= count) return;
+  const float4 qa = leafQuadA(id.x), qb = leafQuadB(id.x);
+  if (leafCubes[1].w > 0.5 && distance(qa.xyz, leafCubes[1].xyz) > kGiLeafReach + qb.x + qb.y) return;
+  const uint face = uint(floor(qa.w)) / 4u;
+  if (dot(kLeafNormals[face], leafCubes[2].xyz) > 0.25) return;
+  const float3 out = kLeafNormals[face] * (kLeafCube * 0.5);
+  // Its corners on the cells' middle plane: (-1, -1), (1, -1), (1, 1) along t1, t2.
+  const float3 c0 = leafCorner(face, 0u, qb.xy) - out, c1 = leafCorner(face, 1u, qb.xy) - out,
+               c2 = leafCorner(face, 2u, qb.xy) - out;
+  const uint n1 = max(uint(round(2.0 * qb.x / kLeafCube)), 1u), n2 = max(uint(round(2.0 * qb.y / kLeafCube)), 1u);
+  for (uint k = 0u; k < min(n1 * n2, kGiLeafCells); ++k) {
+    const float i = float(k % n1) + 0.5, j = float(k / n1) + 0.5;
+    const float3 p = qa.xyz + c0 + (c1 - c0) * (i / float(n1)) + (c2 - c1) * (j / float(n2));
+    giAsk(giCellOf(p), face, 1u);
+  }
+}
+
+[shader("compute")]
+[numthreads(256, 1, 1)]
+void pickMain(uint3 id: SV_DispatchThreadID) {
+  const uint s = id.x;
+  if (s > params.giMask) return;
+  const uint a = giAt(s);
+  if (gi[a] == 0u) return;
+  if (params.frame - gi[a + 1u] > kGiKeep && params.frame - gi[a + 2u] > kGiKeep) {
+    for (uint i = 0u; i < kGiWords; ++i) gi[a + i] = 0u;
+    return;
+  }
+  InterlockedAdd(gi[8], 1u);
+  const uint w4 = gi[a + 4u];
+  uint count = w4 >> 24;
+  if ((params.flags & 2u) != 0u) {  // the field changed: its means cut short, its sun stale
+    if (count > kGiCut) {
+      count = kGiCut;
+      gi[a + 4u] = (w4 & 0xFFFFFFu) | (count << 24);
+    }
+    gi[a + 9u] |= 2u;
+  }
+  uint slices = max((params.giFlags >> 8) & 0xFFu, 1u);
+  const uint w3 = gi[a + 3u];
+  const int3 cell = int3(int(w3 & 0xFFFFu) - 32768, int(w4 & 0xFFFFu) - 32768, int(w3 >> 16) - 32768);
+  if (fieldIsLeaf(int3(floor(fieldLocal(giCellLow(cell) + 0.5 * giCellMetres()))))) slices *= kGiLeafSlices;
+  if (count == 0u || (s + params.frame) % slices == 0u) {
+    uint at;
+    InterlockedAdd(gi[0], 1u, at);
+    gi[16u + at] = s;
+  }
+}
+
+groupshared float4 giCardLane[64];  // a card's thread: its sky ray's (w), the sun or the lights (rgb)
+
+// The update's dispatch; and each card's light (cardsMain above), 8 threads a card.
+[shader("compute")]
+[numthreads(64, 1, 1)]
+void argsMain(uint3 lid: SV_GroupThreadID) {
+  const uint j = lid.x;
+  if (j == 0u) {
+    gi[4] = (gi[0] + kGiGroupEntries - 1u) / kGiGroupEntries;  // 16 threads an entry (updateMain)
+    gi[5] = 1u;
+    gi[6] = 1u;
+    gi[9] = gi[0];
+    gi[11] = params.giMask;
+  }
+  const uint c = j / 8u, r = j % 8u;
+  const uint count = min(uint(cards[0].x), kGiCards);
+  float4 lane = float4(0.0, 0.0, 0.0, 0.0);
+  float3 chest = float3(0.0, 0.0, 0.0);
+  const bool smoky = clouds.head.y > 0.5;
+  if (c < count) {
+    chest = cards[1u + 2u * c].xyz + float3(0.0, 0.5 * kFrame / kPixelsPerMetre, 0.0);
+    const float3 up = float3(0.0, 1.0, 0.0);
+    const int3 tiles = fieldTileCount();
+    const float3 D = float3(tiles * kFieldVoxels);
+    const float3 o = fieldLocal(chest);
+    if (all(o >= 0.0) && all(o < D)) {
+      // Sky ray r: a fixed cosine-weighted direction (the same each frame: no history to smooth it).
+      const float2 x = giR2(r, 0x9E3779B9u);
+      const float rr = sqrt(x.x), phi = 6.2831853 * x.y;
+      const float3 d = float3(rr * cos(phi), sqrt(max(1.0 - x.x, 0.0)), rr * sin(phi));
+      const float reach = kGiReach / asfloat(fieldTiles[3]);
+      const FieldHit h = fieldMarch(o, d, reach, (tiles.x + tiles.y + tiles.z) * kFieldVoxels, tiles, 0.0);
+      if (!h.hit) {
+        float exit = 1.0e30;
+        [unroll] for (int ax = 0; ax < 3; ++ax) {
+          if (d[ax] != 0.0) exit = min(exit, ((d[ax] > 0.0 ? D[ax] : 0.0) - o[ax]) / d[ax]);
+        }
+        if (exit <= reach || fieldAboveTops(o + d * reach)) lane.w = fieldPassOf(h);
+      }
+    } else {
+      lane.w = 1.0;  // out of the field: open sky
+    }
+    const float3 L = params.sun.xyz;
+    if (r == 0u && L.y > 0.0 && params.sunLight > 0.0) {
+      float3 t;
+      const float sv = fieldSunHard(chest, L, L, t) * (smoky ? smokeSun(chest, L) : 1.0);
+      lane.rgb = skyLight(params.sunLight * 0.5) * t * sv;  // half: a card's mean cosine, wrapped
+    }
+    if (r == 1u && fieldLampList[0].x > 0.5) {
+      gLampDisc = false;
+      lane.rgb = fieldLampsAt(chest, float3(0.0, 0.0, 0.0), false, 1.0);  // wrapped all round: half each way
+    }
+  }
+  giCardLane[j] = lane;
+  GroupMemoryBarrierWithGroupSync();
+  if (c >= count || r != 0u) return;
+  float V = 0.0;
+  for (uint k = 0u; k < 8u; ++k) V += giCardLane[c * 8u + k].w;
+  V *= 0.125;
+  if (smoky) V *= smokeSky(chest, float3(0.0, 1.0, 0.0), 4u, 0u, true, false, true);
+  // The sky round an upright card: the SH's mean over its four sides.
+  const float3 sky = 0.25 * (skyIrradiance(float3(1.0, 0.0, 0.0)) + skyIrradiance(float3(-1.0, 0.0, 0.0)) +
+                             skyIrradiance(float3(0.0, 0.0, 1.0)) + skyIrradiance(float3(0.0, 0.0, -1.0)));
+  const float3 E = giCardLane[c * 8u].rgb + giCardLane[c * 8u + 1u].rgb + sky * (kGiAmbient * V);
+  const uint at = giCardAt(c);
+  gi[at] = halfBits(E.r) | (halfBits(E.g) << 16);
+  gi[at + 1u] = halfBits(E.b);
+}
+
+// The texel cache's slot for a key, or kGiNone (texeltable.slang's probing, not inserting).
+uint giFindTexel(uint2 key) {
+  for (uint i = 0u; i < 128u; ++i) {
+    const uint s = (key.x + i) & params.mask;
+    const uint check = table[s * 4u];
+    if (check == key.y) return s;
+    if (check == 0u) break;
+  }
+  return kGiNone;
+}
+
+// The light leaving the face a ray hit at p (metres; face code f, normal n):
+// the texel cache's texel there (terrain's, else a model's), else the face's
+// entry (asked for when ask). false: nothing known yet.
+bool giHitLight(float3 p, float3 n, uint f, bool ask, out float3 L) {
+  L = float3(0.0, 0.0, 0.0);
+  // The texel's centre (terrain.slang texelCentre): on the face's plane, the middle of its texel across it.
+  const float3 onAxis = step(0.99, abs(n));
+  const float3 across = (floor((p - n * (kTexelMetres * 0.01)) / kTexelMetres) + 0.5) * kTexelMetres;
+  const float3 c = lerp(across, round(p / kTexelMetres) * kTexelMetres, onAxis);
+  uint t = giFindTexel(texelKey(c, f));
+  if (t == kGiNone) t = giFindTexel(texelKey(c, f + 8u));
+  if (t != kGiNone) {
+    L = rgbValue(table[params.data / 4u * 20u + t]);
+    return true;
+  }
+  const int3 cell = giCellOf(p - n * (giCellMetres() * 0.25));
+  const uint s = ask ? giAsk(cell, f, 2u) : giFind(cell, f);
+  if (s == kGiNone) return false;
+  const uint a = giAt(s);
+  if (!giLit(a)) return false;
+  L = rgbValue(gi[a + 5u]);
+  return true;
+}
+
+float giLuma(float3 c) { return dot(c, float3(0.2126, 0.7152, 0.0722)); }
+
+// The nearest sprite card a ray from p (metres) along d meets within tMax:
+// each upright at its feet, turned to p, showing the row p sees (as
+// lightCards turns one to a light); a hit where its frame's texel is opaque.
+// L the light leaving it there (the texel's albedo / pi times the card's
+// light, cardsMain), t how far. false: none.
+bool giCardHit(float3 p, float3 d, float tMax, out float3 L, out float t) {
+  L = float3(0.0, 0.0, 0.0);
+  t = tMax;
+  const uint count = min(uint(cards[0].x), kGiCards);
+  const float size = kFrame / kPixelsPerMetre;
+  bool found = false;
+  for (uint c = 0u; c < count; ++c) {
+    const float4 feet = cards[1u + 2u * c];
+    const float4 frame = cards[2u + 2u * c];
+    const float2 to = p.xz - feet.xz;
+    const float flat = length(to);
+    if (flat < 1e-3) continue;
+    const float3 toward = float3(to.x, 0.0, to.y) / flat;
+    const float denom = dot(d, toward);
+    if (denom > -1e-4) continue;  // going away from its face
+    const float tc = dot(feet.xyz - p, toward) / denom;
+    if (tc <= 0.0 || tc >= t) continue;
+    const float3 at = p + d * tc;
+    const float3 right = float3(toward.z, 0.0, -toward.x);
+    const float u = dot(at - feet.xyz, right) / size + 0.5;
+    const float v = (at.y - feet.y) / size + (kFrame - frame.w) / kFrame;
+    const float2 q = float2(u, 1.0 - v) * kFrame;
+    if (any(q < 0.0) || any(q >= kFrame)) continue;
+    int row = int(frame.z);
+    if (feet.w >= 0.0) {
+      const int turn = int(round(atan2(to.x, to.y) / (kCardPi * 0.5)));
+      row = kRowFor[(((int(feet.w) + turn) % 4) + 4) % 4];
+    }
+    const float4 texel = sheets.Load(int4(int2(int(frame.y), row) * int(kFrame) + int2(floor(q)), int(frame.x), 0));
+    if (texel.a < 0.5) continue;
+    const uint w = giCardAt(c);
+    const float3 E = float3(halfValue(gi[w] & 0xFFFFu), halfValue(gi[w] >> 16), halfValue(gi[w + 1u] & 0xFFFFu));
+    L = texel.rgb / kGiPi * E;
+    t = tc;
+    found = true;
+  }
+  return found;
+}
+
+// The surface an entry stands for, along its normal from o (a point's first
+// voxel past its cell's face: fieldSunOrigin): the first air voxel from three
+// quarters into the cell to a quarter past it, in voxels from o (kGiNoSurface:
+// none, it's buried there). The texels that read the entry are on a surface
+// in that range (gicommon.slang giBounceAt: the cell a quarter behind them),
+// so a carpet a voxel thick on a floor lifts the floor's entry onto it, and
+// something a quarter of a cell tall lowers its cell's onto it.
+static const int kGiNoSurface = 0x7FFF;
+int giSurface(float3 o, float3 n, int3 tiles) {
+  const int gs = kFieldVoxels / kGridCells;
+  for (int j = -(gs * 3) / 4; j <= gs / 4; ++j) {
+    if (fieldDistance(int3(floor(o + n * float(j))), tiles) > 0.0) return j;
+  }
+  return kGiNoSurface;
+}
+// p (metres) moved onto the surface (giSurface), or as it is when there's none.
+float3 giOnSurface(float3 p, float3 n, int3 tiles) {
+  const int j = giSurface(fieldSunOrigin(p, n), n, tiles);
+  return j == kGiNoSurface ? p : p + n * (float(j) * asfloat(fieldTiles[3]));
+}
+
+// A group's four entries' sums, a thread a ray (and the sun's rays and the
+// lights spread over the first lanes): an entry's work in 16 short threads,
+// not one long one (a few long ones would hold the frame up).
+groupshared float4 giRayLight[64];  // a ray's bounce (rgb) and whether it counts (w)
+groupshared float4 giRayMisc[64];   // its sky, its AO, whether it started inside; lanes 0-3: the cards on the quarter's sun (w)
+groupshared float4 giRaySky[64];    // its sky's tint x it (rgb)
+groupshared float4 giLaneSun[64];   // lanes 0-3: a quarter's sun (w) and tint x it (rgb); lane 4: the lights (rgb); 5, 6: the smoke on the sun, the sky (w)
+
+[shader("compute")]
+[numthreads(64, 1, 1)]
+void updateMain(uint3 id: SV_DispatchThreadID, uint3 lid: SV_GroupThreadID) {
+  const uint e = id.x / kGiRays, i = id.x % kGiRays, base = lid.x - i;
+  const bool live = e < gi[0];
+  const uint slot = live ? gi[16u + e] : 0u;
+  const uint a = giAt(slot);
+  const uint w3 = live ? gi[a + 3u] : 0u, w4 = live ? gi[a + 4u] : 0u;
+  const int3 cell = int3(int(w3 & 0xFFFFu) - 32768, int(w4 & 0xFFFFu) - 32768, int(w3 >> 16) - 32768);
+  const uint face = (w4 >> 16) & 7u;
+  uint count = w4 >> 24;
+  const uint axis = face >> 1;
+  const uint ua = axis == 0u ? 1u : 0u, va = axis == 2u ? 1u : 2u;
+  float3 n = float3(0.0, 0.0, 0.0);
+  n[axis] = (face & 1u) != 0u ? -1.0 : 1.0;
+  float3 tx = float3(0.0, 0.0, 0.0), ty = float3(0.0, 0.0, 0.0);
+  tx[ua] = 1.0;
+  ty[va] = 1.0;
+  const float g = giCellMetres();
+  float3 mid = giCellLow(cell) + 0.5 * g;
+  mid[axis] += n[axis] * 0.5 * g;
+  const float voxel = asfloat(fieldTiles[3]);
+  const int3 tiles = fieldTileCount();
+  const float3 D = float3(tiles * kFieldVoxels);
+  const float3 om = fieldSunOrigin(mid, n);
+  const bool inField = all(om >= 0.0) && all(om < D);  // else nothing to march
+  // A face of leaves (the cell behind it holds them): on its cell's face, not lifted.
+  const bool leaf = live && inField && fieldIsLeaf(int3(floor(fieldLocal(mid - n * (g * 0.25)))));
+  const int steps = (tiles.x + tiles.y + tiles.z) * kFieldVoxels;
+  const float reach = kGiReach / voxel;
+  // Whether the sun is taken again this update: a hard ray (fieldcommon.slang
+  // fieldSunHard; the texels' shadows are soft, the bounce's needn't be: the
+  // cone narrowed through a window and dimmed what came in) from the middles
+  // of the face's quarters, the glass's tint coloured, weighted by what each gets through (a stained
+  // window's patch bounces its colours). The same each time while nothing
+  // moves (no noise to keep a mean of), so it's kept, and taken again only
+  // when the sun store's epoch moved on (the sun turned, the field was
+  // rebuilt) or the field changed (pickMain marks it): at once for a new
+  // entry, else in a quarter of the updates.
+  const float3 L = params.sun.xyz;
+  const float nl = max(dot(n, L), 0.0);
+  const uint w9 = live ? gi[a + 9u] : 0u, made = live ? gi[a + 11u] : 0u;
+  const uint slices = max((params.giFlags >> 8) & 0xFFu, 1u);
+  const bool retake = made == 0u || ((made != params.epoch + 1u || (w9 & 2u) != 0u) && ((params.frame / slices + slot) & 3u) == 0u);
+  float4 lane = float4(0.0, 0.0, 0.0, 0.0);
+  float4 rayLight = float4(0.0, 0.0, 0.0, 0.0), rayMisc = float4(0.0, 0.0, 0.0, 1.0), raySky = float4(0.0, 0.0, 0.0, 0.0);
+  const bool smoky = clouds.head.y > 0.5;
+  if (i == 5u || i == 6u) lane.w = 1.0;  // no smoke
+  if (live && inField) {
+    const bool ask = params.frame - gi[a + 1u] <= kGiKeep;  // a texel asked for it: its rays may ask for theirs
+    const float3 origin = float3(asfloat(fieldTiles[0]), asfloat(fieldTiles[1]), asfloat(fieldTiles[2]));
+    const uint shift = texelHash(uint3(gi[a], slot, 0u), face, 0x6B5EEDu);
+    // The frame's turns of the two 4 x 4 grids, the hemisphere's and the face's.
+    const float2 turn = giR2(params.frame, shift);
+    const float2 spot = giR2(params.frame + 0x5A5Au, shift ^ 0xC2B2AE35u);
+    // Ray i: its cell of the hemisphere's grid (cosine-weighted), from its own
+    // cell of the face's (the cells paired by a fixed shuffle, 5 i + 3 mod 16).
+    const float u = (float(i & 3u) + turn.x) * 0.25, v = (float(i >> 2) + turn.y) * 0.25;
+    const uint k = (i * 5u + 3u) & 15u;
+    const float r = sqrt(u), phi = 6.2831853 * v;
+    const float3 d = tx * (r * cos(phi)) + ty * (r * sin(phi)) + n * sqrt(max(1.0 - u, 0.0));
+    const float3 p = mid + tx * (((float(k & 3u) + spot.x) * 0.25 - 0.5) * g * 0.9) +
+                     ty * (((float(k >> 2) + spot.y) * 0.25 - 0.5) * g * 0.9);
+    float3 o = fieldSunOrigin(p, n);
+    const int lift = leaf ? 0 : giSurface(o, n, tiles);
+    o += n * float(lift == kGiNoSurface ? 0 : lift);
+    if (all(o >= 0.0) && all(o < D)) {
+      const FieldHit hit = fieldMarch(o, d, reach, steps, tiles, 0.0);
+      // A sprite's card before what it hit (or the reach): that instead.
+      float3 Lc;
+      float tc;
+      const bool card = giCardHit(origin + o * voxel, d, (hit.hit ? hit.t : reach) * voxel, Lc, tc);
+      if (lift == kGiNoSurface || (hit.hit && hit.axis < 0)) {
+        rayMisc.z = 1.0;  // it started in something solid
+      } else if (card) {
+        rayLight = float4(Lc, 1.0);
+        rayMisc.y = min(tc / kGiAOReach, 1.0);
+      } else {
+        if (hit.hit) {
+          float3 hn = float3(0.0, 0.0, 0.0);
+          hn[hit.axis] = d[hit.axis] > 0.0 ? -1.0 : 1.0;
+          const uint hf = uint(hit.axis) * 2u + (d[hit.axis] > 0.0 ? 1u : 0u);
+          float3 Lh;
+          if (giHitLight(origin + (o + d * hit.t) * voxel, hn, hf, ask, Lh)) {  // else nothing known there yet
+            rayLight = float4(Lh * hit.tint * hit.pass, 1.0);
+            rayMisc.y = min(hit.t * voxel / kGiAOReach, 1.0);
+          }
+        } else {
+          rayLight.w = 1.0;
+          rayMisc.y = 1.0;
+          float exit = 1.0e30;
+          [unroll] for (int ax = 0; ax < 3; ++ax) {
+            if (d[ax] != 0.0) exit = min(exit, ((d[ax] > 0.0 ? D[ax] : 0.0) - o[ax]) / d[ax]);
+          }
+          if (exit <= reach || fieldAboveTops(o + d * reach)) {
+            rayMisc.x = fieldPassOf(hit);
+            raySky.rgb = hit.tint * hit.pass;
+          }
+        }
+        // What the leaves it went into stopped: the light leaving their face.
+        if (hit.leafed && hit.leafAxis >= 0 && hit.pass < 1.0 && rayLight.w > 0.0) {
+          const int la = hit.leafAxis;
+          float3 ln = float3(0.0, 0.0, 0.0);
+          ln[la] = d[la] > 0.0 ? -1.0 : 1.0;
+          float3 Ll;
+          if (giHitLight(origin + (o + d * hit.leafT) * voxel, ln, uint(la) * 2u + (d[la] > 0.0 ? 1u : 0u), ask, Ll)) {
+            rayLight.rgb += Ll * (1.0 - hit.pass);
+          }
+        }
+      }
+    }
+    if (i < 4u && nl > 0.0 && L.y > 0.0 && params.sunLight > 0.0) {
+      const float3 q = mid + tx * (((i & 1u) != 0u ? 0.25 : -0.25) * g) + ty * (((i >> 1) != 0u ? 0.25 : -0.25) * g);
+      const float3 pq = leaf ? q : giOnSurface(q, n, tiles);
+      if (retake) {
+        float3 t;
+        const float sv = fieldSunHard(pq, n, L, t);
+        lane = float4(t * sv, sv);
+      }
+      // The cards on it, fresh (they move): lightCards toward a far point on the sun's way, as wide as the disc.
+      if (cards[0].x > 0.5) rayMisc.w = lightCards(pq, pq + L * 64.0, 64.0 * asfloat(fieldTiles[9]));
+    }
+    const float3 pm = leaf ? mid : giOnSurface(mid, n, tiles);
+    // Tier B's lights at the face's middle, fresh, with the cards (one ray a light: averaged over updates).
+    if (i == 4u && fieldLampList[0].x > 0.5) {
+      gLampDisc = false;
+      lane = float4(fieldLampsAt(pm, n, cards[0].x > 0.5), 0.0);
+    }
+    if (i == 5u && smoky && L.y > 0.0) lane.w = smokeSun(pm + n * 0.01, L);
+    if (i == 6u && smoky) lane.w = smokeSky(pm + n * 0.01, n, 8u, params.frame);
+  }
+  giRayLight[lid.x] = rayLight;
+  giRayMisc[lid.x] = rayMisc;
+  giRaySky[lid.x] = raySky;
+  giLaneSun[lid.x] = lane;
+  GroupMemoryBarrierWithGroupSync();
+  if (!live || i != 0u) return;
+  if (!inField) {
+    gi[a + 9u] = 1u;
+    gi[a + 11u] = 0u;  // its sun taken again once it's lit
+    gi[a + 4u] = (w4 & 0xFFFFFFu) | (max(count, 1u) << 24);
+    return;
+  }
+  float3 bounce = float3(0.0, 0.0, 0.0), skyTinted = float3(0.0, 0.0, 0.0);
+  float seen = 0.0, ao = 0.0, valid = 0.0, inside = 0.0;
+  for (uint j = 0u; j < kGiRays; ++j) {
+    const float4 l = giRayLight[base + j], m = giRayMisc[base + j];
+    bounce += l.rgb;
+    valid += l.w;
+    seen += m.x;
+    ao += m.y;
+    inside += m.z;
+    skyTinted += giRaySky[base + j].rgb;
+  }
+  const float cardSun = 0.25 * (giRayMisc[base].w + giRayMisc[base + 1u].w + giRayMisc[base + 2u].w + giRayMisc[base + 3u].w);
+  const float smokeS = giLaneSun[base + 5u].w, smokeK = giLaneSun[base + 6u].w;
+  if (valid <= 0.0) {
+    // Buried: read by nobody, lit again in its slice. Else nothing it sees is
+    // known yet (the entries it asked for are lit next frame): as it was.
+    if (inside >= float(kGiRays)) {
+      gi[a + 9u] = 1u;
+      gi[a + 11u] = 0u;
+      gi[a + 4u] = (w4 & 0xFFFFFFu) | (max(count, 1u) << 24);
+    }
+    return;
+  }
+  const uint w6 = gi[a + 6u], w7 = gi[a + 7u], w8 = gi[a + 8u];
+  const float3 bounceWas = float3(halfValue(w6 & 0xFFFFu), halfValue(w6 >> 16), halfValue(w7 & 0xFFFFu));
+  const float3 bounceNow = bounce * (kGiPi / valid) * smokeK;  // through the smoke over it
+  // Two updates in a row far off the mean the same way (4 sigma, and a
+  // quarter of it: a torch lit or carried by, a door opened) cut the history
+  // short, so the bounce follows in a few updates and is steady the rest of
+  // the time; one alone is the noise's (a few rays that found a small bright
+  // patch), and cutting on it would make the bounce boil.
+  const float y = giLuma(bounceNow), m = giLuma(bounceWas), m2 = asfloat(gi[a + 10u]);
+  uint strayed = 0u;  // 4 up, 8 down (word 9's bits 2 and 3)
+  if (count > 0u) {
+    const float dy = y - m;
+    if (dy * dy > 4.0 * max(m2 - m * m, 0.0) + 0.01 * m * m + 1e-6) strayed = dy > 0.0 ? 4u : 8u;
+    if (count > kGiCut && (strayed & w9) != 0u) count = kGiCut;
+  }
+  const uint was = count;
+  count = min(count + 1u, kGiHistory);
+  const float w = was == 0u ? 1.0 : 1.0 / float(count);
+  const float3 bounceNew = lerp(bounceWas, bounceNow, w);
+  const float V = lerp(halfValue(w7 >> 16), seen / valid, w);
+  // The sky's tint through glass: its rays' mean, eased as V is.
+  const uint w12 = gi[a + 12u];
+  const float3 skyWas = was == 0u ? float3(1.0, 1.0, 1.0) : float3(float(w12 & 255u), float((w12 >> 8) & 255u), float((w12 >> 16) & 255u)) / 255.0;
+  const float3 skyTint = lerp(skyWas, seen > 0.0 ? saturate(skyTinted / seen) : skyWas, w);
+  const float aoNew = lerp(float(w8 >> 16) / 65535.0, ao / valid, w);
+  float sunV = float(w8 & 0xFFFFu) / 65535.0;
+  float3 tint = float3(float((w9 >> 8) & 255u), float((w9 >> 16) & 255u), float(w9 >> 24)) / 255.0;
+  if (retake) {
+    float3 tints = float3(0.0, 0.0, 0.0);
+    sunV = 0.0;
+    for (uint q = 0u; q < 4u; ++q) {
+      tints += giLaneSun[base + q].rgb;
+      sunV += giLaneSun[base + q].w;
+    }
+    tint = sunV > 0.0 ? tints / sunV : float3(1.0, 1.0, 1.0);
+    sunV *= 0.25;
+    gi[a + 11u] = params.epoch + 1u;
+  }
+  const uint3 tq = uint3(round(saturate(tint) * 255.0));
+  gi[a + 9u] = (tq.x << 8) | (tq.y << 16) | (tq.z << 24) | strayed;  // not buried, the sun not stale
+  const float3 lamp = giLaneSun[base + 4u].rgb;
+  const float3 E = skyLight(params.sunLight * nl) * tint * (sunV * cardSun * smokeS) +
+                   skyIrradiance(n) * (kGiAmbient * V * smokeK) * skyTint + lamp + bounceNew;
+  // The albedo of what's just under the surface at the middle (a carpet's, not the floor's under it); leaves' their species'.
+  const int at = leaf ? kGiNoSurface : giSurface(om, n, tiles);
+  const int3 under = at == kGiNoSurface ? int3(floor(fieldLocal(mid - n * (g * 0.25)))) : int3(floor(om + n * (float(at) - 1.0)));
+  const float3 albedo = leaf ? fieldLeafAlbedo(under) : fieldAlbedo(under, face);
+  gi[a + 5u] = rgbBits(albedo / kGiPi * E);
+  gi[a + 6u] = halfBits(bounceNew.r) | (halfBits(bounceNew.g) << 16);
+  gi[a + 7u] = halfBits(bounceNew.b) | (halfBits(V) << 16);
+  gi[a + 8u] = uint(round(saturate(sunV) * 65535.0)) | (uint(round(saturate(aoNew) * 65535.0)) << 16);
+  gi[a + 10u] = asuint(was == 0u ? y * y : lerp(m2, y * y, w));
+  const uint3 sq = uint3(round(saturate(skyTint) * 255.0));
+  gi[a + 12u] = sq.x | (sq.y << 8) | (sq.z << 16);
+  gi[a + 4u] = (gi[a + 4u] & 0xFFFFFFu) | (count << 24);
+}

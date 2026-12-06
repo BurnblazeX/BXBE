@@ -22,6 +22,7 @@ namespace {
 constexpr uint32_t kSlotBytes = kSmokeBox * kSmokeBox * kSmokeBox;
 constexpr uint32_t kSlots = SmokeClouds::kSlots;
 constexpr uint32_t kCubeFloats = 12;  // three float4 a cube
+constexpr uint32_t kLightFloats = 16; // its light: four float4 (smoke.slang)
 constexpr uint32_t kUpdateMost = 65536;  // vkCmdUpdateBuffer's limit
 
 // shaders/smokecommon.slang's SmokeClouds (std140).
@@ -102,8 +103,9 @@ bool TerrainPass::growSmoke(uint32_t cubes) {
   uint32_t capacity = std::max<uint32_t>(smokeCapacity_, 1024);
   while (capacity < cubes) capacity *= 2;
   const VkDeviceSize bytes = VkDeviceSize{capacity} * kCubeFloats * sizeof(float);
+  const VkDeviceSize lightBytes = VkDeviceSize{capacity} * kLightFloats * sizeof(float);
   if (!deviceBuffer(*gpu_, bytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, &smokeCubes_, &smokeCubesMemory_) ||
-      !deviceBuffer(*gpu_, bytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, &smokeLight_, &smokeLightMemory_)) {
+      !deviceBuffer(*gpu_, lightBytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, &smokeLight_, &smokeLightMemory_)) {
     log::error("smoke: can't allocate room for {} cubes", capacity);
     smokeCapacity_ = 0;
     return false;

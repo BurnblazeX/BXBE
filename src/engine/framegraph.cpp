@@ -1,3 +1,4 @@
+#include "engine/hitch.h"
 #include "engine/framegraph.h"
 
 #include <SDL3/SDL.h>
@@ -263,6 +264,7 @@ void FrameGraph::recordOffscreen(VkCommandBuffer cmd, uint32_t frame, double tim
   for (const Chosen& c : chosen_) {
     if (c.pass->stage != Stage::Offscreen) continue;
     for (const auto& [h, a] : *c.uses) transition(cmd, h, a);
+    HITCH_SCOPE(c.pass->name.c_str());
     runPass(cmd, c, ctx, q);
   }
   // Barriers can't go inside the render pass: move the swapchain passes'

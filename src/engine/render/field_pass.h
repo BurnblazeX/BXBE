@@ -4,7 +4,10 @@
 //
 // Keeps the world's field (render/field.h) up to date: built whole, off the
 // main thread, when the zone loads, the window moves (round the player, as
-// the box light's) or edits have left too many bricks behind; an edit rebuilds its tiles' bricks
+// the box light's) or edits have left too many bricks behind, into a spare
+// pair of buffers filled there too and swapped in as it lands (the old pair
+// the next spare: the CPU's first touch of new mapped pages held the GPU up
+// as long, so the zone's load touches a spare's); an edit rebuilds its tiles' bricks
 // only (the blocks changed, the tiles model cubes come into or leave), off
 // the main thread too, on a copy of their chunks. The tile entries and the
 // bricks go up as two storage buffers, host-visible, copied again whole when
@@ -89,13 +92,30 @@ class FieldPass {
   }
 
  private:
+  struct Buffer {
+    VkBuffer buffer = VK_NULL_HANDLE;
+    VmaAllocation memory = VK_NULL_HANDLE;
+    void* mapped = nullptr;
+    VkDeviceSize size = 0;
+  };
+  // A whole build's field and, if there was the memory, its buffers filled
+  // (all but the header); a load's also makes the first spare.
+  struct Built {
+    Field field;
+    Buffer tiles, bricks;
+    Buffer spareTiles, spareBricks;
+  };
   void rebuild(const std::array<int, 2>* centre);
+  void dropJob();  // a whole build waited for and thrown away, its buffers freed
+  static VkDeviceSize tileBytes(const Field& f);
+  static VkDeviceSize brickBytes(const Field& f);
+  static bool makeMapped(VmaAllocator allocator, VkDeviceSize bytes, Buffer& b);  // with room to grow by edits
+  static void fill(VmaAllocator allocator, const Field& f, const Buffer& tiles, const Buffer& bricks);  // all but the header
   bool upload();
   bool fits() const;     // the buffers have room for the field as it is
-  size_t brickWords() const { return field_.bricks.size() + field_.dists.size() + field_.glass.size(); }
   void copyIn();         // the field into the mapped buffers
   void waitEdit() const;
-  void freeBuffers();
+  void freeBuffers();  // and the spare
   void writeBuffers();
 
   Gpu* gpu_ = nullptr;
@@ -116,7 +136,7 @@ class FieldPass {
   uint64_t loads_ = UINT64_MAX, revision_ = 0, modelRevision_ = UINT64_MAX;
   std::vector<ModelBox> boxes_, fieldBoxes_;  // the models' cubes now, and those the field holds
   struct Job {
-    std::future<Field> result;
+    std::future<Built> result;
     const World* world = nullptr;
     uint64_t loads = 0, revision = 0;
     std::vector<ModelBox> boxes;
@@ -141,13 +161,8 @@ class FieldPass {
   VkDescriptorPool pool_ = VK_NULL_HANDLE;
   VkDescriptorSet set_ = VK_NULL_HANDLE;
   VkImageView scene_ = VK_NULL_HANDLE;
-  struct Buffer {
-    VkBuffer buffer = VK_NULL_HANDLE;
-    VmaAllocation memory = VK_NULL_HANDLE;
-    void* mapped = nullptr;
-    VkDeviceSize size = 0;
-  };
   Buffer tiles_, bricks_;
+  Buffer spareTiles_, spareBricks_;  // the next whole build's, in no frame's sets
 };
 
 }  // namespace bxbe

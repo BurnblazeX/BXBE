@@ -92,10 +92,11 @@ VertexOut vsMain(uint vertex: SV_VulkanVertexID, uint instance: SV_VulkanInstanc
   out.position.z += hash3(a.xyz) * kDepthBias * out.position.w;  // reversed Z: a sliver nearer
   out.world = p;
   out.normal = n;
-  out.direct = smokeLight[3 * i].xyz;
-  out.scattered = smokeLight[3 * i + 1].xyz;
-  out.iso = smokeLight[3 * i + 2].xyz;
-  out.lamp = float3(smokeLight[3 * i].w, smokeLight[3 * i + 1].w, smokeLight[3 * i + 2].w);
+  out.direct = smokeLight[4 * i].xyz;
+  out.scattered = smokeLight[4 * i + 1].xyz;
+  out.iso = smokeLight[4 * i + 2].xyz;
+  // The lights' irradiance, and GI's bounce's (smokefield.slang), even all round alike.
+  out.lamp = float3(smokeLight[4 * i].w, smokeLight[4 * i + 1].w, smokeLight[4 * i + 2].w) + smokeLight[4 * i + 3].xyz;
   out.colour = clouds.slot[k].colour.xyz;
   return out;
 }

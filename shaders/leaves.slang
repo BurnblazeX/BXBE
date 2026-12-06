@@ -33,6 +33,9 @@
 #include "windcommon.slang"
 #include "skycommon.slang"
 #include "smokecommon.slang"
+#include "texelkey.slang"
+#define GI_READ
+#include "gicommon.slang"
 
 struct Params {
   float4 row0, row1, row2, row3;  // the view-projection, by row
@@ -62,6 +65,27 @@ float3 sway(float3 r) {
   return float3(w.x * push - w.y * flutter, lift, w.y * push + w.x * flutter) * (kSway * windStrength());
 }
 
+// Tier B's lights (fieldlamp.slang's list): the leaves' corners take them
+// lit (leaflight.slang), and here only the smoke on their way.
+[[vk::binding(24, 0)]] StructuredBuffer<float4> fieldLampList;
+// The share of the lights' light at p that gets through the smoke to it:
+// each light's (as fieldlamp.slang fieldLampSmoke), weighted by what it gives here.
+float leafLampSmoke(float3 p) {
+  const int count = int(fieldLampList[0].x);
+  float sum = 0.0, weight = 0.0;
+  for (int i = 0; i < count; ++i) {
+    const float4 a = fieldLampList[1 + 3 * i], b = fieldLampList[2 + 3 * i];
+    const float3 to = a.xyz - p;
+    const float d = length(to);
+    if (d >= b.w) continue;
+    const float w = dot(b.rgb, float3(1.0, 1.0, 1.0)) * log2(2.0 - saturate(d / b.w));
+    if (w <= 0.0) continue;
+    sum += w * (1.0 - saturate(smokeAlong(p, to / max(d, 1e-4), max(d - a.w, 0.0)).x / kSunBoxes));
+    weight += w;
+  }
+  return weight > 0.0 ? sum / weight : 1.0;
+}
+
 struct VertexOut {
   float4 position : SV_Position;
   float3 world : TEXCOORD0;
@@ -71,6 +95,7 @@ struct VertexOut {
   float height : TEXCOORD6;  // in the crown, 0 its lowest leaf, 1 its highest
   float3 sun : TEXCOORD4;   // the sun that gets here, T
   float4 sky : TEXCOORD5;   // the lamps (rgb), the sky's share (a)
+  float3 bounce : TEXCOORD7;  // Tier B's GI: the corner's cell's face's bounce, gained
 };
 
 [shader("vertex")]
@@ -100,7 +125,16 @@ VertexOut vsMain(uint vertex: SV_VulkanVertexID, uint instance: SV_VulkanInstanc
   // Tier B: the smoke on the way, every frame (the light above is relit only as the field or sun change).
   if (kFieldSun && clouds.head.y > 0.5 && any(a.xyz > 0.0)) out.sun *= smokeSun(rest, params.sun.xyz);
   out.sky = float4(b.xyz, a.w);
-  if (kFieldSun && clouds.head.y > 0.5) out.sky.a *= smokeSky(rest, float3(0.0, 1.0, 0.0), 4u);  // and the sky through it
+  if (kFieldSun && clouds.head.y > 0.5) {
+    out.sky.a *= smokeSky(rest, float3(0.0, 1.0, 0.0), 4u);  // and the sky through it
+    if (any(b.xyz > 0.0)) out.sky.rgb *= leafLampSmoke(rest);  // and the lights
+  }
+  // GI's bounce: the corner's cell's face's entry (asked for by texelgi.slang leafAskMain).
+  out.bounce = float3(0.0, 0.0, 0.0);
+  if (kFieldSun && giGain() > 0.0) {
+    const float3 inner = offset - out.normal * (kLeafCube * 0.5);
+    out.bounce = giLeafBounce(giCellOf(cube.xyz + inner - sign(inner) * (kLeafCube * 0.5)), face) * giGain();
+  }
   return out;
 }
 
@@ -163,6 +197,6 @@ float4 fsMain(VertexOut in, bool front: SV_IsFrontFace) : SV_Target {
   const float3 sun = skyLight(params.sun.w) * ((T - glow) * wrap + glow);
   // A crown is a volume: the ambient's mean, a little more from above.
   const float3 ambient = skyIrradianceMean() * (lerp(params.light.y, 1.0, in.sky.a) * even);
-  const float3 c = albedo * (sun + ambient + in.sky.rgb * even) / kPi;
+  const float3 c = albedo * (sun + ambient + in.sky.rgb * even + in.bounce) / kPi;
   return float4(skyAerial(c * outsideShade(in.world, params.debug.yzw, params.light.w), in.world), 1.0);
 }

@@ -1,0 +1,7 @@
+cmake_minimum_required(VERSION 3.20)
+project(erode CXX)
+set(CMAKE_CXX_STANDARD 20)
+add_executable(erode erode.cpp)
+if(MSVC)
+  target_compile_options(erode PRIVATE /O2 /fp:fast)
+endif()

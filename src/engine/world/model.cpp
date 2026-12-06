@@ -10,6 +10,7 @@
 #include <unordered_set>
 
 #include "engine/json.h"
+#include "engine/world/trees.h"
 #include "engine/render/textures.h"
 #include "engine/world/ground.h"
 #include "engine/world/trees.h"
@@ -739,18 +740,63 @@ std::vector<Light> ModelPlacements::lights() const {
   return out;
 }
 
+// A model's texture's mean (its opaque pixels, linear), RGB8 with the top byte 1: GI's albedo for its cubes.
+static uint32_t meanAlbedo(const Model& m) {
+  const auto lin = [](uint8_t v) {
+    const double c = v / 255.0;
+    return c <= 0.04045 ? c / 12.92 : std::pow((c + 0.055) / 1.055, 2.4);
+  };
+  double sum[3] = {};
+  size_t n = 0;
+  for (size_t i = 0; i + 3 < m.rgba.size(); i += 4) {
+    if (m.rgba[i + 3] < 128) continue;
+    for (int c = 0; c < 3; ++c) sum[c] += lin(m.rgba[i + static_cast<size_t>(c)]);
+    ++n;
+  }
+  if (!n) return 0;
+  uint32_t w = 0x01000000u;
+  for (int c = 0; c < 3; ++c) w |= static_cast<uint32_t>(std::clamp(std::lround(sum[c] / n * 255), 0L, 255L)) << (8 * c);
+  return w;
+}
+
+// A species' leaves' mean albedo, as leaves.slang colours them (its ramp's
+// four levels, darkened toward the crown's bottom by half of kGradient on the
+// whole), linear RGB8 with the top byte 1; 0 without a ramp.
+static uint32_t leafAlbedo(int species) {
+  const auto all = treeSpecies();
+  if (species < 0 || static_cast<size_t>(species) >= all.size() || all[static_cast<size_t>(species)].ramp.empty()) return 0;
+  const auto& ramp = all[static_cast<size_t>(species)].ramp;
+  double sum[3] = {};
+  for (size_t k = 0; k < 4; ++k) {
+    const auto& c = ramp[std::min(ramp.size() - 1, k * (ramp.size() - 1) / 3)];
+    for (int a = 0; a < 3; ++a) {
+      const double v = c[static_cast<size_t>(a)] / 255.0;
+      sum[a] += v <= 0.04045 ? v / 12.92 : std::pow((v + 0.055) / 1.055, 2.4);
+    }
+  }
+  uint32_t w = 0x01000000u;
+  for (int a = 0; a < 3; ++a) {
+    w |= static_cast<uint32_t>(std::clamp(std::lround(sum[a] / 4 * (1 - 0.35 * 0.5) * 255), 0L, 255L)) << (8 * a);
+  }
+  return w;
+}
+
 std::vector<ModelBox> ModelPlacements::makeBoxes() const {
   std::vector<ModelBox> out;
+  std::unordered_map<const Model*, uint32_t> albedos;
   for (const PlacedModel& p : placed) {
     const bool lamp = p.model->lightTiles.has_value();
+    auto [it, fresh] = albedos.try_emplace(p.model, 0u);
+    if (fresh) it->second = meanAlbedo(*p.model);
     for (const ModelCube& c : p.cubes) {
       // A light's cards (cubes flat along an axis: a torch's flames) let its light by.
       const bool card = c.min[0] == c.max[0] || c.min[1] == c.max[1] || c.min[2] == c.max[2];
-      if (!c.light && !(lamp && card)) out.push_back({c.min, c.max});
+      if (!c.light && !(lamp && card)) out.push_back({c.min, c.max, 0, it->second});
     }
     const int kHalf = kModelUnits / (2 * kGrid);  // half a Grid cell
+    const uint32_t leaf = p.leafCells.empty() ? 0u : leafAlbedo(p.model->leafSpecies);
     for (const auto& c : p.leafCells) {
-      out.push_back({{c[0] - kHalf, c[1] - kHalf, c[2] - kHalf}, {c[0] + kHalf, c[1] + kHalf, c[2] + kHalf}, kLeafPass});
+      out.push_back({{c[0] - kHalf, c[1] - kHalf, c[2] - kHalf}, {c[0] + kHalf, c[1] + kHalf, c[2] + kHalf}, kLeafPass, leaf});
     }
   }
   return out;

@@ -16,7 +16,9 @@
 // flame's radius), (rgb its colour times its fade; the reach), (its lane in
 // the texel cache, -1 none; the lane's generation).
 // The including shader has included fieldcommon.slang (and lightcards.slang
-// with FIELD_LAMP_CARDS defined, texelparams.slang with FIELD_LAMP_CACHE).
+// with FIELD_LAMP_CARDS defined, texelparams.slang with FIELD_LAMP_CACHE,
+// smokecommon.slang with FIELD_LAMP_SMOKE: each light through the cloud
+// spells' smoke on its way, every frame, not kept, as the smoke rolls).
 //
 // FIELD_LAMP_CACHE (texellamp.slang, the texel cache's lamp kernel: a thread
 // a listed texel, so a warp marches together, where the shade pass's
@@ -45,7 +47,20 @@ float fieldLampFalloff(float d, float reach) { return log2(2.0 - saturate(d / re
 // glass's (its tint's mean: a lamp's shadow is one number), times the cone's. The march stops kLampClear voxels short of the flame's edge:
 // its own fixture there (a torch's stick, right under the flame, would put a
 // hard square round its foot) shadows nothing; the stick's foot still does.
+// The cone sees only what's solid, so the leaves' and glass's share is the
+// mean over kLampDiscRays hard rays across a disc at the flame (and the
+// centre's), fired when the centre's march crossed a tile with any: the
+// flame's, at least kLampGlassBlur wide as seen from p (the sun's disc's,
+// 0.12 rad), so a glass block's or a leaf cell's edge is soft, not where the
+// centre ray happened to cross it or not. Each ray's glass is its image
+// blurred over that ray's share of the cone's width where it crosses it
+// (fieldcommon.slang gPaneBlur): a pane's leading isn't drawn as thin hard
+// lines, nor as a copy a ray. gLampDisc false (GI's lights, taken often and
+// averaged) keeps the centre ray's, hard.
 static const float kLampClear = 3.0;
+static const uint kLampDiscRays = 16;
+static const float kLampGlassBlur = 0.06;
+static bool gLampDisc = true;
 float fieldLampShadow(float3 p, float3 n, float3 q, float r) {
   const float voxel = asfloat(fieldTiles[3]);
   const float3 o = fieldSunOrigin(p, n);
@@ -55,9 +70,46 @@ float fieldLampShadow(float3 p, float3 n, float3 q, float r) {
   if (D <= rv + kLampClear) return 1.0;
   const int3 tiles = fieldTileCount();
   const int steps = (tiles.x + tiles.y + tiles.z) * kFieldVoxels;
-  const FieldHit h = fieldMarch(o, to / D, D - rv - kLampClear, steps, tiles, rv / D);
-  return h.hit ? 0.0 : fieldPassOf(h) * saturate(h.vis);
+  const float3 dir = to / D;
+  const float blur = max(rv / D, kLampGlassBlur);
+  gPaneBlur = gLampDisc ? blur : 0.0;
+  const FieldHit h = fieldMarch(o, dir, D - rv - kLampClear, steps, tiles, rv / D);
+  if (h.hit) {
+    gPaneBlur = 0.0;
+    return 0.0;
+  }
+  float pass = fieldPassOf(h);
+  if (gLampDisc && h.seeThrough) {
+    gPaneBlur = blur / sqrt(float(kLampDiscRays + 1u));
+    const float rd = blur * D;  // the disc's radius, voxels
+    // A Vogel disc at the flame, across the way to it.
+    const float3 side = normalize(abs(dir.y) < 0.9 ? cross(dir, float3(0.0, 1.0, 0.0)) : cross(dir, float3(1.0, 0.0, 0.0)));
+    const float3 up = cross(side, dir);
+    const float3 c = fieldLocal(q);
+    for (uint i = 0u; i < kLampDiscRays; ++i) {
+      const float rho = rd * sqrt((float(i) + 0.5) / float(kLampDiscRays));
+      const float phi = float(i) * 2.39996323;
+      const float3 at = c + (side * cos(phi) + up * sin(phi)) * rho - o;
+      const float Di = length(at);
+      // Each its leaves' and glass's share only: the cone has what's solid.
+      pass += fieldPassOf(fieldMarch(o, at / Di, max(Di - rv - kLampClear, 0.0), steps, tiles, 0.0));
+    }
+    pass /= float(kLampDiscRays + 1u);
+  }
+  gPaneBlur = 0.0;
+  return pass * saturate(h.vis);
 }
+
+#ifdef FIELD_LAMP_SMOKE
+// What gets through the smoke from p to the flame (a: where, its radius):
+// as the sun's (smokeSun), none left past kSunBoxes cubes; 1 with none.
+float fieldLampSmoke(float3 p, float4 a) {
+  if (clouds.head.y < 0.5) return 1.0;
+  const float3 to = a.xyz - p;
+  const float d = length(to);
+  return 1.0 - saturate(smokeAlong(p, to / max(d, 1e-4), max(d - a.w, 0.0)).x / kSunBoxes);
+}
+#endif
 
 // The lights at p on a face with normal n: their irradiance (rgb). wrap 0
 // is N.L; a sprite (no normal of its own) passes n toward the camera and
@@ -109,6 +161,9 @@ float3 fieldLampsAt(float3 p, float3 n, bool cardsOn, float wrap = 0.0) {
     }
 #else
     s = fieldLampShadow(p, wrap > 0.0 ? to / max(d, 1e-4) : n, a.xyz, a.w);
+#endif
+#ifdef FIELD_LAMP_SMOKE
+    s *= fieldLampSmoke(p, a);
 #endif
     sum += b.rgb * (v * s);
   }
