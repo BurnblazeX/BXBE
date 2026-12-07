@@ -23,6 +23,7 @@
 static const uint kNoSlot = 0xFFFFFFFFu;
 
 #include "texelkey.slang"
+#include "pbr.slang"
 
 
 
@@ -31,7 +32,7 @@ static const uint kNoSlot = 0xFFFFFFFFu;
 // texelsun.slang); then from misc.z (4 x slots) the data, 4 a slot: the colour but for the field's sun
 // and the sky (rgb as halves), the sun's share before its shadow (rgb), the
 // shadow's visibility (texelsun.slang); from 2 misc.z the lights' shadows
-// (fieldlamp.slang), 4 a slot; from 3 misc.z the sky, 4 a slot: the sky's
+// (fieldlamp.slang), 4 a slot (lanes 0-3; 4-7 from 6 misc.z); from 3 misc.z the sky, 4 a slot: the sky's
 // share before its occlusion (R11G11B10) and the rays' history
 // (texelsun.slang skyMain); from 4 misc.z the glass's tint on the sun's
 // way, 1 a slot (texelsun.slang sunMain); from 17 misc.z / 4 the lights'
@@ -41,7 +42,8 @@ static const uint kNoSlot = 0xFFFFFFFFu;
 // leaves it, without the view's parts; blendMain), which GI's rays read where
 // they hit it (texelgi.slang); from 21 misc.z / 4 the view's parts, its
 // light times the first (the aerial's transmittance and the interiors'
-// darkening) plus the second (the aerial's own), R11G11B10 each. The colours
+// darkening) plus the second (the aerial's own), R11G11B10 each; from 28 x
+// slots PBR's surface, 4 a slot (pbr.slang). The colours
 // and parts above are the light's, without them: the read puts them on. The list: [0] the count, [4..6] the kernels'
 // dispatch, then 5 words a texel from 8: slot, centre xyz, normal (snorm8 x 3)
 // and its key's face code (the top 8 bits; the top bit set when the sun
@@ -97,7 +99,20 @@ static float3 gSkyPart = float3(0.0, 0.0, 0.0);
 static float3 gLampPart = float3(0.0, 0.0, 0.0);
 static bool gLampCards = false;
 
+// PBR (pbr.slang), set by the shade pass: the texel's surface and the sun's
+// highlight on it before its shadow; into the slot's surface words.
+static Pbr gPbr = pbrOff(float3(0.0, 1.0, 0.0));
+static float3 gSunSpec = float3(0.0, 0.0, 0.0);
+void texelStoreSurface(uint slot, Pbr p, float3 sunSpec) {
+  const uint at = uint(params.misc.z) / 4u * 28u + slot * 4u;
+  texelTable[at] = p.on ? pbrNormalBits(p.n) : 0u;
+  texelTable[at + 1u] = pbrSurfaceBits(p);
+  texelTable[at + 2u] = p.on ? rgbBits(sunSpec) : 0u;
+  texelTable[at + 3u] = 0u;
+}
+
 // The key pass's target.
 struct KeyOut {
   uint2 key : SV_Target0;
+  uint far : SV_Target1;  // the art's far filtering on the texel's colour, R11G11B10 (terrain.slang artFarRatio)
 };

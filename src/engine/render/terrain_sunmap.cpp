@@ -340,7 +340,8 @@ void TerrainPass::recordSunMap(VkCommandBuffer cmd) {
     vkCmdSetViewport(cmd, 0, 1, &vp);
     vkCmdSetScissor(cmd, 0, 1, &scissor);
     constexpr VkShaderStageFlags kStages = VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT;
-    vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, layout_, 0, 1, &drawSet_, 0, nullptr);
+    const VkDescriptorSet drawSet = bound(drawSet_);
+    vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, layout_, 0, 1, &drawSet, 0, nullptr);
     vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, sunMapPipeline_);
     vkCmdPushConstants(cmd, layout_, kStages, 0, sizeof push, &push);
     const VkDeviceSize offset = 0;

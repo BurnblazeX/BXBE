@@ -54,6 +54,8 @@ Game::Game(Host& host)
       sky_(host.cvars, host.console) {
   Console& console = host.console;
   addDebugSections();
+  // In the window a zone's field builds behind the loading screen; headless (and tests) wait for it.
+  host.renderer.setAsyncZoneLoads(host.windowed && !host.hidden);
   // The world: empty until a zone loads (load dev_level).
   addWorldCommands(console, world_, {host.levelsDir, host.programDir / "levels"});
 
@@ -78,6 +80,8 @@ Game::Game(Host& host)
                        if (!exitHere() && !interactions_.target()) return out.fail("no exit here and nothing in reach");
                        use();
                      });
+  console.addCommand("interior", "interior", "the room the player is in: its roof, walls and inside (world/interior.h)",
+                     [this](const CommandArgs&, CommandOutput& out) { out.print(lift_.describe()); });
   console.addCommand("cam", "cam [turn <quarters> | at <x> <z> [y] | fov <degrees>]",
                      "the camera: where it looks, or turn it (Q/E) or stand its pivot (and the player) on a column, settled at "
                      "once; fov sets its field of view (tests: a close look; 0 the framing's again)",
@@ -116,11 +120,39 @@ const Exit* Game::exitHere() const {
 void Game::use() {
   if (const Exit* e = exitHere()) {
     log::info("exit: to {} ({})", e->target, e->spawn);
-    exitSpawn_ = e->spawn;
-    host_.console.exec("load " + e->target);
+    beginLoad(e->target, e->spawn);
     return;
   }
   if (interactions_.target()) log::info("interact: {}", interactions_.useTarget());
+}
+
+void Game::beginLoad(const std::string& zone, const std::string& spawn) {
+  exitSpawn_ = spawn;
+  if (!host_.windowed || host_.hidden) {
+    host_.console.exec("load " + zone);
+    return;
+  }
+  pendingLoad_ = loadingZone_ = zone;
+  loadingShown_ = 0;
+  loadingAlpha_ = 1;
+}
+
+void Game::updateLoading(double dt) {
+  // Any load (the console's, the start zone) puts the screen up for its first frames.
+  if (world_.loads() != loadingLoads_) {
+    loadingLoads_ = world_.loads();
+    if (!host_.windowed || host_.hidden) return;  // tests: no screen
+    if (pendingLoad_.empty() && loadingAlpha_ <= 0) loadingZone_ = world_.name.value_or("");
+    loadingAlpha_ = 1;
+    loadingSettled_ = 0;
+  }
+  if (!pendingLoad_.empty() || loadingAlpha_ <= 0) return;
+  if (!host_.renderer.zoneSettled()) {
+    loadingSettled_ = 0;
+    return;
+  }
+  loadingSettled_ += dt;
+  if (loadingSettled_ > kLoadingHold) loadingAlpha_ = std::max(0.0, loadingAlpha_ - dt / kLoadingFade);
 }
 
 std::optional<Cell> Game::pickAt(double sx, double sy, Vec3* hit) const {
@@ -224,6 +256,7 @@ void Game::handleEvent(const SDL_Event& e) {
 
 void Game::drawUi() {
   DevUi& devui = host_.devui;
+  updateLoading(0);  // a load the console just ran: the screen up this frame
   if (views_.any()) {  // under the panel and the editor's cursor
     int ww = 0, wh = 0;
     SDL_GetWindowSize(host_.window, &ww, &wh);
@@ -242,6 +275,10 @@ void Game::drawUi() {
       devui.drawUseButton(onExit ? "Exit" : interactions_.target() && !editor_.on() ? "Use" : "")) {
     use();
   }
+  if (loadingAlpha_ > 0) {
+    devui.drawLoading(loadingZone_, static_cast<float>(loadingAlpha_));
+    if (!pendingLoad_.empty()) ++loadingShown_;
+  }
   panel_.draw([this] { editor_.drawPanel(icons_, art_.terrain(), art_.terrainGeneration()); });
   editor_.drawUi();
   if (touchButtons_.getBool()) {
@@ -257,6 +294,11 @@ void Game::drawUi() {
 }
 
 void Game::reload(long long frame) {
+  // An exit's zone, once its loading screen has been drawn in a frame before this one (so it's on screen).
+  if (!pendingLoad_.empty() && loadingShown_ >= 2) {
+    const std::string zone = std::exchange(pendingLoad_, {});
+    host_.console.exec("load " + zone);
+  }
   // The art again if a file changed (twice a second).
   if (art_.watching() && frame % 30 == 0) {
     if (art_.terrainChanged()) art_.loadTerrain();
@@ -301,6 +343,7 @@ void Game::update(double frameSeconds) {
     if (const auto p = mousePoint()) player_.clickAt(p->first, p->second, player_.clickRun, true);
   }
   const double dt = std::min(frameSeconds, 0.1);
+  updateLoading(dt);
   // The editor flies the camera; the player takes no keys.
   if (windowed && !editor_.looking && SDL_GetWindowRelativeMouseMode(host_.window)) {
     SDL_SetWindowRelativeMouseMode(host_.window, false);

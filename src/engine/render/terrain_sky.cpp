@@ -97,9 +97,9 @@ bool TerrainPass::createSky() {
   w[1].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
   w[1].pImageInfo = &imageInfo;
   vkUpdateDescriptorSets(gpu_->device, 2, w, 0, nullptr);
-  if (sunSet_) {  // the texel cache's blend adds the sky's share (texelsun.slang)
-    w[0].dstSet = sunSet_;
-    vkUpdateDescriptorSets(gpu_->device, 1, w, 0, nullptr);
+  if (sunSet_) {  // the texel cache's blend adds the sky's share (texelsun.slang); its reflections see the view
+    w[0].dstSet = w[1].dstSet = sunSet_;
+    vkUpdateDescriptorSets(gpu_->device, 2, w, 0, nullptr);
   }
   return true;
 }

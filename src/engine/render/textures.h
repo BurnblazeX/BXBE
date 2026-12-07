@@ -19,8 +19,18 @@
 // translucent one lets the box light through as glass does (applyLooks puts
 // the looks in the material table, which both read).
 //
-// The other suffixes (_a, _n, _s, the slope planes) are for later; slope
-// planes take the top art for now.
+// Beside each face's file, LabPBR's companions (WebBXB core/materials.js),
+// each in the face's layer of its own array (render/pbr.h decodes them):
+//   _n  the normal map: R x along the art's columns, G y down its rows
+//       (DirectX), B the art's own AO, A height (unused); flat where there's none
+//   _s  the specular: R smoothness, G F0 x 255 (230-237 the standard's
+//       metals, 238-255 a metal whose albedo is its F0), B porosity, A
+//       emission (unused); a rough dielectric (0, 10, 0, 255) where there's none
+//   _a  the albedo without the shading baked in for the unlit look: Tier B's
+//       PBR lights the surface itself, so it draws this instead (a metal
+//       texel, _s G 230 or more, keeps the main art's: its albedo is its F0)
+// So stone_top_n.png is stone's top's normals. Slope planes take the top
+// art for now.
 #include <cstdint>
 #include <filesystem>
 #include <string>
@@ -45,6 +55,10 @@ struct MaterialArt {
 struct TerrainArt {
   int layers = 1;
   std::vector<uint8_t> rgba;           // layers x 24 x 24 x 4, sRGB, rows top-down
+  std::vector<uint8_t> normals;        // the same, each layer's _n (linear)
+  std::vector<uint8_t> specular;       // each layer's _s (linear)
+  std::vector<uint8_t> shaded;         // rgba with each layer's _a over it (but a metal's texels): Tier B's PBR art
+  int pbrFiles = 0;                    // the _n, _s and _a files read
   std::vector<MaterialArt> materials;  // by MaterialId; past the end, white and opaque
   std::vector<std::string> problems;   // files left out, and why
   bool missingArt = false;             // layer 0 is missingTexture.png, not white
@@ -62,6 +76,9 @@ TerrainArt loadTerrainArt(const std::filesystem::path& dir);
 void applyLooks(const TerrainArt& art);
 // rgba: texels x 4 bytes. Alpha under 16 counts as clear, over 239 as solid.
 Look classifyAlpha(const uint8_t* rgba, size_t texels);
+// A layer's texels where a face has no _n / _s.
+inline constexpr uint8_t kFlatNormal[4] = {128, 128, 255, 255};
+inline constexpr uint8_t kRoughSpecular[4] = {0, 10, 0, 255};
 
 // The files in a folder and its subfolders - names, sizes, times - as one
 // string: when it changes, something was added, removed or saved.

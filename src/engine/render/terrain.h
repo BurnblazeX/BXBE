@@ -60,10 +60,12 @@
 #include <map>
 #include <memory>
 #include <cstdint>
+#include <functional>
 #include <future>
 #include <optional>
 #include <set>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 #include "engine/mat.h"
@@ -163,6 +165,11 @@ struct TerrainFrame {
   double giFloor = 0.05;  // the sky's floor with GI on
   int giSlices = 2;
   int giView = 0;
+  // Tier B's PBR (the `pbr` module: shaders/pbr.slang, LabPBR's _n, _s and _a):
+  // on, and its debug view (1 the normals, 2 the specular: F0 red, alpha
+  // green, metal blue; 3 what the specular adds alone).
+  bool pbr = false;
+  int pbrView = 0;
   bool boxLight = true;   // off: the sun unshadowed, the sky open
   bool voxelAO = true;    // the corners' Grid AO (Tier C)
   SkyFrame sky;                // the sky's light, its view and the aerial (render/skylight.h)
@@ -201,6 +208,8 @@ class TerrainPass {
   // through them; null for the box light's sun. The pipelines are built again
   // when it turns on or off.
   void setField(VkBuffer tiles, VkBuffer bricks);
+  // Tier B (the fieldsun module on): no box light, a stand-in (stubBoxLight); set before update().
+  void setNoBoxLight(bool on) { noBoxLight_ = on; }
   // FieldPass::changes: the lights' shadows cached in the texel cache marched again when it moves.
   void setFieldChanges(uint64_t changes) { fieldChanges_ = changes; }
   // What the field's edits redid (FieldPass::takeEdits), for the sun store: till the next frame's sun.
@@ -259,10 +268,71 @@ class TerrainPass {
   // What a moved window's build thread works out besides the build, so the
   // install has less to do on the main thread: the carry from the build it
   // started from (taken only if that's still the one installed), and the walks' tables.
+  // A moved window's buffers and images, made (and the buffers filled) on
+  // its thread (4.5 ms of uploads and 3-4 ms of image allocations on the
+  // main thread otherwise); freed if not taken.
+  struct PreBuffers {
+    enum { Block, Cell, Sky, Brick, Solid, GlassAt, Tints, Carded, SunWalked, LampWalked, Pairs, Runs, kCount };
+    enum { Light, Tint, Lamp, kImages };
+    VmaAllocator allocator = nullptr;
+    VkDevice device = VK_NULL_HANDLE;
+    std::array<VkBuffer, kCount> buffer{};
+    std::array<VmaAllocation, kCount> memory{};
+    std::array<VkImage, kImages> image{};
+    std::array<VmaAllocation, kImages> imageMemory{};
+    std::array<VkImageView, kImages> view{};
+    std::array<VkExtent3D, kImages> extent{};
+    PreBuffers() = default;
+    PreBuffers(const PreBuffers&) = delete;
+    PreBuffers& operator=(const PreBuffers&) = delete;
+    PreBuffers(PreBuffers&& o) noexcept { *this = std::move(o); }
+    PreBuffers& operator=(PreBuffers&& o) noexcept {
+      if (this != &o) {
+        release();
+        allocator = o.allocator, device = o.device, buffer = o.buffer, memory = o.memory;
+        image = o.image, imageMemory = o.imageMemory, view = o.view, extent = o.extent;
+        o.buffer.fill(VK_NULL_HANDLE);
+        o.image.fill(VK_NULL_HANDLE);
+        o.view.fill(VK_NULL_HANDLE);
+      }
+      return *this;
+    }
+    ~PreBuffers() { release(); }
+    void release() {
+      for (int i = 0; i < kCount; ++i) {
+        if (buffer[i]) vmaDestroyBuffer(allocator, buffer[i], memory[i]);
+      }
+      for (int i = 0; i < kImages; ++i) {
+        if (view[i]) vkDestroyImageView(device, view[i], nullptr);
+        if (image[i]) vmaDestroyImage(allocator, image[i], imageMemory[i]);
+      }
+      buffer.fill(VK_NULL_HANDLE);
+      image.fill(VK_NULL_HANDLE);
+      view.fill(VK_NULL_HANDLE);
+    }
+    bool take(int i, VkBuffer* b, VmaAllocation* m) {
+      if (!buffer[i]) return false;
+      *b = buffer[i], *m = memory[i];
+      buffer[i] = VK_NULL_HANDLE;
+      return true;
+    }
+    // Only one made the size wanted.
+    bool takeImage(int i, VkExtent3D want, VkImage* im, VmaAllocation* m, VkImageView* v) {
+      if (!image[i] || !view[i] || extent[i].width != want.width || extent[i].height != want.height ||
+          extent[i].depth != want.depth) {
+        return false;
+      }
+      *im = image[i], *m = imageMemory[i], *v = view[i];
+      image[i] = VK_NULL_HANDLE;
+      view[i] = VK_NULL_HANDLE;
+      return true;
+    }
+  };
   struct LightPrep {
     std::shared_ptr<const BoxLightBuild> from;
     std::optional<BoxCarry> carry;
     std::vector<uint32_t> solidBits, zStarts;
+    PreBuffers made;
   };
   bool installLight(BoxLightBuild b, uint64_t revision, bool carry, LightPrep* prep = nullptr);
   void recordCarry(VkCommandBuffer cmd);
@@ -272,6 +342,7 @@ class TerrainPass {
   void moveWindow(uint64_t revision);
   void recordWalks(VkCommandBuffer cmd);
   void uploadArt();
+  bool createFlatMaps(Gpu& gpu);
   void uploadSprites();
   void sortBlend();
   void sortModelBlend();  // the translucent model faces, farthest first, into their buffer
@@ -294,7 +365,7 @@ class TerrainPass {
   void buildRevealed();
   void recordLiftUpload(VkCommandBuffer cmd);
   void recordRoom(VkCommandBuffer cmd);
-  bool makeLampImage(bool full);
+  bool makeLampImage(bool full, PreBuffers* made = nullptr);
   void buildModels(bool atlas);  // terrain_models
   bool recordLamps(VkCommandBuffer cmd);  // true when the lights were walked or their list changed
   uint32_t slice(uint32_t total) const;
@@ -314,7 +385,10 @@ class TerrainPass {
   const SpriteSet* sprites_ = nullptr;
   uint64_t artGeneration_ = 0, spriteGeneration_ = 0;
   uint64_t uploadedArt_ = UINT64_MAX, uploadedSprites_ = UINT64_MAX;
-  ImageArray albedo_, sheets_;
+  ImageArray albedo_, sheets_;  // the art with its mips (binding 3, Load; 26 with artSampler_)
+  ImageArray pbrMaps_, modelPbr_;  // the art's and the model atlas's normals and specular (28, 29)
+  bool pbrArt_ = false;            // the albedo uploaded is the shaded one (PBR's)
+  VkSampler artSampler_ = VK_NULL_HANDLE;  // trilinear, anisotropic, repeating: the art far off
   ImageArray sheetDist_;  // the sheets' silhouette distances (SpriteSet::dist), binding 23
   int spriteFeetRow_ = 32;
   float spriteHalfWidth_ = 16;  // pixels
@@ -409,6 +483,7 @@ class TerrainPass {
     VkImageView view = VK_NULL_HANDLE;
   };
   CacheImage keyImage_;
+  CacheImage farImage_;  // the key pass's far filtering (kFarFormat), binding 27
   VkRenderPass keyRenderPass_ = VK_NULL_HANDLE, shadeRenderPass_ = VK_NULL_HANDLE, loadRenderPass_ = VK_NULL_HANDLE;
   VkFramebuffer keyFramebuffer_ = VK_NULL_HANDLE, shadeFramebuffer_ = VK_NULL_HANDLE;
   VkBuffer table_ = VK_NULL_HANDLE, pixelSlots_ = VK_NULL_HANDLE;
@@ -454,6 +529,7 @@ class TerrainPass {
   bool giRan_ = false;  // last frame ran it (its counters mean something)
   VkPipeline giPickPipeline_ = VK_NULL_HANDLE, giArgsPipeline_ = VK_NULL_HANDLE, giPipeline_ = VK_NULL_HANDLE;
   VkPipeline giLeafPipeline_ = VK_NULL_HANDLE;  // the leaves ask for their entries (texelgi.slang leafAskMain)
+  VkPipeline texelReflectPipeline_ = VK_NULL_HANDLE;  // PBR's reflection rays (texelgi.slang reflectMain)
   bool leafAskSet_ = false;                     // the sun set's 13 holds the leaf quads
   VkQueryPool stepQueries_ = VK_NULL_HANDLE;  // profiling: the cache's steps
   bool stepsWritten_ = false;
@@ -477,7 +553,42 @@ class TerrainPass {
   static constexpr uint64_t kRetireFrames = 4;
   std::vector<Retired> retired_;
   uint64_t retireFrame_ = 0;
+  // Anything else (images, the box light's buffers) freed the same way: run kRetireFrames on.
+  struct RetiredFree {
+    std::function<void()> free;
+    uint64_t at;
+  };
+  std::vector<RetiredFree> retiredFrees_;
+  void retire(std::function<void()> free);
+ public:
+  bool lightReady() const { return lightReady_ || !light_; }
+ private:
+  void retireImage(VkImage image, VmaAllocation memory, VkImageView view);
+  void retireBuffer(VkBuffer buffer, VmaAllocation memory);
+  void freeRetired(bool all);
+  // The sets the frames bind: each written as a master (never bound, so it
+  // can be written whenever, with no wait for the frames in flight) and
+  // copied into the copy of the frame's slot as the frame first binds it
+  // (so what the recording writes before then is in). kSetCopies slots: the
+  // one written was last bound two frames before any in flight.
+  static constexpr int kSetCopies = 3;
+  struct SetCopies {
+    std::array<VkDescriptorSet, kSetCopies> copy{};
+    std::vector<std::pair<uint32_t, uint32_t>> bindings;  // binding, count
+    uint64_t syncedAt = 0;  // the record it was last copied for
+  };
+  std::unordered_map<VkDescriptorSet, SetCopies> setCopies_;
+  int setSlot_ = 0;
+  bool addSetCopies(VkDescriptorPool pool, VkDescriptorSetLayout layout, VkDescriptorSet master,
+                    const VkDescriptorSetLayoutBinding* bindings, uint32_t count);
+  void syncSets();
+  VkDescriptorSet bound(VkDescriptorSet master);
   VkPipeline roomPipeline_ = VK_NULL_HANDLE, roomEasePipeline_ = VK_NULL_HANDLE;
+  // Tier B's (shaders/fieldroom.slang): the room's air lit through the field, on the leaves' layout.
+  VkPipeline fieldRoomPipeline_ = VK_NULL_HANDLE, fieldRoomEasePipeline_ = VK_NULL_HANDLE;
+  uint32_t roomFrame_ = 0;
+  static constexpr int kRoomLevels = 8;  // block levels of a room's air sampled, at most
+  void recordFieldRoom(VkCommandBuffer cmd);
   VkBuffer roomBuffer_ = VK_NULL_HANDLE;  // the room meter: sums, a count, the eased mean
   VmaAllocation roomMemory_ = VK_NULL_HANDLE;
   bool roomPrimed_ = true;  // so the first frame clears it
@@ -532,6 +643,10 @@ class TerrainPass {
   // it all again (updateBoxLight): the world, revision and model boxes it was of.
   std::shared_ptr<const BoxLightBuild> lightBuild_;
   bool lightBuilt_ = false, lightFull_ = true;  // full: the next build is whole (new art)
+  bool lightStub_ = false;  // Tier B's stand-in installed (stubBoxLight): no box light built, moved or walked
+  VkImage stubCleared_ = VK_NULL_HANDLE;  // the stand-in's images cleared into GENERAL
+  bool noBoxLight_ = false;  // Tier B's sun on (the fieldsun module), field built or not: the stand-in
+  static BoxLightBuild stubBoxLight();
   const World* lightWorld_ = nullptr;
   uint64_t lightRevision_ = 0;
   std::vector<ModelBox> lightModels_;
@@ -547,6 +662,7 @@ class TerrainPass {
     std::array<int, 2> centre{};
   };
   std::optional<LightJob> lightJob_;
+  std::future<void> lightDropping_;  // a landed move's leftovers (the old build) freed off the main thread
   // The old light while a moved window's takes over: its images and per-cell
   // buffers, copied from in the first frame (recorded, shaders/boxcarry.slang),
   // freed once that frame is surely done (kCarryFrames records on).

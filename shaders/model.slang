@@ -27,6 +27,8 @@ struct Params {
 // (u axis, u o, u d, v axis), (v o, v d, atlas x, atlas y).
 [[vk::binding(11, 0)]] StructuredBuffer<int4> quads;
 [[vk::binding(12, 0)]] Texture2DArray<float4> atlas;
+// Tier B's PBR (pbr.slang): the atlas's _n (layer 0) and _s (layer 1), packed alike.
+[[vk::binding(29, 0)]] Texture2DArray<float4> atlasMaps;
 
 static const float kPi = 3.14159265;
 static const float kAmbientDiffuse = 0.95;
@@ -42,6 +44,7 @@ static const float kAmbientDiffuse = 0.95;
 #include "smokecommon.slang"
 #define FIELD_LAMP_CARDS
 #define FIELD_LAMP_SMOKE
+#define FIELD_LAMP_PBR
 #include "fieldlamp.slang"
 #include "skycommon.slang"
 
@@ -99,8 +102,8 @@ float3 texelCentre(float3 p, float3 n) {
 // The face lit, its texel's alpha in a. Faces with translucent texels are
 // drawn by fsBlend (alpha blended, farthest first), the rest by fsMain
 // (a texel under half alpha discarded).
-// The face's art at this texel (animated frames, tiling).
-float4 modelAlbedo(VertexOut in) {
+// The face's pixel in the atlas at this texel (animated frames, tiling).
+int2 modelPixel(VertexOut in) {
   const float3 n = normalOf(in.q0.w & 7);
   const int3 m = int3(floor(in.world / kTexelMetres - n * 0.01));
   int2 px = int2(in.q2.y + in.q2.z * m[in.q2.x], in.q3.x + in.q3.y * m[in.q2.w]);
@@ -109,13 +112,25 @@ float4 modelAlbedo(VertexOut in) {
   if (wrap > 0) px = ((px % wrap) + wrap) % wrap;
   const int frames = in.q1.w & 255, frameH = (in.q1.w >> 8) & 0xFFFF, frameMs = in.q0.w >> 4;
   if (frames > 1 && frameMs > 0) px.y += (int(params.misc.x * 1000.0 / float(frameMs)) % frames) * frameH;
-  return atlas.Load(int4(in.q3.zw + px, 0, 0));
+  return in.q3.zw + px;
+}
+float4 modelAlbedo(VertexOut in) { return atlas.Load(int4(modelPixel(in), 0, 0)); }
+
+// Tier B's PBR on (terrain.slang pbrOn: light.z's bit 4; terrain_skip 8192) and its debug view.
+bool pbrOn() { return kFieldSun && (uint(params.light.z) & 4u) != 0 && (uint(params.debug.x) & 8192u) == 0; }
+uint pbrView() { return (uint(params.light.z) >> 3) & 3u; }
+float3 pbrViewColour(Pbr p, float3 spec) {
+  const uint v = pbrView();
+  if (v == 1u) return (p.n * 0.5 + 0.5) * 0.3;
+  if (v == 2u) return float3(dot(p.f0, float3(0.2126, 0.7152, 0.0722)), pbrAlpha(p), p.metal ? 1.0 : 0.0) * 0.3;
+  return spec;
 }
 
 float4 shadeModel(VertexOut in) {
   const int dir = in.q0.w & 7;
   const float3 n = normalOf(dir);
-  const float4 albedo = modelAlbedo(in);
+  const int2 pixel = modelPixel(in);
+  float4 albedo = atlas.Load(int4(pixel, 0, 0));
   if (albedo.a < 1.0 / 255.0) discard;
   // The texel cache keeps the light without the view's parts (texelcache.slang): the read darkens it.
   const float outside = gDeferSun ? 1.0 : outsideShade(in.world, params.debug.yzw, params.light.w);
@@ -127,13 +142,31 @@ float4 shadeModel(VertexOut in) {
   lit.lamp = float3(0.0, 0.0, 0.0);
   if ((uint(params.light.z) & 1u) != 0 && (uint(params.debug.x) & 4u) == 0) lit = boxLitAt(texelCentre(in.world, n), n);
   const float3 at = texelCentre(in.world, n);
+  // PBR (pbr.slang): the face's frame is its pixel map's (the atlas's columns
+  // run along the u axis by the sign of its step, its rows along v), so a turned or mirrored face's bumps turn with it.
+  Pbr pb = pbrOff(n);
+  if (pbrOn()) {
+    float3 T = float3(0.0, 0.0, 0.0), B = float3(0.0, 0.0, 0.0);
+    T[in.q2.x] = in.q2.z >= 0 ? 1.0 : -1.0;
+    B[in.q2.w] = in.q3.y >= 0 ? -1.0 : 1.0;
+    pb = pbrAt(n, T, B, atlasMaps.Load(int4(pixel, 0, 0)), atlasMaps.Load(int4(pixel, 1, 0)), albedo.rgb,
+               normalize(sky.camera.xyz - at));
+    albedo.rgb *= pb.kd;
+  }
   if (kFieldSun && !gDeferSun && clouds.head.y > 0.5) lit.sky *= smokeSky(at, n);  // uncached Tier B: the smoke over it
   const float contact = cards[0].x > 0.5 ? spriteContact(at) : 1.0;  // a sprite beside or on it
-  float3 ambient = skyIrradiance(n) * (kAmbientDiffuse * lerp(params.light.y, 1.0, lit.sky));
+  float3 ambient = skyIrradiance(pb.n) * (pb.ao * kAmbientDiffuse * lerp(params.light.y, 1.0, lit.sky));
   // GI's bounce for a texel the cache has no slot for (misc.w its gain, 0 with no GI; terrain.slang has the same).
   float3 gE;
   float gAO;
-  if (kFieldSun && !gDeferSun && params.misc.w > 0.0 && giBounceAt(at, n, gE, gAO)) ambient += gE * (kAmbientDiffuse * params.misc.w);
+  if (kFieldSun && !gDeferSun && params.misc.w > 0.0 && giBounceAt(at, n, gE, gAO)) ambient += gE * (pb.ao * kAmbientDiffuse * params.misc.w);
+  // PBR's specular (terrain.slang has the same): the reflection's ambient part, uncached; the highlights.
+  float3 spec = float3(0.0, 0.0, 0.0);
+  if (pb.on && !gDeferSun) {
+    float3 env = skyIrradiance(pbrReflect(pb, n)) * lerp(params.light.y, 1.0, lit.sky);
+    if (params.misc.w > 0.0 && giBounceAt(at, n, gE, gAO)) env += gE * params.misc.w;
+    spec = pb.F * env / kPi;
+  }
   float3 sun = skyLight(params.sun.w) * lit.sun * max(dot(n, params.sun.xyz), 0.0);
   if (kFieldSun) {
     // Tier B: the field's sun at the texel (terrain.slang has the same).
@@ -142,7 +175,12 @@ float4 shadeModel(VertexOut in) {
     if (nl > 0.0 && params.sun.w > 0.0 && params.sun.y > 0.0) {
       float3 v = gDeferSun ? float3(1.0, 1.0, 1.0) : fieldSun(at, n, params.sun.xyz) * smokeSun(at, params.sun.xyz);  // deferred: texelsun.slang
       if (any(v > 0.0) && cards[0].x > 0.5 && (uint(params.debug.x) & 1u) == 0) v *= sunCards(at, asfloat(fieldTiles[9]), asfloat(fieldTiles[11]) * asfloat(fieldTiles[3]));
-      sun = v * skyLight(params.sun.w * nl);
+      sun = v * skyLight(params.sun.w * (pb.on ? max(dot(pb.n, params.sun.xyz), 0.0) : nl));
+      if (pb.on) {
+        const float3 hl = skyLight(params.sun.w) * pbrSpec(pb, params.sun.xyz);
+        if (gDeferSun) gSunSpec = hl * contact;
+        else spec += hl * v;
+      }
     }
   }
   if (any(lit.lamp > 0.0) && cards[0].x > 0.5 && (uint(params.debug.x) & 1u) == 0) lit.lamp *= lampCards(at, n);
@@ -153,16 +191,21 @@ float4 shadeModel(VertexOut in) {
       gLampPart = albedo.rgb * contact / kPi * outside;
       gLampCards = lampCards;
     } else {
+      gLampPbr = pb;
       lit.lamp = fieldLampsAt(at, n, lampCards);
+      spec += gLampSpec;
+      gLampPbr = pbrOff(n);
     }
   }
   if (gDeferSun && kFieldSun) {
     gSunPart = albedo.rgb * sun * contact / kPi * outside;
-    gSkyPart = albedo.rgb * kAmbientDiffuse * contact / kPi * outside;
+    gSkyPart = albedo.rgb * (pb.ao * kAmbientDiffuse) * contact / kPi * outside;
+    gPbr = pb;
     sun = float3(0.0, 0.0, 0.0);
     ambient = float3(0.0, 0.0, 0.0);
   }
-  return float4(albedo.rgb * (ambient + sun + lit.lamp) * contact / kPi * outside, albedo.a);
+  if (pb.on && pbrView() != 0u && !gDeferSun) return float4(pbrViewColour(pb, spec * contact * outside), albedo.a);
+  return float4((albedo.rgb * (ambient + sun + lit.lamp) * contact / kPi + spec * contact) * outside, albedo.a);
 }
 
 [shader("fragment")]
@@ -190,6 +233,7 @@ KeyOut fsKey(VertexOut in) {
   float3 c;
   KeyOut o;
   o.key = modelKey(in, c);
+  o.far = rgbBits(float3(1.0, 1.0, 1.0));  // models' art isn't filtered far off (yet)
   if (modelAlbedo(in).a < 0.5) discard;
   return o;
 }
@@ -209,6 +253,7 @@ void fsShade(VertexOut in) {
   skyAerialParts(c, at, as);  // the view's parts: the read puts them on the texel's light
   const float outside = outsideShade(c, params.debug.yzw, params.light.w);
   texelStore(slot, base, gSunPart, gSkyPart, gLampPart, gLampCards, c, n, faceCode(n) + 8u, at * outside, as);
+  texelStoreSurface(slot, gPbr, gSunSpec);
 }
 
 // The sun map (terrain.slang fsSunMap): the model's solid faces, through vsMain

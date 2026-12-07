@@ -121,6 +121,7 @@ void FieldPass::resize(VkImageView scene) {
 // The chunks holding blocks x0..x1, z0..z1, copied: what a thread builds from.
 static std::shared_ptr<World> copyChunks(const World& world, int x0, int x1, int z0, int z1) {
   auto copy = std::make_shared<World>();
+  if (copy->blocks().copyChunks(world.blocks(), x0, x1, z0, z1)) return copy;
   const int size = world.blocks().shape().size;
   std::vector<std::optional<Block>> palette;
   world.blocks().forEachChunk([&](int cx, int cz, std::span<const uint16_t> cells, std::span<const Block> types) {
@@ -149,7 +150,19 @@ void FieldPass::rebuild(const std::array<int, 2>* centre) {
     centre = &focus;
   }
   HITCH_SCOPE("field: rebuild (copy chunks)");
-  const BoxRegion region = boxLightRegion(*world_, fieldLayout().voxels, centre);
+  // The same blocks as the last build (a moved window): its span stands, so
+  // no walk over the whole world for it (1.1 ms on a big zone).
+  const bool sameBlocks = built_ && builtWorld_ == world_ && world_->loads() == loads_ &&
+                          revision_ == world_->blocks().revision() && field_.region.clipped &&
+                          field_.region.n == fieldLayout().voxels;
+  const BoxRegion region = sameBlocks && centre ? boxRegionAt(field_.region, *centre)
+                                                : boxLightRegion(*world_, fieldLayout().voxels, centre);
+  // A moved window over the same blocks and models: the tiles both cover
+  // keep their band (most of a build's time), read from field_ on the thread.
+  const bool reuses = built_ && builtWorld_ == world_ && world_->loads() == loads_ && !edit_ && !editWhole_ &&
+                      revision_ == world_->blocks().revision() && fieldModels_ == modelRevision_ &&
+                      fieldArt_ == artGeneration_ && field_.region.lo != region.lo;
+  const Field* reuse = reuses ? &field_ : nullptr;
   auto copy = copyChunks(*world_, region.lo[0] - 1, region.lo[0] + region.size[0], region.lo[2] - 1, region.lo[2] + region.size[2]);
   Job job;
   job.world = world_;
@@ -158,12 +171,16 @@ void FieldPass::rebuild(const std::array<int, 2>* centre) {
   job.boxes = boxes_;
   job.models = modelRevision_;
   job.art = artGeneration_;
+  job.reuses = reuses;
   // The spare given to the thread (no frame reads it); none, and none in use: a load.
   const bool load = !tiles_.buffer;
-  Buffer spareTiles = std::exchange(spareTiles_, Buffer{}), spareBricks = std::exchange(spareBricks_, Buffer{});
+  // (Still in the frames in flight just after a landing: new ones made instead.)
+  const bool spareFree = frames_ >= spareFreeAt_;
+  Buffer spareTiles = spareFree ? std::exchange(spareTiles_, Buffer{}) : Buffer{};
+  Buffer spareBricks = spareFree ? std::exchange(spareBricks_, Buffer{}) : Buffer{};
   job.result = std::async(std::launch::async, [copy, boxes = boxes_, region, art = art_, allocator = gpu_->allocator, load,
-                                               spareTiles, spareBricks]() mutable {
-    Built b{buildField(*copy, boxes, region, art), {}, {}, {}, {}};
+                                               spareTiles, spareBricks, reuse]() mutable {
+    Built b{buildField(*copy, boxes, region, art, reuse), {}, {}, {}, {}};
     const VkDeviceSize tb = tileBytes(b.field), bb = brickBytes(b.field);
     const auto drop = [&](Buffer& x) {
       if (x.buffer) vmaDestroyBuffer(allocator, x.buffer, x.memory);
@@ -203,6 +220,7 @@ void FieldPass::rebuild(const std::array<int, 2>* centre) {
 
 void FieldPass::update() {
   if (!gpu_) return;
+  ++frames_;
   if (!world_) {
     release();
     return;
@@ -233,6 +251,8 @@ void FieldPass::update() {
     job_.reset();
     Built b = job.result.get();
     if (job.world == world_ && job.loads == world_->loads()) {
+      if (dropping_.valid()) dropping_.wait();
+      dropping_ = std::async(std::launch::async, [old = std::move(field_)]() mutable { old = Field{}; });
       field_ = std::move(b.field);
       fieldBoxes_ = std::move(job.boxes);
       fieldModels_ = job.models;
@@ -243,8 +263,12 @@ void FieldPass::update() {
       built_ = dirty_ = true;
       editsSince_.whole = true;
       if (b.tiles.buffer) {
-        // Its buffers swapped in, the old ones the next spare (once no frame in flight reads them).
-        vkDeviceWaitIdle(gpu_->device);
+        // Its buffers swapped in, no wait: the terrain's frames in flight
+        // bind copies of its sets, so the old pair stays theirs a few frames,
+        // then is the next spare (spareFreeAt_). Only the field's own view
+        // binds its set itself.
+        if (frames_ <= viewedAt_ + kSpareFrames) vkDeviceWaitIdle(gpu_->device);
+        spareFreeAt_ = frames_ + kSpareFrames;
         for (Buffer* x : {&spareTiles_, &spareBricks_}) {
           if (x->buffer) vmaDestroyBuffer(gpu_->allocator, x->buffer, x->memory);
           *x = Buffer{};
@@ -268,14 +292,22 @@ void FieldPass::update() {
     }
   }
   const bool stale = !built_ || builtWorld_ != world_ || world_->loads() != loads_;
+  // A moved window's build reading field_: edits wait till it lands (they're
+  // found then, against the blocks' revision; then applied to the new field).
+  if (!stale && job_ && job_->reuses) {
+    if (dirty_ && upload()) dirty_ = false;
+    return;
+  }
   if (stale) {
     if (!job_ || job_->world != world_ || job_->loads != world_->loads()) {
       dropJob();  // its world may be going away
       if (built_) release();
       rebuild(nullptr);
-      // A zone loading: behind its loading screen, so waited for.
-      job_->result.wait();
-      update();
+      // A zone loading: waited for, unless a loading screen is up meanwhile.
+      if (!asyncLoad) {
+        job_->result.wait();
+        update();
+      }
     }
     return;
   }
@@ -327,8 +359,9 @@ void FieldPass::update() {
   if (!job_) {
     if (whole) {
       rebuild(nullptr);
-    } else if (focus_) {
-      // The player near a side the world goes on past: the window moves.
+    } else if (focus_ && frames_ >= spareFreeAt_) {
+      // The player near a side the world goes on past: the window moves
+      // (once the spare it builds into is out of the frames in flight).
       if (const auto centre = boxRegionMove(field_.region, focus_->x / kBlockMetres, focus_->z / kBlockMetres)) rebuild(&*centre);
     }
   }
@@ -450,10 +483,11 @@ void FieldPass::copyIn() {
   writeHeader();
 }
 
-void FieldPass::setSun(SunShadow mode, double angular) {
-  if (mode == sunMode_ && angular == sunAngular_) return;
+void FieldPass::setSun(SunShadow mode, double angular, double glassAngular) {
+  glassAngular = std::min(glassAngular, angular);
+  if (mode == sunMode_ && angular == sunAngular_ && glassAngular == glassAngular_) return;
   waitEdit();  // its thread may be writing the header
-  sunMode_ = mode, sunAngular_ = angular;
+  sunMode_ = mode, sunAngular_ = angular, glassAngular_ = glassAngular;
   ++changes_;  // what a march answers changed (the texel cache's sun store)
   editsSince_.whole = true;
   if (!tiles_.buffer) return;
@@ -479,6 +513,7 @@ void FieldPass::writeHeader() {
   h[12] = static_cast<uint32_t>(field_.bricks.size() + field_.dists.size());  // where the glass's images start
   h[13] = field_.hasGlass ? 1u : 0u;
   h[14] = static_cast<uint32_t>(field_.bricks.size() + field_.dists.size() + field_.glass.size());  // where the albedos start
+  f(15, std::tan(glassAngular_ / 2));  // the disc the glass's colour is taken over (fieldSunRay)
   std::memcpy(tiles_.mapped, h, sizeof h);
   vmaFlushAllocation(gpu_->allocator, tiles_.memory, 0, sizeof h);
 }
@@ -498,6 +533,7 @@ void FieldPass::writeBuffers() {
 
 void FieldPass::record(VkCommandBuffer cmd, VkExtent2D extent) {
   if (!viewing() || !tiles_.buffer || !scene_) return;
+  viewedAt_ = frames_;
   ViewPush push{};
   const Mat4 inv = inverse(viewProjection_);
   for (int r = 0; r < 4; ++r) {

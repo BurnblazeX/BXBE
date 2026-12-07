@@ -35,6 +35,8 @@ smoke.frag   smoke.slang     fsMain  fragment
 leaves.vert  leaves.slang    vsMain  vertex
 leaves.frag  leaves.slang    fsMain  fragment
 leaves.light leaflight.slang lightMain compute
+room.field fieldroom.slang roomMain compute
+room.fieldease fieldroom.slang roomEase compute
 sky.vert     sky.slang       vsMain  vertex
 sky.frag     sky.slang       fsMain  fragment
 field.view   field.slang     viewMain compute
@@ -61,4 +63,5 @@ texel.gipick texelgi.slang   pickMain compute
 texel.gileaf texelgi.slang   leafAskMain compute
 texel.giargs texelgi.slang   argsMain compute
 texel.gi     texelgi.slang   updateMain compute
+texel.reflect texelgi.slang  reflectMain compute
 exposure.meter exposure.slang meterMain compute

@@ -8,6 +8,7 @@
 
 #include <algorithm>
 #include <cctype>
+#include <cfloat>
 #include <cmath>
 #include <cstdio>
 
@@ -683,6 +684,23 @@ void DevUi::drawProgress(size_t done, size_t total) {
     ImGui::ProgressBar(fraction, ImVec2(-1.0f, 0.0f), label);
   }
   ImGui::End();
+}
+
+void DevUi::drawLoading(const std::string& zone, float alpha) {
+  if (alpha <= 0.0f) return;
+  const ImGuiViewport* vp = ImGui::GetMainViewport();
+  ImDrawList* dl = ImGui::GetBackgroundDrawList();
+  const ImVec2 lo = vp->Pos, hi(vp->Pos.x + vp->Size.x, vp->Pos.y + vp->Size.y);
+  dl->AddRectFilled(lo, hi, IM_COL32(0, 0, 0, static_cast<int>(alpha * 255.0f)));
+  const float scale = ImGui::GetStyle().FontScaleDpi;
+  const std::string text = zone.empty() ? "Loading" : "Loading " + zone;
+  ImFont* font = ImGui::GetFont();
+  const float size = ImGui::GetFontSize() * 1.5f;
+  const ImVec2 extent = font->CalcTextSizeA(size, FLT_MAX, 0.0f, text.c_str());
+  const ImVec2 at(hi.x - extent.x - 48.0f * scale, hi.y - extent.y - 40.0f * scale);
+  // A slow pulse, so a long load still reads as working.
+  const float pulse = 0.65f + 0.35f * std::sin(static_cast<float>(ImGui::GetTime()) * 3.0f);
+  dl->AddText(font, size, at, IM_COL32(220, 220, 220, static_cast<int>(alpha * pulse * 255.0f)), text.c_str());
 }
 
 void DevUi::render(VkCommandBuffer cmd) {

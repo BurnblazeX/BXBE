@@ -13,7 +13,7 @@
 
 struct Params {
   uint width, height, mask, frame;  // the picture; the table's slots less one (a power of two); a count of frames
-  uint keep, restart, lamps, pad1;  // frames a slot stays unseen; 1: every slot's rays forgotten; where the lights' shadows start
+  uint keep, restart, lamps, lampsHi;  // frames a slot stays unseen; 1: every slot's rays forgotten; where the lights' shadows start (lanes 0-3, 4-7)
 };
 [[vk::push_constant]] ConstantBuffer<Params> params;
 [[vk::binding(0, 0)]] Texture2D<uint2> keys;
@@ -81,6 +81,7 @@ void evictMain(uint3 id: SV_DispatchThreadID) {
     table[s * 4u] = 0u;
     table[s * 4u + 3u] = 0u;
     for (uint i = 0u; i < 4u; ++i) table[params.lamps + s * 4u + i] = 0u;
+    for (uint i = 0u; i < 4u; ++i) table[params.lampsHi + s * 4u + i] = 0u;
     for (uint i = 0u; i < 4u; ++i) table[params.lamps + (params.mask + 1u) * 4u + s * 4u + i] = 0u;  // the sky's
     table[(params.mask + 1u) * 23u + s] = 0u;  // GI's bounce, eased (texelsun.slang blendMain)
   } else if (params.restart != 0u) {

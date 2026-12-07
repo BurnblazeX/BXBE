@@ -52,6 +52,7 @@ struct DeviceCaps {
   bool shaderInt64 = false;
   bool storageImageWriteWithoutFormat = false;
   bool fragmentStoresAndAtomics = false;  // fragment shaders may write storage buffers
+  bool samplerAnisotropy = false;
 
   // Limits.
   uint32_t subgroupSize = 0;
@@ -60,6 +61,7 @@ struct DeviceCaps {
   uint32_t maxComputeInvocations = 0;
   uint32_t maxStorageBufferRange = 0;
   uint32_t maxImageDimension3D = 0;
+  float maxSamplerAnisotropy = 1;  // 1 without samplerAnisotropy
   uint64_t deviceLocalBytes = 0;
 
   // GPU timers: valid bits on the queue family (0: none) and ns per tick.

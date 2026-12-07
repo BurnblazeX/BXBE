@@ -67,7 +67,7 @@ class Renderer {
   }
   // Tier B's field (the `field` module, render/field_pass.h): its debug view, and what it holds.
   void setFieldView(FieldView view) { field_.setView(view); }
-  void setSun(SunShadow mode, double angular) { field_.setSun(mode, angular); }
+  void setSun(SunShadow mode, double angular, double glassAngular) { field_.setSun(mode, angular, glassAngular); }
   std::string texelCacheSummary() const { return terrain_.cacheSummary(); }
   // Tier B's far sun shadow (render/terrain_sunmap.cpp): side -1 off, 0 hard, else 4, 6, 8.
   void setSunMap(int side) { terrain_.setSunMap(side); }
@@ -78,6 +78,8 @@ class Renderer {
     giStrength_ = strength, giFloor_ = floor, giSlices_ = slices, giView_ = view;
   }
   std::string giSummary() const { return terrain_.giSummary(); }
+  // Tier B's PBR (the `pbr` module): its debug view (0 off, 1 the normals, 2 the specular, 3 what it adds alone).
+  void setPbrView(int view) { pbrView_ = view; }
   std::string sunMapSummary() const { return terrain_.sunMapSummary(); }
   // Tone mapping (Tier B and up, the `tonemap` module): AgX's look; the
   // exposure, fixed or (the `autoexposure` module) metered and eased.
@@ -114,6 +116,10 @@ class Renderer {
   // they're built one per warmupStep(), behind the progress screen.
   bool ready() const { return warmed_ >= jobs_.size(); }
   size_t pipelinesBuilt() const { return warmed_; }
+  // A zone's lighting built (the field landed, the box light walked): a loading screen comes off.
+  bool zoneSettled() const { return !field_.loading() && terrain_.lightReady(); }
+  // With a loading screen up, a zone's field builds while it shows (else the load waits for it).
+  void setAsyncZoneLoads(bool on) { field_.asyncLoad = on; }
   size_t pipelineCount() const { return jobs_.size(); }
   bool warmupStep();      // builds the next one; false if it failed
   void restartWarmup();   // `warmup`: through the progress screen again
@@ -146,6 +152,7 @@ class Renderer {
   double giStrength_ = 1;
   double giFloor_ = 0.05;
   int giSlices_ = 2, giView_ = 0;
+  int pbrView_ = 0;
   Exposure exposure_;
   double exposureEV_ = 0, exposureTarget_ = 0, meteredLog2_ = 0;
   bool metered_ = false;

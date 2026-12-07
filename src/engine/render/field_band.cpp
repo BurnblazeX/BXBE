@@ -58,7 +58,7 @@ int Field::distance(int x, int y, int z) const {
   return static_cast<int>((dists[static_cast<size_t>(index) * kDistWords + static_cast<size_t>(vb >> 3)] >> ((vb & 7) * 4)) & 15u);
 }
 
-void Field::buildBand(const std::array<int, 3>& lo, const std::array<int, 3>& hi) {
+void Field::buildBand(const std::array<int, 3>& lo, const std::array<int, 3>& hi, const Field* reuse) {
   const FieldLayout& L = layout;
   const int F = L.voxels, b = L.brick, n = L.bricks, W = L.words, S = L.stride();
   const int r = (kFieldBand + b - 1) / b;  // bricks the band reaches
@@ -98,6 +98,18 @@ void Field::buildBand(const std::array<int, 3>& lo, const std::array<int, 3>& hi
     }
     near.swap(grown);
   }
+  // The old field's entry for a tile, if its band can be taken as it was:
+  // a tile in from the old region's sides in x and z (the band's halo, under
+  // a tile, then saw the same blocks), the same levels.
+  const bool reusing = reuse && reuse->layout.voxels == F && reuse->region.lo[1] == region.lo[1] &&
+                       reuse->region.size[1] == region.size[1];
+  bandReused = 0;
+  const auto oldEntry = [&](int tx, int ty, int tz) -> const uint32_t* {
+    if (!reusing) return nullptr;
+    const int ox = region.lo[0] + tx - reuse->region.lo[0], oz = region.lo[2] + tz - reuse->region.lo[2];
+    if (ox < 1 || oz < 1 || ox > reuse->region.size[0] - 2 || oz > reuse->region.size[2] - 2) return nullptr;
+    return &reuse->tiles[static_cast<size_t>(reuse->region.block(ox, ty, oz)) * S];
+  };
   // 2. Each tile's band mask and its slot in the pool (where it was if it still fits).
   std::vector<std::array<int, 3>> work;
   for (int tz = lo[2]; tz <= hi[2]; ++tz) {
@@ -107,6 +119,23 @@ void Field::buildBand(const std::array<int, 3>& lo, const std::array<int, 3>& hi
         uint32_t* mask = e + L.distMaskAt();
         uint32_t oldCount = 0;
         for (int w = 0; w < W; ++w) oldCount += std::popcount(mask[w]), mask[w] = 0;
+        if (const uint32_t* o = oldEntry(tx, ty, tz)) {
+          // Taken whole: the mask, and its bricks' distances copied into new slots.
+          uint32_t count = 0;
+          for (int w = 0; w < W; ++w) mask[w] = o[L.distMaskAt() + w], count += std::popcount(mask[w]);
+          uint32_t& first = e[L.distFirstAt()];
+          distLeaked += oldCount;
+          if (count == 0) {
+            first = kNoBricks;
+            continue;
+          }
+          first = static_cast<uint32_t>(dists.size() / kDistWords);
+          const size_t from = static_cast<size_t>(o[L.distFirstAt()]) * kDistWords;
+          dists.insert(dists.end(), reuse->dists.begin() + static_cast<ptrdiff_t>(from),
+                       reuse->dists.begin() + static_cast<ptrdiff_t>(from + size_t{count} * kDistWords));
+          ++bandReused;
+          continue;
+        }
         uint32_t count = 0;
         for (int bi = 0; bi < L.tileBricks(); ++bi) {
           const int g[3] = {tx * n + bi % n, ty * n + (bi / n) % n, tz * n + bi / (n * n)};

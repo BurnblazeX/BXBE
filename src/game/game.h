@@ -90,6 +90,17 @@ class Game {
   std::string exitSpawn_ = "start";  // where the next zone's player stands (an exit's spawn)
   const Exit* exitHere() const;
   void use();
+  // The loading screen (windowed): an exit's zone loads the frame after the
+  // screen is first shown, so it's what stays up while the load holds the
+  // frame; any load (the console's too) keeps it up until the zone's light
+  // is built and kLoadingHold has passed, then it fades over kLoadingFade.
+  static constexpr double kLoadingHold = 0.3, kLoadingFade = 0.4;
+  std::string pendingLoad_, loadingZone_;
+  int loadingShown_ = 0;       // frames it's been drawn while a load waits
+  double loadingAlpha_ = 0, loadingSettled_ = 0;  // seconds since the zone settled
+  uint64_t loadingLoads_ = 0;  // the world's loads the screen was last put up for
+  void beginLoad(const std::string& zone, const std::string& spawn);
+  void updateLoading(double dt);
   static constexpr uint64_t kHeldRepathMs = 120;  // the held button's re-path, at most this often
   uint64_t heldRepathAt_ = 0;
   TickClock ticks_;

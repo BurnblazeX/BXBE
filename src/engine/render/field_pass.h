@@ -61,7 +61,9 @@ class FieldPass {
   void setView(FieldView view) { view_ = view; }
   // How the sun's shadow is marched (fieldcommon.slang fieldSun) and its
   // angular diameter (radians, a style knob: WebBXB's 0.12), into the tiles buffer's header.
-  void setSun(SunShadow mode, double angular);
+  // angular: the sun's disc (radians); glassAngular: the disc its colour through
+  // glass is taken over (fieldSunRay's tint rays; at most the sun's).
+  void setSun(SunShadow mode, double angular, double glassAngular);
   VkBuffer tilesBuffer() const { return built_ ? tiles_.buffer : VK_NULL_HANDLE; }
   VkBuffer bricksBuffer() const { return built_ ? bricks_.buffer : VK_NULL_HANDLE; }
   // A count of the buffers' contents changing: what was marched through them before may differ.
@@ -76,6 +78,10 @@ class FieldPass {
   };
   Edits takeEdits() { return std::exchange(editsSince_, Edits{}); }
   bool viewing() const { return view_ != FieldView::Off && built_ && pipeline_; }
+  // A zone's first build: waited for as it loads (tests, headless), or, with
+  // a loading screen over it (asyncLoad), left to land while that's up.
+  bool asyncLoad = false;
+  bool loading() const { return job_ && !built_; }
 
   // Once a frame while the module runs: the field brought up to date and uploaded.
   void update();
@@ -128,6 +134,7 @@ class FieldPass {
   FieldView view_ = FieldView::Off;
   SunShadow sunMode_ = SunShadow::Cone;
   double sunAngular_ = 0.12;
+  double glassAngular_ = 0.03;  // glass_sun_size's default
   void writeHeader();
 
   Field field_;
@@ -142,6 +149,7 @@ class FieldPass {
     std::vector<ModelBox> boxes;
     uint64_t models = 0;  // the models' revision its boxes are of
     uint64_t art = 0;     // the art's generation
+    bool reuses = false;  // it reads field_ (a moved window's band): no edit touches it till it lands
   };
   uint64_t fieldModels_ = UINT64_MAX;  // the models' revision fieldBoxes_ is of
   std::optional<Job> job_;  // a whole build off the main thread
@@ -163,6 +171,11 @@ class FieldPass {
   VkImageView scene_ = VK_NULL_HANDLE;
   Buffer tiles_, bricks_;
   Buffer spareTiles_, spareBricks_;  // the next whole build's, in no frame's sets
+  // Frames updated; the spare (the last field's buffers) may be read by the
+  // frames in flight (the terrain's sets' copies) until spareFreeAt_.
+  uint64_t frames_ = 0, spareFreeAt_ = 0, viewedAt_ = 0;
+  std::future<void> dropping_;  // the last field's memory freed off the main thread (~150 MB took 7 ms)
+  static constexpr uint64_t kSpareFrames = 5;
 };
 
 }  // namespace bxbe

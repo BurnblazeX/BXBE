@@ -60,6 +60,7 @@ DeviceCaps probeDevice(VkPhysicalDevice pd, VkSurfaceKHR surface) {
   c.maxComputeSharedMemory = props.limits.maxComputeSharedMemorySize;
   c.maxComputeInvocations = props.limits.maxComputeWorkGroupInvocations;
   c.maxStorageBufferRange = props.limits.maxStorageBufferRange;
+  c.maxSamplerAnisotropy = props.limits.maxSamplerAnisotropy;
   c.maxImageDimension3D = props.limits.maxImageDimension3D;
   c.timestampPeriod = props.limits.timestampPeriod;
   std::copy(std::begin(props.pipelineCacheUUID), std::end(props.pipelineCacheUUID), c.pipelineCacheUuid.begin());
@@ -175,6 +176,8 @@ DeviceCaps probeDevice(VkPhysicalDevice pd, VkSurfaceKHR surface) {
   c.shaderInt64 = features.features.shaderInt64;
   c.storageImageWriteWithoutFormat = features.features.shaderStorageImageWriteWithoutFormat;
   c.fragmentStoresAndAtomics = features.features.fragmentStoresAndAtomics;
+  c.samplerAnisotropy = features.features.samplerAnisotropy;
+  if (!c.samplerAnisotropy) c.maxSamplerAnisotropy = 1;
   return c;
 }
 
@@ -220,6 +223,7 @@ std::string DeviceCaps::toJson() const {
       {"shaderInt64", shaderInt64},
       {"storageImageWriteWithoutFormat", storageImageWriteWithoutFormat},
       {"fragmentStoresAndAtomics", fragmentStoresAndAtomics},
+      {"samplerAnisotropy", samplerAnisotropy},
   };
   for (size_t i = 0; i < std::size(flags); ++i) {
     j += std::format("    \"{}\": {}{}\n", flags[i].first, jsonBool(flags[i].second), i + 1 < std::size(flags) ? "," : "");
@@ -230,6 +234,7 @@ std::string DeviceCaps::toJson() const {
                    maxComputeInvocations);
   j += std::format("    \"maxStorageBufferRange\": {},\n    \"maxImageDimension3D\": {},\n", maxStorageBufferRange,
                    maxImageDimension3D);
+  j += std::format("    \"maxSamplerAnisotropy\": {},\n", maxSamplerAnisotropy);
   j += std::format("    \"deviceLocalBytes\": {},\n", deviceLocalBytes);
   j += std::format("    \"timestampValidBits\": {},\n    \"timestampPeriod\": {}\n  }},\n", timestampValidBits,
                    timestampPeriod);

@@ -5,6 +5,7 @@
 #include <string>
 
 #include "engine/world/interior.h"
+#include "engine/world/materials.h"
 #include "engine/world/zone.h"
 #include "golden.h"
 
@@ -46,6 +47,45 @@ TEST_CASE("interiors are found as WebBXB finds them") {
       CHECK(inside == wantInside);
     }
   }
+}
+
+TEST_CASE("an attached building's roof and walls stay: only the one the player is in lifts") {
+  // Two houses in a row, x 0..6 and 6..12 (the wall at x 6 shared), z 0..6,
+  // walls two high, one flat roof over both at y 3; a door in each front
+  // (z 0) and the street open in front.
+  World w;
+  Part stone;
+  stone.material = materialId("stone");
+  for (int x = -3; x <= 15; ++x) {
+    for (int z = -4; z <= 9; ++z) w.setBlock(x, 0, z, Block(stone));
+  }
+  for (int x = 0; x <= 12; ++x) {
+    for (int z = 0; z <= 6; ++z) {
+      w.setBlock(x, 3, z, Block(stone));
+      const bool wall = x == 0 || x == 6 || x == 12 || z == 0 || z == 6;
+      const bool door = z == 0 && (x == 3 || x == 9);
+      if (!wall) continue;
+      if (!door) w.setBlock(x, 1, z, Block(stone));
+      if (!door) w.setBlock(x, 2, z, Block(stone));
+      if (door) w.setBlock(x, 2, z, Block(stone));  // the lintel
+    }
+  }
+  const Cell cell{3, 1, 3};
+  const auto in = buildInterior(w, cell);
+  REQUIRE(in);
+  CHECK(in->roofY == 3);
+  const auto [W, H, D] = kInteriorDims;
+  const auto xOf = [&](int i) { return in->origin.x + i % W; };
+  int mine = 0, theirs = 0;
+  for (int i : in->roof) (xOf(i) <= 6 ? mine : theirs)++;
+  CHECK(mine == 7 * 7);  // the house's roof, its walls' tops with it
+  CHECK(theirs == 0);
+  for (const auto& wall : in->walls) CHECK(wall.x <= 6);
+  for (const auto& [x, z] : in->inside) CHECK(x <= 6);
+  // From the other house, the same the other way.
+  const auto other = buildInterior(w, {9, 1, 3});
+  REQUIRE(other);
+  for (int i : other->roof) CHECK(other->origin.x + i % W >= 6);
 }
 
 TEST_CASE("cells ease toward their targets, and follow the mask as it moves") {

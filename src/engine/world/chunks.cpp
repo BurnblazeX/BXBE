@@ -180,6 +180,24 @@ bool ChunkWorld::putChunk(int cx, int cz, std::span<const uint16_t> cells, std::
   return true;
 }
 
+bool ChunkWorld::copyChunks(const ChunkWorld& from, int x0, int x1, int z0, int z1) {
+  if (!(from.shape_ == shape_) || !chunks_.empty() || count_) return false;
+  palette_ = from.palette_;
+  types_ = from.types_;
+  const int size = shape_.size;
+  for (const auto& f : from.chunks_) {
+    if ((f->cx + 1) * size - 1 < x0 || f->cx * size > x1 || (f->cz + 1) * size - 1 < z0 || f->cz * size > z1) continue;
+    if (!f->count) continue;
+    Chunk& c = make(f->cx, f->cz);
+    c.cells = f->cells;
+    c.count = f->count;
+    count_ += f->count;
+  }
+  ++revision_;
+  resetChanges();
+  return true;
+}
+
 ChunkWorld::Stats ChunkWorld::stats() const {
   Stats s;
   s.chunks = chunks_.size();

@@ -24,8 +24,9 @@
 // a listed texel, so a warp marches together, where the shade pass's
 // fragments left most of a warp idle round the one that claimed its texel):
 // gLampSlot is the texel's slot, and the shadows (not the falloff, N.L or the
-// cards: those are every frame's) are kept in it: 8 lanes in 4 words after the slots' data, 16 bits each, the
-// lane's generation (high 8; 0 none) and what got through (low 8). A lane
+// cards: those are every frame's) are kept in it: 8 lanes a word each, 0-3
+// after the slots' data, 4-7 after GI's eased bounce (24 x slots), the lane's
+// generation (high 8; 0 none) and what got through, RGB8 (glass tints it). A lane
 // whose generation is the light's is used as it is; else the light is
 // marched and kept. The CPU moves a lane's generation on when its light moves
 // (the carried one each 0.125 m: terrain.h kFieldLampLanes), changes or the
@@ -43,8 +44,9 @@ static uint gLampSlot = kLampNoSlot;
 float fieldLampFalloff(float d, float reach) { return log2(2.0 - saturate(d / reach)); }
 
 // What gets through from p (n its face's normal) to a flame at q of radius r
-// (metres): 0 behind anything solid, the leaves' share through them and the
-// glass's (its tint's mean: a lamp's shadow is one number), times the cone's. The march stops kLampClear voxels short of the flame's edge:
+// (metres), in colour: 0 behind anything solid, the leaves' share through them
+// and the glass's tint (as the sun's: each pane's image to the power of the
+// blocks crossed, times its faces' Fresnel loss), times the cone's. The march stops kLampClear voxels short of the flame's edge:
 // its own fixture there (a torch's stick, right under the flame, would put a
 // hard square round its foot) shadows nothing; the stick's foot still does.
 // The cone sees only what's solid, so the leaves' and glass's share is the
@@ -61,13 +63,13 @@ static const float kLampClear = 3.0;
 static const uint kLampDiscRays = 16;
 static const float kLampGlassBlur = 0.06;
 static bool gLampDisc = true;
-float fieldLampShadow(float3 p, float3 n, float3 q, float r) {
+float3 fieldLampShadow(float3 p, float3 n, float3 q, float r) {
   const float voxel = asfloat(fieldTiles[3]);
   const float3 o = fieldSunOrigin(p, n);
   const float3 to = fieldLocal(q) - o;
   const float D = length(to);
   const float rv = r / voxel;
-  if (D <= rv + kLampClear) return 1.0;
+  if (D <= rv + kLampClear) return float3(1.0, 1.0, 1.0);
   const int3 tiles = fieldTileCount();
   const int steps = (tiles.x + tiles.y + tiles.z) * kFieldVoxels;
   const float3 dir = to / D;
@@ -76,9 +78,9 @@ float fieldLampShadow(float3 p, float3 n, float3 q, float r) {
   const FieldHit h = fieldMarch(o, dir, D - rv - kLampClear, steps, tiles, rv / D);
   if (h.hit) {
     gPaneBlur = 0.0;
-    return 0.0;
+    return float3(0.0, 0.0, 0.0);
   }
-  float pass = fieldPassOf(h);
+  float3 pass = fieldThroughOf(h);
   if (gLampDisc && h.seeThrough) {
     gPaneBlur = blur / sqrt(float(kLampDiscRays + 1u));
     const float rd = blur * D;  // the disc's radius, voxels
@@ -92,7 +94,7 @@ float fieldLampShadow(float3 p, float3 n, float3 q, float r) {
       const float3 at = c + (side * cos(phi) + up * sin(phi)) * rho - o;
       const float Di = length(at);
       // Each its leaves' and glass's share only: the cone has what's solid.
-      pass += fieldPassOf(fieldMarch(o, at / Di, max(Di - rv - kLampClear, 0.0), steps, tiles, 0.0));
+      pass += fieldThroughOf(fieldMarch(o, at / Di, max(Di - rv - kLampClear, 0.0), steps, tiles, 0.0));
     }
     pass /= float(kLampDiscRays + 1u);
   }
@@ -111,17 +113,32 @@ float fieldLampSmoke(float3 p, float4 a) {
 }
 #endif
 
+#ifdef FIELD_LAMP_PBR
+// PBR (pbr.slang): with gLampPbr on, a light's N.L is the bumped normal's
+// (n, the face's, still says whether it reaches the face and marches its
+// shadow), and its highlight, with the same falloff, cards, shadow and
+// smoke, goes in gLampSpec (times the list's strength, as the sum is).
+#include "pbr.slang"
+static Pbr gLampPbr = pbrOff(float3(0.0, 1.0, 0.0));
+static float3 gLampSpec = float3(0.0, 0.0, 0.0);
+#endif
+
 // The lights at p on a face with normal n: their irradiance (rgb). wrap 0
 // is N.L; a sprite (no normal of its own) passes n toward the camera and
 // wrap 1, half and half as it takes the sun.
 float3 fieldLampsAt(float3 p, float3 n, bool cardsOn, float wrap = 0.0) {
   const int count = int(fieldLampList[0].x);
   float3 sum = float3(0.0, 0.0, 0.0);
+#ifdef FIELD_LAMP_PBR
+  gLampSpec = float3(0.0, 0.0, 0.0);
+#endif
 #ifdef FIELD_LAMP_CACHE
   const bool cached = gLampSlot != kLampNoSlot;
-  const uint at = params.data * 2u + gLampSlot * 4u;  // after the slots' data (texelcache.slang)
-  uint4 kept = cached ? uint4(table[at], table[at + 1u], table[at + 2u], table[at + 3u]) : uint4(0u);
-  const uint4 was = kept;
+  // Lanes 0-3 after the slots' data, 4-7 after GI's eased bounce (texelcache.slang).
+  const uint at = params.data * 2u + gLampSlot * 4u, atHi = params.data * 6u + gLampSlot * 4u;
+  uint kept[8];
+  for (uint k = 0u; k < 8u; ++k) kept[k] = cached ? table[k < 4u ? at + k : atHi + k - 4u] : 0u;
+  uint was[8] = kept;
 #endif
   for (int i = 0; i < count; ++i) {
     const float4 a = fieldLampList[1 + 3 * i], b = fieldLampList[2 + 3 * i];
@@ -131,33 +148,45 @@ float3 fieldLampsAt(float3 p, float3 n, bool cardsOn, float wrap = 0.0) {
 #ifdef FIELD_LAMP_CACHE
     const int lane = cached ? int(fieldLampList[3 + 3 * i].x) : -1;
     const uint gen = uint(fieldLampList[3 + 3 * i].y);
-    const uint shift = uint(lane & 1) * 16u;
-    const uint entry = lane >= 0 ? (kept[lane >> 1] >> shift) & 0xFFFFu : 0u;
-    const bool fresh = lane >= 0 && (entry >> 8) == gen;
+    const uint entry = lane >= 0 ? kept[lane] : 0u;
+    const bool fresh = lane >= 0 && (entry >> 24) == gen;
 #endif
     if (d >= b.w || !any(b.rgb > 0.0) || nl <= 0.0) {
 #ifdef FIELD_LAMP_CACHE
-      if (lane >= 0) kept[lane >> 1] &= ~(0xFFFFu << shift);  // out of its reach: nothing kept
+      if (lane >= 0) kept[lane] = 0u;  // out of its reach: nothing kept
 #endif
       continue;
     }
-    float v = fieldLampFalloff(d, b.w) * nl;
+    const float fall = fieldLampFalloff(d, b.w);
+    float v = fall * nl;
+#ifdef FIELD_LAMP_PBR
+    const float3 toL = to / max(d, 1e-4);
+    if (gLampPbr.on) v = fall * saturate(dot(gLampPbr.n, toL));
+    float through = fall;  // the highlight's: the falloff and the cards
+#endif
 #ifdef FIELD_LAMP_CARDS
-    if (cardsOn) v *= lightCards(p, a.xyz, a.w);
+    if (cardsOn) {
+      const float c = lightCards(p, a.xyz, a.w);
+      v *= c;
+#ifdef FIELD_LAMP_PBR
+      through *= c;
+#endif
+    }
     if (v <= 0.0) {
 #ifdef FIELD_LAMP_CACHE
-      if (lane >= 0 && !fresh) kept[lane >> 1] &= ~(0xFFFFu << shift);
+      if (lane >= 0 && !fresh) kept[lane] = 0u;
 #endif
       continue;
     }
 #endif
-    float s;
+    float3 s;
 #ifdef FIELD_LAMP_CACHE
     if (fresh) {
-      s = float(entry & 255u) / 255.0;
+      s = float3(float(entry & 255u), float((entry >> 8) & 255u), float((entry >> 16) & 255u)) / 255.0;
     } else {
       s = fieldLampShadow(p, wrap > 0.0 ? to / max(d, 1e-4) : n, a.xyz, a.w);
-      if (lane >= 0) kept[lane >> 1] = (kept[lane >> 1] & ~(0xFFFFu << shift)) | (((gen << 8) | uint(round(saturate(s) * 255.0))) << shift);
+      const uint3 q = uint3(round(saturate(s) * 255.0));
+      if (lane >= 0) kept[lane] = (gen << 24) | q.x | (q.y << 8) | (q.z << 16);
     }
 #else
     s = fieldLampShadow(p, wrap > 0.0 ? to / max(d, 1e-4) : n, a.xyz, a.w);
@@ -166,13 +195,19 @@ float3 fieldLampsAt(float3 p, float3 n, bool cardsOn, float wrap = 0.0) {
     s *= fieldLampSmoke(p, a);
 #endif
     sum += b.rgb * (v * s);
+#ifdef FIELD_LAMP_PBR
+    if (gLampPbr.on) gLampSpec += b.rgb * s * (through * pbrSpec(gLampPbr, toL));
+#endif
   }
 #ifdef FIELD_LAMP_CACHE
   if (cached) {
-    for (uint k = 0u; k < 4u; ++k) {
-      if (kept[k] != was[k]) table[at + k] = kept[k];
+    for (uint k = 0u; k < 8u; ++k) {
+      if (kept[k] != was[k]) table[k < 4u ? at + k : atHi + k - 4u] = kept[k];
     }
   }
+#endif
+#ifdef FIELD_LAMP_PBR
+  gLampSpec *= fieldLampList[0].y;
 #endif
   return sum * fieldLampList[0].y;
 }

@@ -3,6 +3,7 @@
 // --- The texel cache's kernels' push constants and bindings (texelsun.slang, texellamp.slang) ---
 #include "scale.slang"
 #include "texelkey.slang"
+#include "pbr.slang"
 
 struct Params {
   float4 sun;    // xyz toward the sun; w the sky's floor (the ambient where none is seen)
@@ -12,7 +13,8 @@ struct Params {
   uint mask;     // the table's slots less one
   uint skyAt;    // where the slots' sky words start (12 x slots)
   uint slices;   // the sun's slices (low 8 bits), the sky's (next 8): a stale texel's sun, a texel's sky rays, a frame in so many
-  uint flags;    // 1 the sky's occlusion on; 2 the field changed (the sky's histories cut short); 4 / 8 / 16 show V / the AO / the lit ground
+  uint flags;    // 1 the sky's occlusion on; 2 the field changed (the sky's histories cut short); 4 / 8 / 16 show V / the AO / the lit ground;
+                 // 32 PBR on (pbr.slang); bits 6-7 pbr_view (1 the normals, 2 the specular, 3 what it adds)
   uint tintAt;   // where the slots' glass tints start (16 x slots)
   uint fieldEpoch;  // the epoch the field was last built in (the glass's tint: its disc rays again)
   uint boxCount;   // the edits this frame (render/terrain_cache.cpp kSunEditBoxes at most)

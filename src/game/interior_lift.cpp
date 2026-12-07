@@ -1,7 +1,9 @@
 #include "game/interior_lift.h"
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
+#include <format>
 
 namespace bxbe {
 
@@ -15,6 +17,13 @@ bool InteriorLift::liftedAt(int x, int y, int z) const {
   return it != lifting_.end() && it->second > 0.5;
 }
 
+std::string InteriorLift::describe() const {
+  if (!interior_) return at_ ? "interior: in the open" : "interior: none (interiors off, or no player)";
+  return std::format("interior: roof at y {} ({} cells), {} wall cells, {} inside columns, {} lifting; found in {:.2f} ms",
+                     interior_->roofY, interior_->roof.size(), interior_->walls.size(), interior_->inside.size(),
+                     lifting_.size(), buildMs_);
+}
+
 InteriorFrame InteriorLift::update(const World& world, const std::optional<Cell>& cell, double heading, double dark,
                                    double dt) {
   // The mask's bytes are relative to its origin: written again whenever it or the room moves.
@@ -23,7 +32,9 @@ InteriorFrame InteriorLift::update(const World& world, const std::optional<Cell>
     rewrite = true;
     at_ = cell;
     worldRevision_ = world.blocks().revision();
+    const auto t0 = std::chrono::steady_clock::now();
     interior_ = cell ? buildInterior(world, *cell) : std::nullopt;
+    buildMs_ = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
     if (cell && maskOrigin(*cell) != maskAt_) {
       const Cell next = maskOrigin(*cell);
       lifting_ = rekeyCells(lifting_, maskAt_, next);

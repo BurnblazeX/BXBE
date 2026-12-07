@@ -11,6 +11,7 @@
 #include <array>
 #include <cstdint>
 #include <optional>
+#include <string>
 #include <unordered_map>
 #include <vector>
 
@@ -30,11 +31,14 @@ class InteriorLift {
 
   // Whether a block is lifted enough to click through.
   bool liftedAt(int x, int y, int z) const;
+  // The room for the console (`interior`): its roof, walls, inside and how long it took to find.
+  std::string describe() const;
 
  private:
   std::optional<Interior> interior_;
   std::optional<Cell> at_;
   uint64_t worldRevision_ = UINT64_MAX;
+  double buildMs_ = 0;
   double underRoof_ = 0, outside_ = 0;  // seconds under it; how dark outside has eased in
   Cell maskAt_ = maskOrigin({0, 0, 0});
   std::unordered_map<int, double> lifting_;

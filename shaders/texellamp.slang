@@ -7,7 +7,10 @@
 // N.L, the cards, each light's shadow, kept in the slot's lanes and
 // marched again when its light moved, and the smoke on its way, each frame) times its part into its colour. Before
 // the blend (texelsun.slang blendMain), alongside the sun's and sky's marches
-// (other words of the slot). Dispatched only while there are lights.
+// (other words of the slot). Dispatched only while there are lights. With
+// PBR (pbr.slang) the texel's surface words give the lights' N.L its bumped
+// normal, and their highlights go in the slot's fourth surface word, which
+// the blend adds to the colour but not to the light leaving it (GI's).
 
 #include "texelparams.slang"
 #include "fieldcommon.slang"
@@ -18,7 +21,9 @@
 #define FIELD_LAMP_CACHE
 #include "smokecommon.slang"
 #define FIELD_LAMP_SMOKE
+#define FIELD_LAMP_PBR
 #include "fieldlamp.slang"
+#include "skycommon.slang"
 
 [shader("compute")]
 [numthreads(64, 1, 1)]
@@ -33,8 +38,11 @@ void lampMain(uint3 id: SV_DispatchThreadID) {
   const uint w = list[e + 4u];
   const float3 n = normalize(float3(snormOf(w), snormOf(w >> 8), snormOf(w >> 16)));
   gLampSlot = slot;
+  const uint sa = (params.mask + 1u) * 28u + slot * 4u;
+  if ((params.flags & 32u) != 0u) gLampPbr = pbrFromBits(table[sa], table[sa + 1u], n, normalize(sky.camera.xyz - c));
   // Every listed texel, lit or not: a lane out of its light's reach is emptied (fieldlamp.slang).
   const float3 lamp = fieldLampsAt(c, n, (p1 >> 16) != 0u);
+  if (gLampPbr.on) table[sa + 3u] = rgbBits(gLampSpec);  // the highlights (not the sprites' contact shade: the part has it folded in)
   if (!any(lamp > 0.0) || !any(part > 0.0)) return;
   const uint d = params.data + slot * 4u;
   const uint w0 = table[d], w1 = table[d + 1u];

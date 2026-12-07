@@ -30,6 +30,7 @@ struct Host {
   bool windowed = false;
   SDL_Window* window = nullptr;                              // null headless
   std::function<std::pair<uint32_t, uint32_t>()> targetSize;  // the picture's pixels
+  bool hidden = false;  // --hidden: a window for tests (loads don't put up the loading screen)
 };
 
 }  // namespace bxbe

@@ -5,9 +5,10 @@ block, north up) and writes levels/highport_mockup.bxz from the blocks there are
 
 Heights come from the background's district colours (lower city 0, uptown 6, the keep
 10); the drawing layer gives the walls and towers (grey), roads, buildings and piers.
-The sea is left empty. Buildings are hollow with a door: houses, the tavern, the
-mansion and the customs house two storeys, the slums and shops one, the cathedral
-tall. The gates, the stairs up to uptown and the keep are cut by hand (GATES below),
+The sea is left empty. A building is a coloured outline and what it closes in (or a
+patch of one colour), hollow with a door: most two storeys, the slums, the ropewalk
+and the market halls one, the cathedral tall; stone, marble or wood by kind
+(KINDS). Trees are model rows. The gates, the stairs up to uptown and the keep are cut by hand (GATES below),
 in plan pixels, so they need moving if the plan moves.
 """
 import argparse, gzip, json, os, struct, sys
@@ -27,15 +28,26 @@ YMIN, HEIGHT, CS, BOTTOM = -8, 48, 12, -2  # the chunk shape; ground starts at B
 DISTRICT_H = {(96, 32, 0): 10, (112, 48, 0): 6}
 WATER = [(33, 47, 112), (7, 20, 88)]
 # drawing colours
-ROAD, PIER, OLIVE, TAN, BLACK = (48, 48, 48), (76, 43, 22), (123, 93, 9), (185, 169, 146), (0, 0, 0)
-FIELD, GARDEN, BM_YARD, MANSION, CUSTOMS = (86, 147, 60), (38, 127, 0), (127, 106, 0), (96, 0, 0), (76, 14, 14)
-BM_BLDG = [(127, 0, 0), (32, 32, 32), (24, 24, 24)]
-STALLS, SHOPS = [(255, 216, 0), (0, 38, 255)], [(255, 127, 127), (255, 178, 127)]
+ROAD, LANE, PIER, BLACK, TAN = (48, 48, 48), (32, 32, 32), (76, 43, 22), (0, 0, 0), (185, 169, 146)
 GREYS = [(128, 128, 128), (136, 136, 136), (160, 160, 160), (192, 192, 192), (203, 203, 203)]
-GATE_LINE, LIGHT_RED, WHITE, HOUSE_FILL = (64, 64, 64), (196, 0, 0), (240, 240, 240), (203, 203, 203)
-BARBICAN = (358, 404, 394, 418)       # the yard between the gates (px0, pz0, px1, pz1): paved
-GARRISON = (328, 345, 349, 366)       # holes in here are the garrison, wall height, not towers
+GATE_LINE, TOWER_FILL, LIGHT_RED, STATUE, WELL = (64, 64, 64), (96, 96, 96), (196, 0, 0), (216, 216, 216), (29, 96, 203)
+GREENS = [(86, 147, 60), (38, 127, 0), (30, 82, 25), (37, 149, 50)]   # the field, gardens, trees
+TREE, VERGE = (37, 149, 50), (134, 147,119)                          # a tree's middle; the lane by the ropewalk
+OLIVE = lambda c: c[0] == 123 and c[1] == 93                          # house borders (123, 93, 6-12)
+CUSTOMS = [(45, 27, 27), (76, 14, 14)]                               # the customs house's pattern
+BARBICAN = (358, 404, 394, 418)       # the yard between the gates (px0, pz0, px1, pz1)
+GARRISON = (328, 345, 349, 366)       # dark grey or holes in here are the garrison, wall height, not towers
 WALL_UP, WALL_IN, TOWER_UP = 7, 3, 10  # wall top over the land: by the sea, inside; towers
+# kind -> walls, roof, floor, storeys (a hall's two storeys are one tall room)
+KINDS = {'house': ('woodPlanks', 'oakBark', 'woodPlanks', 2), 'slum house': ('woodPlanks', 'oakBark', 'woodPlanks', 1),
+         'shop': ('woodPlanks', 'oakBark', 'woodPlanks', 2), 'tavern': ('woodPlanks', 'oakBark', 'woodPlanks', 2),
+         'ropewalk': ('woodPlanks', 'oakBark', 'woodPlanks', 1), 'market hall': ('woodPlanks', 'oakBark', 'stoneBricks', 1),
+         'warehouse': ('stoneBricks', 'oakBark', 'woodPlanks', 2), 'black market': ('stoneBricks', 'oakBark', 'woodPlanks', 1),
+         'stone building': ('stoneBricks', 'ironPlate', 'woodPlanks', 2), 'clergy house': ('stoneBricks', 'ironPlate', 'woodPlanks', 2),
+         'barracks': ('stoneBricks', 'ironPlate', 'woodPlanks', 2), 'naval hall': ('stoneBricks', 'ironPlate', 'woodPlanks', 2),
+         'chapel': ('stonePillar', 'ironPlate', 'marble', 2), 'cathedral': ('stonePillar', 'ironPlate', 'marble', 3),
+         'mansion': ('marble', 'ironPlate', 'woodPlanks', 2), 'customs house': ('marble', 'ironPlate', 'woodPlanks', 2)}
+HALLS = {'warehouse', 'chapel'}
 
 
 def is_(a, c):
@@ -99,50 +111,108 @@ def main():
     ground = np.zeros((Z, X), int)
     for c, hgt in DISTRICT_H.items(): ground[is_(bg, c)] = hgt
 
-    road, pier, olive, tan, black = (is_(dr, c) for c in (ROAD, PIER, OLIVE, TAN, BLACK))
-    field, garden, bm_yard, mansion = (is_(dr, c) for c in (FIELD, GARDEN, BM_YARD, MANSION))
-    customs_px = is_(dr, CUSTOMS)
-    bm_bldg, stalls, shops = any_of(dr, BM_BLDG), any_of(dr, STALLS), any_of(dr, SHOPS)
+    cols = {tuple(int(v) for v in c) for c in np.unique(dr[drawn], axis=0)}
+    road, pier, black, tan = (is_(dr, c) for c in (ROAD, PIER, BLACK, TAN))
+    lane_px, verge, well, statue_px = is_(dr, LANE), is_(dr, VERGE), is_(dr, WELL), is_(dr, STATUE)
+    greens, tower_fill = any_of(dr, GREENS), is_(dr, TOWER_FILL)
     grey, gate_line = any_of(dr, GREYS), is_(dr, GATE_LINE)
     zz, xx = np.mgrid[0:Z, 0:X]
+    bx0, bz0, bx1, bz1 = BARBICAN
+    in_barbican = (xx + PX0 >= bx0) & (xx + PX0 <= bx1) & (zz + PZ0 >= bz0) & (zz + PZ0 <= bz1)
 
     # the lighthouse: round the red ring
     rz, rx = np.nonzero(is_(dr, LIGHT_RED)); lcz, lcx = rz.mean(), rx.mean()
     light = drawn & ((zz - lcz) ** 2 + (xx - lcx) ** 2 <= 4.6 ** 2)
-    # the plaza's fountain: the white away from the lighthouse
-    wz, wx = np.nonzero(is_(dr, WHITE) & ~light); fcz, fcx = wz.mean(), wx.mean()
-    fdist = np.sqrt((zz - fcz) ** 2 + (xx - fcx) ** 2)
-    fountain = (fdist <= 3.6) & (grey | is_(dr, WHITE))
-    plaza = road & (fdist <= 11)
-    # house interiors: light grey next to a house's olive border
-    hl, hn = label(is_(dr, HOUSE_FILL), 8)
-    house_fill = np.zeros((Z, X), bool); near_olive = dilate(olive, 1, cross=False)
-    for i in range(1, hn + 1):
-        m = hl == i
-        if m.sum() <= 40 and (m & near_olive).any(): house_fill |= m
-    grey &= ~(house_fill | fountain | light)
-    gate_line &= ~light
+    # the statue past the inner gate, its grey ring the plinth; the wells and their rings
+    sz, sx = np.nonzero(statue_px); scz, scx = sz.mean(), sx.mean()
+    sdist = np.sqrt((zz - scz) ** 2 + (xx - scx) ** 2)
+    statue = statue_px | ((sdist <= 3.6) & grey)
+    plaza = road & (sdist <= 11)
+    wl, wn = label(well, 8); well_ring = np.zeros((Z, X), bool)
+    for i in range(1, wn + 1):
+        wz, wx = np.nonzero(wl == i)
+        well_ring |= grey & ((zz - wz.mean()) ** 2 + (xx - wx.mean()) ** 2 <= 2.3 ** 2)
+    path = tan & in_barbican                           # the cart track between the gates
+    unbuilt = road | greens | verge | well | well_ring | statue | path | light | ~drawn
+    content = drawn & ~unbuilt                          # what a building can be made of
+    outline_ok = content & ~grey & ~gate_line           # walls never outline a building
+
+    # buildings: an outline and what it closes in, smallest first, so a lane round houses isn't one
+    bid = np.zeros((Z, X), np.int32); binfo = {}       # id -> (outline colour, its pixels)
+    def claim(m, col):
+        k = len(binfo) + 1; bid[m] = k; binfo[k] = col
+    ys, xs = np.nonzero(any_of(dr, CUSTOMS))
+    cm = np.zeros((Z, X), bool); cm[ys.min():ys.max() + 1, xs.min():xs.max() + 1] = True
+    claim(cm, 'customs')
+    cands = []
+    for c in cols:
+        cl, cn = label(outline_ok & is_(dr, c), 4)
+        for i in range(1, cn + 1):
+            m = cl == i; ys, xs = np.nonzero(m)
+            z0, z1, x0, x1 = max(ys.min() - 1, 0), min(ys.max() + 2, Z), max(xs.min() - 1, 0), min(xs.max() + 2, X)
+            cands.append(((z1 - z0) * (x1 - x0), c, m, (z0, z1, x0, x1)))
+    cands.sort(key=lambda t: t[0])
+    for _, c, m, (z0, z1, x0, x1) in cands:
+        if (bid[m] > 0).any(): continue
+        sub = ~m[z0:z1, x0:x1]; hl, hn = label(sub, 4)
+        edge = set(hl[0]) | set(hl[-1]) | set(hl[:, 0]) | set(hl[:, -1])
+        holes = np.zeros((Z, X), bool)
+        holes[z0:z1, x0:x1] = (hl > 0) & ~np.isin(hl, list(edge))
+        inner = holes & content & (bid == 0)
+        if not inner.any(): continue
+        claim(m | inner, c)
+    # what's left of the buildings' colours: a patch a building, outlines and slivers merged into
+    # the neighbour they touch most
+    rest = content & (bid == 0) & ~grey & ~gate_line & ~tower_fill & ~lane_px & ~pier
+    for c in cols:
+        cl, cn = label(rest & is_(dr, c), 4)
+        for i in range(1, cn + 1): claim(cl == i, c)
+    nb4 = ((1, 0), (-1, 0), (0, 1), (0, -1))
+    for _ in range(3):
+        for k in sorted(binfo, key=lambda k: (bid == k).sum()):
+            m = bid == k; n = m.sum()
+            if n == 0 or binfo[k] == 'customs': continue
+            core = m.copy()
+            for dz, dx in nb4: core &= np.roll(np.roll(m, dz, 0), dx, 1)
+            if core.any() and n >= 12: continue
+            touch = {}
+            for dz, dx in nb4:
+                o = np.roll(np.roll(bid, dz, 0), dx, 1)[m]
+                for v in o[(o > 0) & (o != k)]: touch[v] = touch.get(v, 0) + 1
+            if touch:
+                to = max(touch, key=touch.get); bid[m] = to
+    ids = [k for k in binfo if (bid == k).any()]
+    building_any = bid > 0
 
     # walls and towers: the grey lines, with the small spaces they close filled
-    struct_ = grey | gate_line
+    grey &= ~building_any & ~statue & ~well_ring & ~light
+    gate_line &= ~building_any & ~light
+    tower_fill &= ~building_any
+    struct_ = grey | gate_line | tower_fill
     hl, hn = label(~struct_, 4)
     tower = light.copy(); thin = np.zeros((Z, X), bool); garrison = np.zeros((Z, X), bool)
     gx0, gz0, gx1, gz1 = GARRISON
+    in_gar = lambda m: gx0 <= np.nonzero(m)[1].mean() + PX0 <= gx1 and gz0 <= np.nonzero(m)[0].mean() + PZ0 <= gz1
     for i in range(1, hn + 1):
         m = hl == i
         ys, xs = np.nonzero(m)
         if m.sum() > 260 or ys.min() == 0 or xs.min() == 0 or ys.max() == Z - 1 or xs.max() == X - 1: continue
-        cz, cx = ys.mean() + PZ0, xs.mean() + PX0
-        if gx0 <= cx <= gx1 and gz0 <= cz <= gz1: garrison |= m
+        if (m & building_any).any(): continue
+        if in_gar(m): garrison |= m
         elif min(np.ptp(ys), np.ptp(xs)) + 1 >= 5: tower |= m
         else: thin |= m
-    tower = (dilate(tower, 1) & (struct_ | tower)) | tower
+    tl, tn = label(tower_fill, 4)                      # towers drawn filled
+    for i in range(1, tn + 1):
+        m = tl == i
+        if in_gar(m): garrison |= m
+        else: tower |= m
+    tower = (dilate(tower, 1) & (struct_ | tower) & ~garrison) | tower
     garrison = (dilate(garrison, 1) & struct_) | garrison
     walls = (struct_ | thin) & ~tower & ~garrison
-    building_any = olive | house_fill | tan | black | mansion | customs_px | bm_bldg | stalls | shops
-    open_ = ~(road | pier | building_any | field | garden | bm_yard | fountain | tower | garrison)
+    open_ = ~(road | lane_px | pier | building_any | greens | verge | statue | well | well_ring | path | tower | garrison)
     walls |= dilate(walls, 1) & open_ & ~light   # a line a block wide -> three
     solid = walls | tower | garrison
+    road = (road | lane_px) & ~building_any
 
     land_h = np.where(water, -99, ground)
     max_h = window_max(land_h, 3)
@@ -171,8 +241,6 @@ def main():
 
     stoneB, pillar, marble, grass, wood, bark, iron, glass = (full(m) for m in (
         'stoneBricks', 'stonePillar', 'marble', 'grass', 'woodPlanks', 'oakBark', 'ironPlate', 'glass'))
-    bx0, bz0, bx1, bz1 = BARBICAN
-    in_barbican = (xx + PX0 >= bx0) & (xx + PX0 <= bx1) & (zz + PZ0 >= bz0) & (zz + PZ0 <= bz1)
 
     # ground everywhere on land, and the structures
     for z in range(Z):
@@ -185,34 +253,37 @@ def main():
                 column(z, x, 0, 0, wood); continue
             if water[z, x]: continue
             h = ground[z, x]
-            if plaza[z, x] or fountain[z, x]: t = marble
-            elif road[z, x] or (pier[z, x] and not water[z, x]) or in_barbican[z, x]: t = pillar
-            elif bm_yard[z, x]: t = wood
+            if plaza[z, x] or statue[z, x] or well_ring[z, x]: t = marble
+            elif road[z, x] or pier[z, x] or path[z, x] or verge[z, x]: t = pillar
             elif h >= 10: t = pillar
             else: t = grass
             column(z, x, BOTTOM, h - 1, stoneB); column(z, x, h, h, t)
-            if fountain[z, x]: column(z, x, h + 1, h + (2 if is_(dr, WHITE)[z, x] else 1), marble)
+            if statue_px[z, x]: column(z, x, h + 1, h + 1, marble)
+            if well[z, x]: column(z, x, h + 1, h + 1, stoneB)
+            if pier[z, x] and in_barbican[z, x]: column(z, x, h + 1, h + 1, bark)   # the yard's fences
+    for z, x in zip(*np.nonzero(statue_px)):           # the statue on its plinth
+        if all(statue_px[z + dz, x + dx] for dz, dx in nb4): column(z, x, ground[z, x] + 2, ground[z, x] + 4, pillar)
 
     # the lighthouse's lantern: glass round the top, a cap over it
     for z, x in zip(*np.nonzero(light)):
-        edge = not all(light[z + dz, x + dx] for dz, dx in ((1, 0), (-1, 0), (0, 1), (0, -1)))
+        edge = not all(light[z + dz, x + dx] for dz, dx in nb4)
         B[x, z, yi(15):yi(17) + 1] = 0
         if edge: column(z, x, 15, 16, glass)
         column(z, x, 17, 17, iron)
 
-    # buildings: hollow, a door onto a road
-    door_to = road | plaza | in_barbican | (pier & ~water) | bm_yard
+    # buildings: hollow, a door onto a road (else the grass)
+    door_to = road | plaza | (pier & ~water) | path
     count = {}
 
     def building(m, kind, wall, roof, floor, storeys):
         ys, xs = np.nonzero(m)
         hb = int(ground[m].max())
+        count[kind] = count.get(kind, 0) + 1
         if min(np.ptp(ys), np.ptp(xs)) + 1 < 4:  # too small to go in: a solid stall
             for z, x in zip(ys, xs): column(z, x, BOTTOM, hb - 1, stoneB); column(z, x, hb, hb + 1, wall)
-            count[kind] = count.get(kind, 0) + 1
             return
         wall_top = {1: hb + 2, 2: hb + 5, 3: hb + 8}[storeys]
-        out4 = lambda z, x: [(z + dz, x + dx) for dz, dx in ((1, 0), (-1, 0), (0, 1), (0, -1))
+        out4 = lambda z, x: [(z + dz, x + dx) for dz, dx in nb4
                              if not (0 <= z + dz < Z and 0 <= x + dx < X) or not m[z + dz, x + dx]]
         perim = []
         for z, x in zip(ys, xs):
@@ -220,7 +291,7 @@ def main():
             o = out4(z, x)
             if o:
                 column(z, x, hb + 1, wall_top, wall); perim.append((z, x, o))
-            elif storeys == 2: column(z, x, hb + 3, hb + 3, floor)
+            elif storeys == 2 and kind not in HALLS: column(z, x, hb + 3, hb + 3, floor)
             column(z, x, wall_top + 1, wall_top + 1, roof)
         cz, cx = ys.mean(), xs.mean()
         best = None
@@ -228,32 +299,40 @@ def main():
             if len(o) != 1: continue  # a corner
             oz, ox = o[0]
             if not (0 <= oz < Z and 0 <= ox < X): continue
-            score = (0 if door_to[oz, ox] else 1000) + (0 if not solid[oz, ox] else 5000) + abs(z - cz) + abs(x - cx)
+            if building_any[oz, ox] or solid[oz, ox] or water[oz, ox]: continue
+            score = (0 if door_to[oz, ox] else 1000) + abs(z - cz) + abs(x - cx)
             if best is None or score < best[0]: best = (score, z, x)
         if best: B[best[2], best[1], yi(hb + 1):yi(hb + 2) + 1] = 0
-        count[kind] = count.get(kind, 0) + 1
 
-    tan_slum = np.zeros((Z, X), bool)
-    tl, tn = label(tan, 8)
+    def kind_of(k, m):
+        oc = binfo[k]
+        fills = {tuple(int(v) for v in c) for c in np.unique(dr[m], axis=0)}
+        if oc == 'customs': return 'customs house'
+        if oc == (127, 0, 0): return 'cathedral' if BLACK in fills else 'clergy house'
+        if oc == BLACK:
+            if (96, 0, 0) in fills: return 'mansion'
+            if TAN in fills: return 'tavern'
+            return 'chapel'
+        if oc == (96, 32, 0): return 'naval hall' if np.nonzero(m)[0].mean() < 100 else 'barracks'
+        if oc == (55, 137, 173): return 'ropewalk'
+        if oc == (197, 234, 234) and (165, 138, 0) in fills: return 'warehouse'
+        if oc == LANE and (127, 0, 0) in fills: return 'black market'
+        if OLIVE(oc): return 'slum house' if TAN in fills and np.nonzero(m)[0].mean() > 185 else 'house'
+        if oc in ((165, 138, 0), (192, 192, 208), (173, 134, 27)): return 'market hall'
+        if oc in (TOWER_FILL, LANE, PIER, (0, 148, 255)): return 'stone building'
+        return 'shop'
+
+    for k in ids:
+        m = bid == k
+        kind = kind_of(k, m); w, r, f, n = KINDS[kind]
+        building(m, kind, full(w), full(r), full(f), n)
+
+    # trees: a model row on each dark green middle
+    models = []
+    tl, tn = label(is_(dr, TREE), 8)
     for i in range(1, tn + 1):
-        if ((tl == i) & near_olive).any(): tan_slum |= tl == i
-    hl, hn = label(olive | house_fill | tan_slum, 8)
-    for i in range(1, hn + 1):
-        m = hl == i
-        if (m & tan_slum).any(): building(m, 'slum house', wood, bark, wood, 1)
-        else: building(m, 'house', wood, bark, wood, 2)
-    hl, hn = label(black | (tan & ~tan_slum) | mansion, 8)
-    for i in range(1, hn + 1):
-        m = hl == i
-        if (m & mansion).any(): building(m, 'mansion', marble, iron, wood, 2)
-        elif (m & tan).any(): building(m, 'tavern', wood, bark, wood, 2)
-        else: building(m, 'cathedral', pillar, iron, marble, 3)
-    ys, xs = np.nonzero(customs_px)
-    cm = np.zeros((Z, X), bool); cm[ys.min():ys.max() + 1, xs.min():xs.max() + 1] = True
-    building(cm & ~solid, 'customs house', marble, iron, wood, 2)
-    for msk, kind, wall, storeys in ((bm_bldg, 'black market', stoneB, 1), (shops, 'shop', wood, 1), (stalls, 'stall', wood, 1)):
-        hl, hn = label(msk, 8)
-        for i in range(1, hn + 1): building(hl == i, kind, wall, bark, wood, storeys)
+        tz, tx = np.nonzero(tl == i); z, x = int(round(tz.mean())), int(round(tx.mean()))
+        models.append([f'tree_oak#{1000 + 37 * i}@300', x, int(ground[z, x]), z, 0])
 
     # by hand: the gates, the stairs to uptown and the keep
     def cut(px0, pz0, px1, pz1, floor, clear):
@@ -272,8 +351,10 @@ def main():
             z, x = P(px, pz); h = i + 1
             B[x, z, :] = 0
             column(z, x, BOTTOM, h - 1, stoneB); B[x, z, yi(h)] = steps('stonePillar', 'N')
-    cut(373, 396, 376, 407, 0, 3)              # the inner gate
-    cut(373, 413, 376, 431, 0, 4)              # the outer gate
+    gate_xs = [px for px in range(360, 395) if road[P(px, 397)]]
+    gx0, gx1 = min(gate_xs), max(gate_xs)      # under the road north of the inner gate
+    cut(gx0, 396, gx1, 407, 0, 3)              # the inner gate
+    cut(gx0, 413, gx1, 431, 0, 4)              # the outer gate
     cut(410, 344, 411, 347, 0, 2)              # customs house to the quay
     cut(405, 355, 411, 356, 0, 2)              # two gates from the quay
     cut(405, 366, 411, 367, 0, 2)
@@ -293,14 +374,14 @@ def main():
         col = np.nonzero(B[x, z])[0]
         return [x, int(col.max()) + YMIN if len(col) else 0, z]
 
-    rz, rx = np.nonzero(road & (fdist > 4) & (fdist < 7)); k = np.argmax(rz)
+    rz, rx = np.nonzero(road & (sdist > 4) & (sdist < 7)); k = np.argmax(rz)
     spawns = {'start': surface(375, 436), 'plaza': surface(int(rx[k]) + PX0, int(rz[k]) + PZ0),
               'harbour': surface(410, 360), 'uptown': surface(364, 322), 'keep': surface(352, 245)}
 
     # pack: gzip('BXZ\0', u32 header length, header, chunks of runs)
     head = {'format': 'boxblade-level', 'version': 4,
             'zone': {'name': 'highport_mockup', 'bounds': [0, X - 1, 0, Z - 1], 'seaLevel': None},
-            'spawns': spawns, 'exits': [], 'models': [],
+            'spawns': spawns, 'exits': [], 'models': models,
             'chunk': {'size': CS, 'yMin': YMIN, 'height': HEIGHT}, 'palette': palette}
     hb = json.dumps(head, separators=(',', ':')).encode()
     out = bytearray(b'BXZ\0' + struct.pack('<I', len(hb)) + hb)
@@ -321,7 +402,7 @@ def main():
     with open(a.out, 'wb') as f: f.write(gzip.compress(bytes(out)))
     print(f'{a.out}: {X} x {Z} blocks, {nchunks} chunks, {len(palette) - 1} kinds of block')
     print('built:', ', '.join(f'{n} {k}' for k, n in count.items()))
-    print('spawns:', spawns)
+    print('spawns:', spawns, f'; {len(models)} trees')
 
 
 if __name__ == '__main__':

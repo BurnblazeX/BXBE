@@ -74,6 +74,10 @@ class ChunkWorld {
   // Sets a whole chunk: cells (shape.cells() long) index blocks, blocks[0]
   // (and any nullopt) empty. false if a cell names a type past blocks.
   bool putChunk(int cx, int cz, std::span<const uint16_t> cells, std::span<const std::optional<Block>> blocks);
+  // This (empty) world made a copy of from's chunks holding blocks x0..x1,
+  // z0..z1: the palette once and the cells as they are (no layers), what a
+  // build thread reads. false, nothing copied, if the shapes differ or this isn't empty.
+  bool copyChunks(const ChunkWorld& from, int x0, int x1, int z0, int z1);
 
   struct Stats {
     size_t chunks = 0, blocks = 0, types = 0, cellBytes = 0, layerBytes = 0;

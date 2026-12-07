@@ -184,12 +184,12 @@ void sunMain(uint3 id: SV_DispatchThreadID) {
     if (glass && sum > 0.0) tint = tinted / sum;
   }
   if (disc) {
-    // The cone's tint: its rays over the disc, each as much as it gets through.
+    // The cone's tint: its rays over the glass's disc (glass_sun_size), each as much as it gets through.
     float sum = 0.0;
     float3 tinted = float3(0.0, 0.0, 0.0);
     for (uint i = 0u; i < kSunRays; ++i) {
       float3 rayTint;
-      const float v = saturate(fieldSunRay(p, n, params.sun.xyz, i, rayTint));
+      const float v = saturate(fieldSunRay(p, n, params.sun.xyz, i, rayTint, true));
       sum += v;
       tinted += v * rayTint;
     }
@@ -417,6 +417,8 @@ void blendMain(uint3 id: SV_DispatchThreadID) {
       }
     }
   }
+  float sunVis = 0.0;
+  float3 sunTint = float3(1.0, 1.0, 1.0);
   if (lit) {
     // The shadow, and the glass's tint (sunMain) into the sun's share.
     const uint sd = params.data + slot * 4u;
@@ -425,9 +427,11 @@ void blendMain(uint3 id: SV_DispatchThreadID) {
     float vis = sum / weight;
     if (vis > 0.0 && clouds.head.y > 0.5) vis *= smokeSun(c + n * 0.01, params.sun.xyz);
     table[sd + 3u] = asuint(vis);
+    sunVis = vis;
     if ((tw >> 31) != 0u) {
+      sunTint = tintOf(tw);
       const uint w1 = table[sd + 1u], w2 = table[sd + 2u];
-      const float3 sun = float3(halfValue(w1 >> 16), halfValue(w2 & 0xFFFFu), halfValue(w2 >> 16)) * tintOf(tw);
+      const float3 sun = float3(halfValue(w1 >> 16), halfValue(w2 & 0xFFFFu), halfValue(w2 >> 16)) * sunTint;
       table[sd + 1u] = (w1 & 0xFFFFu) | (halfBits(sun.r) << 16);
       table[sd + 2u] = halfBits(sun.g) | (halfBits(sun.b) << 16);
     }
@@ -442,6 +446,12 @@ void blendMain(uint3 id: SV_DispatchThreadID) {
     const float len = length(bentSum);
     if (len > 1e-4) bentDir = bentSum / len;
   }
+  // PBR (pbr.slang): the texel's surface (its slot's surface words; 0, none);
+  // the bent normal turned as the normal map turns the face's.
+  const uint surfAt = (params.mask + 1u) * 28u + slot * 4u;
+  const uint surfBits = (params.flags & 32u) != 0u ? table[surfAt + 1u] : 0u;
+  const Pbr pb = pbrFromBits(table[surfAt], surfBits, n, normalize(sky.camera.xyz - c));
+  if (pb.on) bentDir = normalize(bentDir + pb.n - n);
   // The sky through the cloud spells' smoke over its hemisphere (smokecommon.slang
   // smokeSky): a frame's rays, turned each frame, into a mean kept in the slot
   // (unorm16, and the frame it was kept in: a texel not seen last frame starts again).
@@ -470,9 +480,13 @@ void blendMain(uint3 id: SV_DispatchThreadID) {
     bounce = kept != 0u ? lerp(rgbValue(kept), now, kGiTexelEase) : now;
     table[bw] = rgbBits(bounce);
   }
-  if ((params.flags & 28u) != 0u || (params.giFlags & 6u) != 0u) {
-    // sky_view: V, the AO or the lit ground, grey; gi_view: the bounce on grey (albedo 0.5), the entries' light.
+  const uint pbrView = (params.flags >> 6) & 3u;
+  if ((params.flags & 28u) != 0u || (params.giFlags & 6u) != 0u || pbrView == 1u || pbrView == 2u) {
+    // sky_view: V, the AO or the lit ground, grey; gi_view: the bounce on grey (albedo 0.5), the entries' light;
+    // pbr_view: the bumped normal, the specular (F0's luminance, alpha, metal).
     float3 g = float3(1.0, 1.0, 1.0) * (((params.flags & 4u) != 0u ? V : (params.flags & 8u) != 0u ? ao : groundLit) * 0.3);  // tone mapped mid grey at 1
+    if (pbrView == 1u) g = (pb.n * 0.5 + 0.5) * 0.3;
+    if (pbrView == 2u) g = float3(dot(pb.f0, float3(0.2126, 0.7152, 0.0722)), pbrAlpha(pb), pb.metal ? 1.0 : 0.0) * 0.3;
     if ((params.giFlags & 2u) != 0u) g = bounce * (params.giStrength * 0.5 / kGiPi);
     if ((params.giFlags & 4u) != 0u) {
       const uint s = giFind(giCellOf(c - n * (giCellMetres() * 0.25)), giFaceOf(n));
@@ -496,6 +510,25 @@ void blendMain(uint3 id: SV_DispatchThreadID) {
     base = leaving + part * bounce * (params.giStrength - 1.0);
     table[d] = halfBits(base.r) | (halfBits(base.g) << 16);
     table[d + 1u] = halfBits(base.b) | (w1 & 0xFFFF0000u);
+  }
+  if (pb.on) {
+    // PBR's specular, into the colour, not the light leaving it (GI's rays
+    // read that: a highlight goes with the view). The lights' highlights
+    // (texellamp.slang), the sun's under its shadow and tint, and the
+    // reflection's ambient part: the sky at R, occluded as the sky is, and
+    // the bounce (the ray's part comes after: texelgi.slang reflectMain).
+    float3 spec = rgbValue(table[surfAt + 3u]) + rgbValue(table[surfAt + 2u]) * (sunVis * sunTint);
+    const float3 env = skyIrradiance(pbrReflect(pb, n)) * lerp((giOn ? params.giFloor : params.sun.w) * ao, 1.0, V) +
+                       bounce * params.giStrength;
+    spec += pb.F * env * ((1.0 - pbrRayShare(pb)) / kPbrPi);
+    if (pbrView == 3u) {  // pbr_view reflect: what the specular adds, alone (the sun's share off)
+      base = spec;
+      table[d + 3u] = 0u;
+    } else {
+      base += spec;
+    }
+    table[d] = halfBits(base.r) | (halfBits(base.g) << 16);
+    table[d + 1u] = halfBits(base.b) | (table[d + 1u] & 0xFFFF0000u);
   }
   // The light leaving the texel (the view's parts aren't in it): the colour and the sun's share.
   const uint w2 = table[d + 2u];

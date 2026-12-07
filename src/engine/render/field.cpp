@@ -1,5 +1,7 @@
 #include "engine/render/field.h"
 
+#include "engine/render/pbr.h"
+
 #include <algorithm>
 #include <bit>
 #include <chrono>
@@ -422,14 +424,23 @@ uint32_t Field::albedoSlot(MaterialId m, const TerrainArt* art) {
     return c <= 0.04045 ? c / 12.92 : std::pow((c + 0.055) / 1.055, 2.4);
   };
   const int K = kTextureTexels;
+  // The PBR art's (textures.h shaded) where it has it; a metal texel bounces
+  // its F0 (its albedo is that), nothing diffusely (WebBXB lpv.js specularAlbedo).
+  const bool pbr = art->shaded.size() == art->rgba.size() && art->specular.size() == art->rgba.size();
   for (int face = 0; face < 6; ++face) {
     const uint16_t layer = art->layerFor(m, face);
     double sum[3] = {};
     int n = 0;
     for (int i = 0; i < K * K; ++i) {
-      const uint8_t* t = &art->rgba[(static_cast<size_t>(layer) * K * K + static_cast<size_t>(i)) * 4];
+      const size_t at = (static_cast<size_t>(layer) * K * K + static_cast<size_t>(i)) * 4;
+      const uint8_t* t = &(pbr ? art->shaded : art->rgba)[at];
       if (t[3] < 128) continue;  // a cut-out's holes
-      for (int c = 0; c < 3; ++c) sum[c] += lin(t[c]);
+      if (pbr && art->specular[at + 1] >= 230) {
+        const LabSpecular s = decodeSpecular(&art->specular[at], {lin(t[0]), lin(t[1]), lin(t[2])});
+        for (int c = 0; c < 3; ++c) sum[c] += s.f0[c];
+      } else {
+        for (int c = 0; c < 3; ++c) sum[c] += lin(t[c]);
+      }
       ++n;
     }
     uint32_t w = kKnownAlbedo;
@@ -764,7 +775,8 @@ FieldHit marchFieldPlain(const Field& f, const Vec3& origin, const Vec3& dir, do
   return h;
 }
 
-Field buildField(const World& world, const std::vector<ModelBox>& models, const BoxRegion& region, const TerrainArt* art) {
+Field buildField(const World& world, const std::vector<ModelBox>& models, const BoxRegion& region, const TerrainArt* art,
+                 const Field* reuse) {
   const auto t0 = std::chrono::steady_clock::now();
   Field f;
   f.layout = fieldLayout();
@@ -793,7 +805,7 @@ Field buildField(const World& world, const std::vector<ModelBox>& models, const 
     const auto [x, y, z] = tileOfKey(k);
     buildTile(tb, f, world, x, y, z, &list, boxes, art);
   }
-  f.buildBand({0, 0, 0}, {region.size[0] - 1, region.size[1] - 1, region.size[2] - 1});
+  f.buildBand({0, 0, 0}, {region.size[0] - 1, region.size[1] - 1, region.size[2] - 1}, reuse);
   f.tops.assign(static_cast<size_t>(region.size[0] * region.size[2]), -1);
   for (int z = 0; z < region.size[2]; ++z) {
     for (int x = 0; x < region.size[0]; ++x) f.findTop(x, z);
@@ -904,10 +916,11 @@ std::string fieldSummary(const Field& f) {
       (1024.0 * 1024.0);
   return std::format(
       "field: {} x {} x {} tiles from ({}, {}, {}) ({} voxels a tile, {} x {} bricks of {}), {} used, {} bricks "
-      "stored, {} full, {} left by edits, {} in the distance band, {} glass images; {:.2f} MB; last built in {:.1f} ms",
+      "stored, {} full, {} left by edits, {} in the distance band, {} glass images; {:.2f} MB; last built in {:.1f} ms{}",
       f.region.size[0], f.region.size[1], f.region.size[2], f.region.lo[0], f.region.lo[1], f.region.lo[2], L.voxels,
       L.bricks, L.bricks, L.brick, f.usedTiles(), f.storedBricks(), f.fullBricks(), f.leaked, f.bandBricks(),
-      f.glassImages(), mb, f.ms);
+      f.glassImages(), mb, f.ms,
+      f.bandReused ? std::format(" ({} tiles' band kept from the window it moved from)", f.bandReused) : "");
 }
 
 }  // namespace bxbe

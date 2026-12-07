@@ -84,6 +84,9 @@ class DevUi {
   void drawPerfGraph(const PerfGraph& graph, const PerfGraphInfo& info, float size = 1.0f);
   // The warm-up screen: pipelines being built for this GPU (plan 2.0).
   void drawProgress(size_t done, size_t total);
+  // The loading screen between zones: black over the scene (under the
+  // console), the zone's name and a pulse; alpha fades it out.
+  void drawLoading(const std::string& zone, float alpha);
   void render(VkCommandBuffer cmd);  // inside the frame's render pass
 
   bool consoleOpen() const { return consoleOpen_; }

@@ -119,6 +119,37 @@ TEST_CASE("a .bbmodel is read: cubes, planes, quarter turns, its light and anima
   CHECK(m->lightColour.y > m->lightColour.z);
 }
 
+TEST_CASE("a model's _n and _s load beside its texture; a turned face's normals turn with it") {
+  const auto dir = scratch("maps");
+  std::vector<uint8_t> white(4 * 4 * 4, 255), n(4 * 4 * 4), s(4 * 4 * 4);
+  for (size_t i = 0; i < n.size(); i += 4) {
+    n[i] = 255, n[i + 1] = 128, n[i + 2] = 255, n[i + 3] = 255;  // leaning all the way along the texture's u
+    s[i] = 200, s[i + 1] = 231, s[i + 2] = 0, s[i + 3] = 255;
+  }
+  REQUIRE(writePng(dir / "box.png", white.data(), 4, 4));
+  REQUIRE(writePng(dir / "box_n.png", n.data(), 4, 4));
+  REQUIRE(writePng(dir / "box_s.png", s.data(), 4, 4));
+  // Its top drawn a quarter turned: baked below the texture, u running down the bake's rows.
+  const std::string text = R"({
+    "meta": {"format_version": "5.0", "model_format": "free"},
+    "resolution": {"width": 4, "height": 4},
+    "elements": [{"name": "box", "type": "cube", "from": [0, 0, 0], "to": [2, 2, 2],
+                  "faces": {"up": {"uv": [0, 0, 2, 2], "rotation": 90, "texture": 0}}}],
+    "textures": [{"name": "box.png", "relative_path": "box.png", "width": 4, "height": 4}]
+  })";
+  std::string error;
+  const std::optional<Model> m = parseBBModel(text, "box", dir, &error);
+  REQUIRE(m);
+  REQUIRE(m->height > 4);
+  REQUIRE(m->normals.size() == m->rgba.size());
+  REQUIRE(m->specular.size() == m->rgba.size());
+  CHECK(m->specular[1] == 231);
+  CHECK(m->normals[0] == 255);  // the texture's own pixels as they were
+  const uint8_t* baked = &m->normals[static_cast<size_t>(4 * m->width) * 4];  // the bake's first pixel
+  CHECK(std::abs(baked[0] - 128) <= 1);  // nothing along its columns (128 is +0.004: turned, 127) ...
+  CHECK(baked[1] == 255);  // ... all down its rows (green is DirectX's: down)
+}
+
 TEST_CASE("a quarter turn through a pivot on half units is exact") {
   const auto dir = scratch("half_pivot");
   writeModel(dir);

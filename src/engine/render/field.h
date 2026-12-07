@@ -123,7 +123,10 @@ class Field {
   // kFieldBand (that or more: off the band, or off the region).
   int distance(int x, int y, int z) const;
   // The band and its distances for tiles lo .. hi (local, inclusive), from the bricks as they are.
-  void buildBand(const std::array<int, 3>& lo, const std::array<int, 3>& hi);
+  // reuse: the field this one moved from, of the same blocks and models:
+  // tiles a tile in from its sides take its band as it was (their halo's the same).
+  void buildBand(const std::array<int, 3>& lo, const std::array<int, 3>& hi, const Field* reuse = nullptr);
+  uint32_t bandReused = 0;  // tiles whose band the last build took from the field it moved from
   uint32_t bandBricks() const { return static_cast<uint32_t>(dists.size() / kDistWords) - distLeaked; }
   double ms = 0;                 // how long the last build or update took
 
@@ -175,7 +178,7 @@ FieldHit marchFieldPlain(const Field& f, const Vec3& o, const Vec3& dir, double 
 // The world's field: in the region given, else the box light's (round centre,
 // block x z). art: the glass's colours; without it, glass is white.
 Field buildField(const World& world, const std::vector<ModelBox>& models, const BoxRegion& region,
-                 const TerrainArt* art = nullptr);
+                 const TerrainArt* art = nullptr, const Field* reuse = nullptr);
 Field buildField(const World& world, const std::vector<ModelBox>& models, const std::array<int, 2>* centre = nullptr,
                  const TerrainArt* art = nullptr);
 // The tiles given (world block coordinates) built again from the world as it

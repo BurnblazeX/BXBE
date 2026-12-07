@@ -530,3 +530,68 @@ void updateMain(uint3 id: SV_DispatchThreadID, uint3 lid: SV_GroupThreadID) {
   gi[a + 12u] = sq.x | (sq.y << 8) | (sq.z << 16);
   gi[a + 4u] = (gi[a + 4u] & 0xFFFFFFu) | (count << 24);
 }
+
+// --- PBR's reflections (pbr.slang): a ray a smooth texel, after the blend ---
+// A thread a listed texel whose surface (its slot's surface words) is
+// smoother than kReflectRoughEnd: one ray along R (the bumped normal's, from
+// the texel's centre to the camera) through the field, as far as
+// kReflectReach. What it hits brings back the light leaving it (giHitLight:
+// the texel cache's texel there, else GI's entry, asked for while GI runs;
+// else, nothing known yet, the hit face's albedo in the ambient's floor),
+// through the leaves and glass it crossed; one that gets out (leaves the
+// field, or ends its reach above the tops) sees the sky's view; one that ends
+// under the roofs, the ambient's floor. Times F and the ray's share (the
+// rough band's rest is the blend's ambient), into the slot's colour: after
+// the blend wrote the light leaving the texel (texelsun.slang), so what the
+// rays of GI and of other reflections read never has it.
+float3 reflectFloor(float3 n) { return skyIrradiance(n) * (((params.giFlags & 1u) != 0u ? params.giFloor : params.sun.w) / kGiPi); }
+
+[shader("compute")]
+[numthreads(64, 1, 1)]
+void reflectMain(uint3 id: SV_DispatchThreadID) {
+  if (id.x >= list[0]) return;
+  const uint e = 8u + id.x * 5u;
+  const uint slot = list[e];
+  const uint sa = (params.mask + 1u) * 28u + slot * 4u;
+  const uint sw = table[sa + 1u];
+  const float rough = float((sw >> 24) & 127u) / 127.0;
+  if (sw == 0u || rough * rough >= kReflectRoughEnd) return;
+  // A debug view in the blend (sky_view, gi_view, pbr_view's normals or specular): left as it showed it.
+  const uint view = (params.flags >> 6) & 3u;
+  if ((params.flags & 28u) != 0u || (params.giFlags & 6u) != 0u || view == 1u || view == 2u) return;
+  const float3 c = float3(asfloat(list[e + 1u]), asfloat(list[e + 2u]), asfloat(list[e + 3u]));
+  const uint w = list[e + 4u];
+  const float3 n = normalize(float3(snormOf(w), snormOf(w >> 8), snormOf(w >> 16)));
+  const Pbr p = pbrFromBits(table[sa], sw, n, normalize(sky.camera.xyz - c));
+  const float share = pbrRayShare(p);
+  if (share <= 0.0) return;
+  const float3 r = pbrReflect(p, n);
+  const float3 o = fieldSunOrigin(c, n);
+  const int3 tiles = fieldTileCount();
+  const float3 D = float3(tiles * kFieldVoxels);
+  const float reach = kReflectReach / asfloat(fieldTiles[3]);
+  const FieldHit h = fieldMarch(o, r, reach, (tiles.x + tiles.y + tiles.z) * kFieldVoxels, tiles, 0.0);
+  float3 L = float3(0.0, 0.0, 0.0);
+  if (h.hit) {
+    if (h.axis < 0) return;  // it started inside: nothing to say
+    float3 hn = float3(0.0, 0.0, 0.0);
+    hn[h.axis] = r[h.axis] > 0.0 ? -1.0 : 1.0;
+    if (!giHitLight(fieldWorld(o + r * h.t), hn, faceCode(hn), (params.giFlags & 1u) != 0u, L)) {
+      L = fieldAlbedo(h.voxel, faceCode(hn)) * reflectFloor(hn);
+    }
+    L *= fieldThroughOf(h);
+  } else {
+    float exit = 1.0e30;
+    [unroll] for (int a = 0; a < 3; ++a) {
+      if (r[a] != 0.0) exit = min(exit, ((r[a] > 0.0 ? D[a] : 0.0) - o[a]) / r[a]);
+    }
+    L = (exit <= reach || fieldAboveTops(o + r * reach)) ? skyRadiance(r, false) * fieldThroughOf(h) : reflectFloor(r);
+  }
+  const float3 add = p.F * share * L;
+  if (!any(add > 0.0)) return;
+  const uint d = params.data + slot * 4u;
+  const uint w0 = table[d], w1 = table[d + 1u];
+  const float3 base = float3(halfValue(w0 & 0xFFFFu), halfValue(w0 >> 16), halfValue(w1 & 0xFFFFu)) + add;
+  table[d] = halfBits(base.r) | (halfBits(base.g) << 16);
+  table[d + 1u] = halfBits(base.b) | (w1 & 0xFFFF0000u);
+}

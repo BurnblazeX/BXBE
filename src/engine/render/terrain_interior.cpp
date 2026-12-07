@@ -87,11 +87,74 @@ void TerrainPass::destroyLift() {
   revealedCount_ = 0;
   for (const Retired& r : retired_) vmaDestroyBuffer(gpu_->allocator, r.buffer, r.memory);
   retired_.clear();
+  freeRetired(true);
+}
+
+void TerrainPass::retire(std::function<void()> free) { retiredFrees_.push_back({std::move(free), retireFrame_ + kRetireFrames}); }
+
+void TerrainPass::retireImage(VkImage image, VmaAllocation memory, VkImageView view) {
+  if (!image && !view) return;
+  retire([gpu = gpu_, image, memory, view] {
+    if (view) vkDestroyImageView(gpu->device, view, nullptr);
+    if (image) vmaDestroyImage(gpu->allocator, image, memory);
+  });
+}
+
+void TerrainPass::retireBuffer(VkBuffer buffer, VmaAllocation memory) {
+  if (buffer) retired_.push_back({buffer, memory, retireFrame_ + kRetireFrames});
+}
+
+void TerrainPass::freeRetired(bool all) {
+  // Run in order (a view before its image), and only once nothing may read them.
+  auto it = retiredFrees_.begin();
+  for (; it != retiredFrees_.end() && (all || it->at <= retireFrame_); ++it) it->free();
+  retiredFrees_.erase(retiredFrees_.begin(), it);
+}
+
+bool TerrainPass::addSetCopies(VkDescriptorPool pool, VkDescriptorSetLayout layout, VkDescriptorSet master,
+                               const VkDescriptorSetLayoutBinding* bindings, uint32_t count) {
+  SetCopies c;
+  std::array<VkDescriptorSetLayout, kSetCopies> layouts;
+  layouts.fill(layout);
+  VkDescriptorSetAllocateInfo da{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
+  da.descriptorPool = pool;
+  da.descriptorSetCount = kSetCopies;
+  da.pSetLayouts = layouts.data();
+  if (vkAllocateDescriptorSets(gpu_->device, &da, c.copy.data()) != VK_SUCCESS) return false;
+  for (uint32_t i = 0; i < count; ++i) c.bindings.emplace_back(bindings[i].binding, bindings[i].descriptorCount);
+  setCopies_[master] = std::move(c);
+  return true;
+}
+
+void TerrainPass::syncSets() { setSlot_ = static_cast<int>(recordCount_ % kSetCopies); }
+
+VkDescriptorSet TerrainPass::bound(VkDescriptorSet master) {
+  const auto it = setCopies_.find(master);
+  if (it == setCopies_.end()) return master;
+  SetCopies& c = it->second;
+  const VkDescriptorSet copy = c.copy[setSlot_];
+  if (c.syncedAt != recordCount_) {
+    c.syncedAt = recordCount_;
+    std::vector<VkCopyDescriptorSet> copies;
+    copies.reserve(c.bindings.size());
+    for (const auto& [binding, count] : c.bindings) {
+      VkCopyDescriptorSet cp{VK_STRUCTURE_TYPE_COPY_DESCRIPTOR_SET};
+      cp.srcSet = master;
+      cp.srcBinding = binding;
+      cp.dstSet = copy;
+      cp.dstBinding = binding;
+      cp.descriptorCount = count;
+      copies.push_back(cp);
+    }
+    vkUpdateDescriptorSets(gpu_->device, 0, nullptr, static_cast<uint32_t>(copies.size()), copies.data());
+  }
+  return copy;
 }
 
 void TerrainPass::recordLiftUpload(VkCommandBuffer cmd) {
   // Buffers retired long enough ago that no frame in flight still reads them.
   ++retireFrame_;
+  freeRetired(false);
   std::erase_if(retired_, [&](const Retired& r) {
     if (r.at > retireFrame_) return false;
     vmaDestroyBuffer(gpu_->allocator, r.buffer, r.memory);

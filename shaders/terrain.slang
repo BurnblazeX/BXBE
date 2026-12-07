@@ -59,6 +59,12 @@ struct Params {
 
 // The art: 24 x 24 layers, sRGB (read linear), rows top-down as the PNGs have them.
 [[vk::binding(3, 0)]] Texture2DArray<float4> art;
+// The same art with its mips (render/image_array.h), trilinear and anisotropic,
+// repeating: far off, where a texel is under a pixel, the art read a texel a
+// pixel shimmers (artFiltered).
+[[vk::binding(26, 0)]] Sampler2DArray<float4> artFar;
+// Tier B's PBR (pbr.slang): each art layer's _n at 2 x layer, its _s after (render/textures.h).
+[[vk::binding(28, 0)]] Texture2DArray<float4> artMaps;
 
 static const float kPi = 3.14159265;
 static const float kAOMin = 0.45;            // the most enclosed corner
@@ -75,6 +81,7 @@ static const float kAmbientDiffuse = 0.95;   // of three's ambient, what reaches
 #include "smokecommon.slang"
 #define FIELD_LAMP_CARDS
 #define FIELD_LAMP_SMOKE
+#define FIELD_LAMP_PBR
 #include "fieldlamp.slang"
 #include "skycommon.slang"
 
@@ -192,6 +199,66 @@ static const uint kSkipBoxLight = 4;      // the box light's reads
 static const uint kSkipArt = 8;           // the texture read
 static const uint kSkipLampCards = 16;    // the cards' tests against the lights only (lampCards)
 static const uint kSkipEdges = 32;        // the sun's shadow edges sharpened (lightread.slang sharpenSun)
+static const uint kSkipFarArt = 4096;     // the art's far filtering (artFiltered)
+static const uint kSkipPbr = 8192;        // PBR's maps and highlights (pbr.slang)
+
+// Tier B's PBR on (light.z's bit 4, the `pbr` module) and not skipped; its debug view (light.z / 8: 1 the normals, 2 the specular, 3 what it adds).
+bool pbrOn() { return kFieldSun && (uint(params.light.z) & 4u) != 0 && (uint(params.debug.x) & kSkipPbr) == 0; }
+uint pbrView() { return (uint(params.light.z) >> 3) & 3u; }
+// A debug view's colour (tone mapped mid grey near 0.3).
+float3 pbrViewColour(Pbr p, float3 spec) {
+  const uint v = pbrView();
+  if (v == 1u) return (p.n * 0.5 + 0.5) * 0.3;
+  if (v == 2u) return float3(dot(p.f0, float3(0.2126, 0.7152, 0.0722)), pbrAlpha(p), p.metal ? 1.0 : 0.0) * 0.3;
+  return spec;
+}
+
+// --- The art far off (WebBXB gpu/terrain.js terrainAlbedoTSL) ---
+// The texel's own colour while a texel covers a pixel or more, so the art
+// stays crisp up close; past that, where it would shimmer, the art mipmapped
+// and anisotropic, blended in from 0.75 to 1.5 texels a pixel. Only the
+// colour: the light stays the texel's (Tier B: texelread.slang multiplies
+// the cached texel by artFarRatio's ratio). gAbDx, gAbDy: ab's screen
+// derivatives, taken where every lane runs (artFarAt); gArtFar: the forward
+// draws, not the texel cache's shade pass, which shades the texel's own.
+static bool gArtFar = false;
+static float2 gAbDx = float2(0.0, 0.0), gAbDy = float2(0.0, 0.0);
+
+// The art's uv for the face's ab as artPixel lays its texels out, and the same
+// map's linear part for a derivative.
+float2 artUv(float2 ab, uint d) {
+  switch (d) {
+    case 0: return float2(1.0 - ab.y, 1.0 - ab.x);
+    case 1: return float2(ab.y, 1.0 - ab.x);
+    case 2: return ab;
+    case 3: case 4: return float2(ab.x, 1.0 - ab.y);
+    default: return float2(1.0 - ab.x, 1.0 - ab.y);
+  }
+}
+float2 artUvGrad(float2 g, uint d) {
+  switch (d) {
+    case 0: return float2(-g.y, -g.x);
+    case 1: return float2(g.y, -g.x);
+    case 2: return g;
+    case 3: case 4: return float2(g.x, -g.y);
+    default: return -g;
+  }
+}
+
+float3 artFiltered(float3 own, float2 ab, uint look, float2 gx, float2 gy) {
+  const float texels = max(length(gx), length(gy)) * kTexels;  // texels a pixel, the longer way
+  const float k = smoothstep(0.75, 1.5, texels);
+  if (k <= 0.0) return own;
+  const uint d = (look >> 12) & 7u;
+  const float3 uvw = float3(artUv(clamp(ab, 0.0, 1.0), d), float(look & 0xFFFu));
+  return lerp(own, artFar.SampleGrad(uvw, artUvGrad(gx, d), artUvGrad(gy, d)).rgb, k);
+}
+
+void artFarAt(float2 ab) {
+  gAbDx = ddx(ab);
+  gAbDy = ddy(ab);
+  gArtFar = true;
+}
 
 float4 shade(VertexOut in) {
   const uint skip = uint(params.debug.x);
@@ -199,15 +266,29 @@ float4 shade(VertexOut in) {
   if ((in.look & 0x8000u) != 0u) {
     const int2 tx = int2(floor(clamp(in.ab, 0.0, 0.99999) * kTexels));
     const uint dd = (in.look >> 12) & 7u;
-    const float4 a = art.Load(int4(artPixel(tx, dd), int(in.look & 0xFFFu), 0));
+    float4 a = art.Load(int4(artPixel(tx, dd), int(in.look & 0xFFFu), 0));
+    if (gArtFar && (skip & kSkipFarArt) == 0) a.rgb = artFiltered(a.rgb, in.ab, in.look, gAbDx, gAbDy);
     const float form = dd == 2u ? 1.0 : (dd == 3u ? 0.6 : 0.8);
     const float3 roomLight = float3(asfloat(roomMeter[4]), asfloat(roomMeter[5]), asfloat(roomMeter[6]));
     return float4(a.rgb * roomLight * form / kPi, a.a);
   }
   const float3 n = normalize(float3(snorm8(in.packed), snorm8(in.packed >> 8), snorm8(in.packed >> 16)));
   const int2 texel = int2(floor(clamp(in.ab, 0.0, 0.99999) * kTexels));
-  const float4 albedo = (skip & kSkipArt) != 0 ? float4(0.8, 0.8, 0.8, 1.0)
-                                                 : art.Load(int4(artPixel(texel, (in.look >> 12) & 7u), int(in.look & 0xFFFu), 0));
+  const uint face = (in.look >> 12) & 7u;
+  const int2 pixel = artPixel(texel, face);
+  float4 albedo = (skip & kSkipArt) != 0 ? float4(0.8, 0.8, 0.8, 1.0) : art.Load(int4(pixel, int(in.look & 0xFFFu), 0));
+  if (gArtFar && (skip & (kSkipArt | kSkipFarArt)) == 0) albedo.rgb = artFiltered(albedo.rgb, in.ab, in.look, gAbDx, gAbDy);
+  // PBR (pbr.slang): the texel's maps; the diffuse takes its share.
+  Pbr pb = pbrOff(n);
+  if (pbrOn()) {
+    const int layer = 2 * int(in.look & 0xFFFu);
+    float3 T, B;
+    pbrBoxFrame(face, n, T, B);
+    const float3 c = texelCentre(in.world, n);
+    pb = pbrAt(n, T, B, artMaps.Load(int4(pixel, layer, 0)), artMaps.Load(int4(pixel, layer + 1, 0)), albedo.rgb,
+               normalize(sky.camera.xyz - c));
+    albedo.rgb *= pb.kd;
+  }
   // The Grid square this texel's centre is in, its corners' openness, and the blend there.
   const float2 q = (float2(texel) + 0.5) / kTexels * float(kGridCells);
   // Per component: a vector of spec constants would be an invalid OpConstantComposite.
@@ -226,12 +307,20 @@ float4 shade(VertexOut in) {
   lit.lamp = float3(0.0, 0.0, 0.0);
   if ((uint(params.light.z) & 1u) != 0 && (skip & kSkipBoxLight) == 0) lit = boxLitAt(texelCentre(in.world, n), n, (skip & kSkipTint) == 0, (skip & kSkipEdges) == 0);
   if (kFieldSun && !gDeferSun && clouds.head.y > 0.5) lit.sky *= smokeSky(texelCentre(in.world, n), n);  // uncached Tier B: the smoke over it
-  float3 ambient = skyIrradiance(n) * (ao * kAmbientDiffuse * lerp(params.light.y, 1.0, lit.sky));
+  float3 ambient = skyIrradiance(pb.n) * (ao * pb.ao * kAmbientDiffuse * lerp(params.light.y, 1.0, lit.sky));
   // GI's bounce for a texel the cache has no slot for (misc.w its gain, 0 with no GI): the entries round it, read.
   float3 gE;
   float gAO;
   if (kFieldSun && !gDeferSun && params.misc.w > 0.0 && giBounceAt(texelCentre(in.world, n), n, gE, gAO)) {
-    ambient += gE * (ao * kAmbientDiffuse * params.misc.w);
+    ambient += gE * (ao * pb.ao * kAmbientDiffuse * params.misc.w);
+  }
+  // PBR's specular: the reflection's ambient part (the uncached draw's all; the texel cache's blend has its own) and the highlights.
+  float3 spec = float3(0.0, 0.0, 0.0);
+  if (pb.on && !gDeferSun) {
+    const float3 r = pbrReflect(pb, n);
+    float3 env = skyIrradiance(r) * lerp(params.light.y, 1.0, lit.sky);
+    if (kFieldSun && params.misc.w > 0.0 && giBounceAt(texelCentre(in.world, n), n, gE, gAO)) env += gE * params.misc.w;
+    spec = pb.F * env * (ao / kPi);
   }
   float3 sun = skyLight(params.sun.w) * lit.sun * max(dot(n, params.sun.xyz), 0.0);
   if (kFieldSun) {
@@ -241,7 +330,13 @@ float4 shade(VertexOut in) {
       const float3 at = texelCentre(in.world, n);
       float3 v = gDeferSun ? float3(1.0, 1.0, 1.0) : fieldSun(at, n, params.sun.xyz) * smokeSun(at, params.sun.xyz);  // deferred: texelsun.slang marches it
       if (any(v > 0.0) && cards[0].x > 0.5 && (skip & kSkipSpriteShadow) == 0) v *= sunCards(at, asfloat(fieldTiles[9]), asfloat(fieldTiles[11]) * asfloat(fieldTiles[3]));
-      sun = v * skyLight(params.sun.w * nl);
+      // PBR: the bumped normal's N.L, and the highlight (the texel cache's apart, unshadowed: the blend shadows it).
+      sun = v * skyLight(params.sun.w * (pb.on ? max(dot(pb.n, params.sun.xyz), 0.0) : nl));
+      if (pb.on) {
+        const float3 hl = skyLight(params.sun.w) * pbrSpec(pb, params.sun.xyz);
+        if (gDeferSun) gSunSpec = hl * contact;
+        else spec += hl * v;
+      }
     }
   }
   if (any(lit.lamp > 0.0) && cards[0].x > 0.5 && (skip & (kSkipSpriteShadow | kSkipLampCards)) == 0) {
@@ -255,21 +350,27 @@ float4 shade(VertexOut in) {
       gLampPart = albedo.rgb * ao * contact / kPi;
       gLampCards = lampCards;
     } else {
+      gLampPbr = pb;
       lit.lamp = fieldLampsAt(texelCentre(in.world, n), n, lampCards);
+      spec += gLampSpec * ao;
+      gLampPbr = pbrOff(n);
     }
   }
   if (gDeferSun && kFieldSun) {
     // The texel cache: the sun's shadow and the sky's occlusion come after (texelsun.slang).
     gSunPart = albedo.rgb * sun * contact / kPi;
-    gSkyPart = albedo.rgb * (ao * kAmbientDiffuse) * contact / kPi;
+    gSkyPart = albedo.rgb * (ao * pb.ao * kAmbientDiffuse) * contact / kPi;
+    gPbr = pb;
     sun = float3(0.0, 0.0, 0.0);
     ambient = float3(0.0, 0.0, 0.0);
   }
-  return float4(albedo.rgb * (ambient + sun + lit.lamp * ao) * contact / kPi, albedo.a);
+  if (pb.on && pbrView() != 0u && !gDeferSun) return float4(pbrViewColour(pb, spec * contact), albedo.a);
+  return float4(albedo.rgb * (ambient + sun + lit.lamp * ao) * contact / kPi + spec * contact, albedo.a);
 }
 
 [shader("fragment")]
 float4 fsMain(VertexOut in) : SV_Target {
+  artFarAt(in.ab);
   const float4 c = shade(in);
   if (c.a < 0.5) discard;
   return float4(skyAerial(c.rgb * outsideShade(in.world, params.debug.yzw, params.light.w), in.world), 1.0);
@@ -311,12 +412,26 @@ uint2 terrainKey(VertexOut in, out float3 c) {
   return texelKey(c, faceCode(n));
 }
 
+// The art's far filtering at this pixel, on its texel's cached colour
+// (texelread.slang): the filtered colour over the texel's own (artFiltered),
+// 1 up close. The +kFarEps keeps a near-black texel from blowing its light up.
+static const float kFarEps = 0.02;
+uint artFarRatio(VertexOut in) {
+  const float2 gx = ddx(in.ab), gy = ddy(in.ab);
+  if ((uint(params.debug.x) & (kSkipArt | kSkipFarArt)) != 0) return rgbBits(float3(1.0, 1.0, 1.0));
+  const int2 texel = int2(floor(clamp(in.ab, 0.0, 0.99999) * kTexels));
+  const float3 own = art.Load(int4(artPixel(texel, (in.look >> 12) & 7u), int(in.look & 0xFFFu), 0)).rgb;
+  const float3 far = artFiltered(own, in.ab, in.look, gx, gy);
+  return rgbBits((far + kFarEps) / (own + kFarEps));
+}
+
 // The key pass: this pixel's texel.
 [shader("fragment")]
 KeyOut fsKey(VertexOut in) {
   float3 c;
   KeyOut o;
   o.key = terrainKey(in, c);
+  o.far = artFarRatio(in);
   return o;
 }
 
@@ -326,6 +441,7 @@ KeyOut fsKeyCut(VertexOut in) {
   float3 c;
   KeyOut o;
   o.key = terrainKey(in, c);
+  o.far = artFarRatio(in);
   const int2 texel = int2(floor(clamp(in.ab, 0.0, 0.99999) * kTexels));
   if (art.Load(int4(artPixel(texel, (in.look >> 12) & 7u), int(in.look & 0xFFFu), 0)).a < 0.5) discard;
   return o;
@@ -349,17 +465,20 @@ void fsShade(VertexOut in) {
   float3 at, as;
   skyAerialParts(c, at, as);  // the view's parts: the read puts them on the texel's light
   texelStore(slot, base, gSunPart, gSkyPart, gLampPart, gLampCards, texelCentre(c, n), n, faceCode(n), at * outside, as);
+  texelStoreSurface(slot, gPbr, gSunSpec);
 }
 
 // Opaque art: no discard, so the GPU can drop hidden fragments early (a
 // phone's tile GPU stops doing that for a whole pipeline that discards).
 [shader("fragment")]
 float4 fsOpaque(VertexOut in) : SV_Target {
+  artFarAt(in.ab);
   return float4(skyAerial(shade(in).rgb * outsideShade(in.world, params.debug.yzw, params.light.w), in.world), 1.0);
 }
 
 [shader("fragment")]
 float4 fsBlend(VertexOut in) : SV_Target {
+  artFarAt(in.ab);
   const float4 c = shade(in);
   return float4(skyAerial(c.rgb * outsideShade(in.world, params.debug.yzw, params.light.w), in.world), c.a);
 }

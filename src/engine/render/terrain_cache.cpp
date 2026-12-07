@@ -15,6 +15,9 @@ namespace bxbe {
 namespace {
 
 constexpr VkFormat kKeyFormat = VK_FORMAT_R32G32_UINT;
+// The key pass's second target: per pixel, the art's far filtering on its
+// texel's colour (R11G11B10 in a word: terrain.slang artFarRatio; texelread.slang).
+constexpr VkFormat kFarFormat = VK_FORMAT_R32_UINT;
 
 // texeltable.slang's (insert and evict).
 struct InsertPush {
@@ -38,22 +41,26 @@ constexpr VkDeviceSize kGiCards = 8;   // the sprites' cards' light after the sl
 // lights' shadows (fieldlamp.slang), 4 of the sky (texelsun.slang skyMain),
 // the glass's tint, 2 of the lights' part (texellamp.slang), the sky through
 // the smoke (texelsun.slang blendMain), the texel's light (what GI's rays
-// read), 2 of the view's parts, one spare (texelcache.slang)
-constexpr VkDeviceSize kSlotBytes = 96;
+// read), 2 of the view's parts, GI's bounce eased, then 4 more of the lights'
+// shadows (lanes 4-7: 32 bits a lane, its colour through glass), 4 of PBR's
+// surface (pbr.slang) (texelcache.slang)
+constexpr VkDeviceSize kSlotBytes = 128;
 constexpr uint32_t kKeepFrames = 30;     // a slot unseen this long is emptied (its rays forgotten)
 // A sun this far from last frame's is a jump (a time set, a zone): every texel's rays fired again.
 const double kSunJumpCos = std::cos(3.0 * 3.14159265358979 / 180);
 // The sun store's epoch moves on when the sun turns this far (radians; the sun map's redraw too).
 const double kSunStoreCos = std::cos(0.001);
 
-VkRenderPass makeRenderPass(VkDevice dev, std::span<const VkAttachmentDescription> a, bool colour, bool depth,
+// colours: the first attachments (at most 2), then the depth's.
+VkRenderPass makeRenderPass(VkDevice dev, std::span<const VkAttachmentDescription> a, uint32_t colours, bool depth,
                             std::span<const VkSubpassDependency> deps) {
-  const VkAttachmentReference colourRef{0, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL};
-  const VkAttachmentReference depthRef{colour ? 1u : 0u, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL};
+  const VkAttachmentReference colourRefs[2] = {{0, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL},
+                                               {1, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL}};
+  const VkAttachmentReference depthRef{colours, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL};
   VkSubpassDescription sub{};
   sub.pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS;
-  sub.colorAttachmentCount = colour ? 1 : 0;
-  sub.pColorAttachments = colour ? &colourRef : nullptr;
+  sub.colorAttachmentCount = colours;
+  sub.pColorAttachments = colours ? colourRefs : nullptr;
   sub.pDepthStencilAttachment = depth ? &depthRef : nullptr;
   VkRenderPassCreateInfo rp{VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO};
   rp.attachmentCount = static_cast<uint32_t>(a.size());
@@ -68,11 +75,11 @@ VkRenderPass makeRenderPass(VkDevice dev, std::span<const VkAttachmentDescriptio
 
 }  // namespace
 
-// The key pass (keys and depth), the shade pass (no targets), the main pass
+// The key pass (keys, the art's far filtering, depth), the shade pass (no targets), the main pass
 // loading the key pass's depth; the insert kernel's layout.
 bool TerrainPass::createCachePass() {
   VkDevice dev = gpu_->device;
-  VkAttachmentDescription a[2] = {};
+  VkAttachmentDescription a[3] = {};
   for (VkAttachmentDescription& d : a) {
     d.samples = VK_SAMPLE_COUNT_1_BIT;
     d.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
@@ -83,23 +90,27 @@ bool TerrainPass::createCachePass() {
   }
   a[0].format = kKeyFormat;
   a[0].finalLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
-  a[1].format = depthFormat_;
-  a[1].finalLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
+  a[1].format = kFarFormat;
+  a[1].loadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;  // read only where a key was written
+  a[1].finalLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+  a[2].format = depthFormat_;
+  a[2].finalLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
   VkSubpassDependency deps[2] = {};
-  deps[0].srcSubpass = VK_SUBPASS_EXTERNAL;  // last frame's insert read the keys, its passes the depth
-  deps[0].srcStageMask = VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT;
+  deps[0].srcSubpass = VK_SUBPASS_EXTERNAL;  // last frame's insert read the keys, its read the far filtering, its passes the depth
+  deps[0].srcStageMask = VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT |
+                         VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT;
   deps[0].dstStageMask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT;
   deps[0].srcAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
   deps[0].dstAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT |
                           VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
-  deps[1].dstSubpass = VK_SUBPASS_EXTERNAL;  // the insert reads the keys
+  deps[1].dstSubpass = VK_SUBPASS_EXTERNAL;  // the insert reads the keys, the main pass's read the far filtering
   deps[1].srcStageMask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
-  deps[1].dstStageMask = VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT;
+  deps[1].dstStageMask = VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT;
   deps[1].srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
   deps[1].dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
-  keyRenderPass_ = makeRenderPass(dev, a, true, true, deps);
+  keyRenderPass_ = makeRenderPass(dev, a, 2, true, deps);
   // The shade pass: the key pass's depth, tested (not written) so hidden faces stop early.
-  VkAttachmentDescription sd = a[1];
+  VkAttachmentDescription sd = a[2];
   sd.loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
   sd.initialLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
   VkSubpassDependency sdep{};
@@ -108,7 +119,7 @@ bool TerrainPass::createCachePass() {
   sdep.dstStageMask = VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT;
   sdep.srcAccessMask = VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
   sdep.dstAccessMask = VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT;
-  shadeRenderPass_ = makeRenderPass(dev, {&sd, 1}, false, true, {&sdep, 1});
+  shadeRenderPass_ = makeRenderPass(dev, {&sd, 1}, 0, true, {&sdep, 1});
   // The main pass, its depth the key pass's.
   VkAttachmentDescription m[2] = {};
   for (VkAttachmentDescription& d : m) {
@@ -130,7 +141,7 @@ bool TerrainPass::createCachePass() {
   md.dstStageMask = VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT;
   md.srcAccessMask = VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
   md.dstAccessMask = VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
-  loadRenderPass_ = makeRenderPass(dev, m, true, true, {&md, 1});
+  loadRenderPass_ = makeRenderPass(dev, m, 1, true, {&md, 1});
   // The insert kernel: the keys, the table, the pixels' slots.
   const VkDescriptorSetLayoutBinding b[3] = {
       {0, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
@@ -152,8 +163,8 @@ bool TerrainPass::createCachePass() {
   // sky's (19, terrain_sky.cpp) for the sky's share; the lamp kernel's
   // lights (24), cards (25) and the sheets' distances (26: writeLampSet);
   // GI's surface cache (27, gicommon.slang); the sheets (28: GI's rays that hit a card, writeLampSet);
-  // the leaf quads (13: GI's leaf asks, writeLeaves).
-  VkDescriptorSetLayoutBinding sb[13] = {};
+  // the leaf quads (13: GI's leaf asks, writeLeaves); the sky's view (20: PBR's reflections that get out, texelgi.slang reflectMain).
+  VkDescriptorSetLayoutBinding sb[14] = {};
   for (uint32_t i = 0; i < 6; ++i) {
     sb[i] = {i < 4 ? i : 17 + i, i == 4 ? VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER : VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1,
              VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
@@ -165,7 +176,8 @@ bool TerrainPass::createCachePass() {
   sb[10] = {27, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
   sb[11] = {28, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
   sb[12] = {13, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
-  dsl.bindingCount = 13;
+  sb[13] = {20, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
+  dsl.bindingCount = 14;
   dsl.pBindings = sb;
   if (vkCreateDescriptorSetLayout(dev, &dsl, nullptr, &sunSetLayout_) != VK_SUCCESS) return false;
   const VkPushConstantRange sunPush{VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(SunPush)};
@@ -175,10 +187,13 @@ bool TerrainPass::createCachePass() {
   pl.pSetLayouts = sunLayouts;
   pl.pPushConstantRanges = &sunPush;
   if (vkCreatePipelineLayout(dev, &pl, nullptr, &sunLayout_) != VK_SUCCESS) return false;
-  const VkDescriptorPoolSize sizes[] = {{VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 3}, {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 11},
-                                        {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1}, {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1}};
+  constexpr uint32_t kAllCopies = 1 + kSetCopies;  // each set and its frames' copies
+  const VkDescriptorPoolSize sizes[] = {{VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 3 * kAllCopies},
+                                        {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 11 * kAllCopies},
+                                        {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 2 * kAllCopies},
+                                        {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1 * kAllCopies}};
   VkDescriptorPoolCreateInfo dp{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
-  dp.maxSets = 2;
+  dp.maxSets = 2 * kAllCopies;
   dp.poolSizeCount = 4;
   dp.pPoolSizes = sizes;
   if (vkCreateDescriptorPool(dev, &dp, nullptr, &insertPool_) != VK_SUCCESS) return false;
@@ -190,7 +205,8 @@ bool TerrainPass::createCachePass() {
     return false;
   }
   da.pSetLayouts = &sunSetLayout_;
-  return vkAllocateDescriptorSets(dev, &da, &sunSet_) == VK_SUCCESS;
+  return vkAllocateDescriptorSets(dev, &da, &sunSet_) == VK_SUCCESS && addSetCopies(insertPool_, insertSetLayout_, insertSet_, b, 3) &&
+         addSetCopies(insertPool_, sunSetLayout_, sunSet_, sb, 14);
 }
 
 bool TerrainPass::buildInsertPipeline(const ShaderLibrary& shaders, const PipelineCache& cache) {
@@ -221,7 +237,7 @@ bool TerrainPass::buildInsertPipeline(const ShaderLibrary& shaders, const Pipeli
                             std::pair{"texel.sun", &texelSunPipeline_},
                             std::pair{"texel.blend", &texelBlendPipeline_}, std::pair{"texel.sky", &texelSkyPipeline_},
                             std::pair{"texel.gipick", &giPickPipeline_}, std::pair{"texel.giargs", &giArgsPipeline_},
-                            std::pair{"texel.gileaf", &giLeafPipeline_},
+                            std::pair{"texel.gileaf", &giLeafPipeline_}, std::pair{"texel.reflect", &texelReflectPipeline_},
                             std::pair{"texel.gi", &giPipeline_}}) {
     cp.stage.module = shaders.module(name);
     cp.stage.pSpecializationInfo = scaleSpecialization();
@@ -261,6 +277,10 @@ bool TerrainPass::makeCacheTarget(VkExtent2D extent) {
   vi.format = kKeyFormat;
   vi.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
   if (vkCreateImageView(dev, &vi, nullptr, &keyImage_.view) != VK_SUCCESS) return false;
+  ci.format = vi.format = kFarFormat;
+  if (vmaCreateImage(gpu_->allocator, &ci, &ai, &farImage_.image, &farImage_.memory, nullptr) != VK_SUCCESS) return false;
+  vi.image = farImage_.image;
+  if (vkCreateImageView(dev, &vi, nullptr, &farImage_.view) != VK_SUCCESS) return false;
   // A slot for every pixel, a power of two. At small sizes a lot of projected
   // texels are smaller than a pixel, so half a slot per pixel can overflow.
   const uint64_t pixelCount = uint64_t{extent.width} * extent.height;
@@ -336,6 +356,12 @@ bool TerrainPass::makeCacheTarget(VkExtent2D extent) {
     else w[i].pBufferInfo = infos[i];
   }
   vkUpdateDescriptorSets(dev, 8, w, 0, nullptr);
+  // The draws' 27: the far filtering, for the read.
+  const VkDescriptorImageInfo farInfo{VK_NULL_HANDLE, farImage_.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+  VkWriteDescriptorSet fw{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
+  fw.dstSet = drawSet_, fw.dstBinding = 27, fw.descriptorCount = 1;
+  fw.descriptorType = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, fw.pImageInfo = &farInfo;
+  vkUpdateDescriptorSets(dev, 1, &fw, 0, nullptr);
   // GI's cache: the kernels' 27, and the draws' 25 (read: a texel the cache has no slot for takes its bounce).
   const VkDescriptorBufferInfo giInfo{gi_, 0, VK_WHOLE_SIZE};
   VkWriteDescriptorSet gw[2] = {};
@@ -360,14 +386,14 @@ bool TerrainPass::makeKeyFramebuffer() {
   if (shadeFramebuffer_) vkDestroyFramebuffer(gpu_->device, shadeFramebuffer_, nullptr);
   shadeFramebuffer_ = VK_NULL_HANDLE;
   keyFramebuffer_ = VK_NULL_HANDLE;
-  if (!depthView_ || !keyImage_.view || cacheExtent_.width != sceneExtent_.width ||
+  if (!depthView_ || !keyImage_.view || !farImage_.view || cacheExtent_.width != sceneExtent_.width ||
       cacheExtent_.height != sceneExtent_.height) {
     return true;  // not for this picture yet
   }
-  const VkImageView views[2] = {keyImage_.view, depthView_};
+  const VkImageView views[3] = {keyImage_.view, farImage_.view, depthView_};
   VkFramebufferCreateInfo fb{VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO};
   fb.renderPass = keyRenderPass_;
-  fb.attachmentCount = 2;
+  fb.attachmentCount = 3;
   fb.pAttachments = views;
   fb.width = cacheExtent_.width;
   fb.height = cacheExtent_.height;
@@ -389,6 +415,9 @@ void TerrainPass::freeCacheTarget() {
   if (keyImage_.view) vkDestroyImageView(dev, keyImage_.view, nullptr);
   if (keyImage_.image) vmaDestroyImage(gpu_->allocator, keyImage_.image, keyImage_.memory);
   keyImage_ = CacheImage{};
+  if (farImage_.view) vkDestroyImageView(dev, farImage_.view, nullptr);
+  if (farImage_.image) vmaDestroyImage(gpu_->allocator, farImage_.image, farImage_.memory);
+  farImage_ = CacheImage{};
   if (table_) vmaDestroyBuffer(gpu_->allocator, table_, tableMemory_);
   if (pixelSlots_) vmaDestroyBuffer(gpu_->allocator, pixelSlots_, pixelSlotMemory_);
   if (list_) vmaDestroyBuffer(gpu_->allocator, list_, listMemory_);
@@ -416,7 +445,7 @@ void TerrainPass::destroyCache() {
   if (insertPipeline_) vkDestroyPipeline(dev, insertPipeline_, nullptr);
   for (VkPipeline* p : {&evictPipeline_, &argsPipeline_, &texelPickPipeline_, &workArgsPipeline_, &texelSunPipeline_,
                         &texelBlendPipeline_, &texelSkyPipeline_, &texelLampPipeline_, &giPickPipeline_, &giArgsPipeline_,
-                        &giPipeline_, &giLeafPipeline_}) {
+                        &giPipeline_, &giLeafPipeline_, &texelReflectPipeline_}) {
     if (*p) vkDestroyPipeline(dev, *p, nullptr);
     *p = VK_NULL_HANDLE;
   }
@@ -455,7 +484,7 @@ void TerrainPass::updateCacheTarget() {
 void TerrainPass::recordCache(VkCommandBuffer cmd, VkExtent2D extent, const void* push, uint32_t pushSize,
                               VkShaderStageFlags pushStages) {
   const VkDeviceSize zero = 0;
-  const VkDescriptorSet sets[2] = {drawSet_, smokeSet_};
+  const VkDescriptorSet sets[2] = {bound(drawSet_), bound(smokeSet_)};
   const VkViewport viewport{0, 0, static_cast<float>(extent.width), static_cast<float>(extent.height), 0, 1};
   const VkRect2D scissor{{0, 0}, extent};
   auto drawFaces = [&](VkPipeline terrain, VkPipeline cut, VkPipeline model) {
@@ -485,13 +514,13 @@ void TerrainPass::recordCache(VkCommandBuffer cmd, VkExtent2D extent, const void
   // Timestamps a step (texelcache prints the last ones read; beginSteps): profiling.
   vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, stepQueries_, 0);
   // 1. The keys and depth.
-  VkClearValue clears[2]{};
-  clears[1].depthStencil = {0.0f, 0};  // reversed Z
+  VkClearValue clears[3]{};
+  clears[2].depthStencil = {0.0f, 0};  // reversed Z
   VkRenderPassBeginInfo rb{VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO};
   rb.renderPass = keyRenderPass_;
   rb.framebuffer = keyFramebuffer_;
   rb.renderArea = {{0, 0}, extent};
-  rb.clearValueCount = 2;
+  rb.clearValueCount = 3;
   rb.pClearValues = clears;
   vkCmdBeginRenderPass(cmd, &rb, VK_SUBPASS_CONTENTS_INLINE);
   if ((skip_ & 512u) == 0) drawFaces(keyPipeline_, keyCutPipeline_, keyModelPipeline_);  // terrain_skip 512: no keys
@@ -539,8 +568,9 @@ void TerrainPass::recordCache(VkCommandBuffer cmd, VkExtent2D extent, const void
                        VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_VERTEX_SHADER_BIT |
                            VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
                        0, 1, &mb, 0, nullptr, 0, nullptr);
-  const InsertPush ip{extent.width, extent.height, slots_ - 1, cacheFrame_, kKeepFrames, sunJumped ? 1u : 0u, {8 * slots_, 0}};
-  vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, insertLayout_, 0, 1, &insertSet_, 0, nullptr);
+  const InsertPush ip{extent.width, extent.height, slots_ - 1, cacheFrame_, kKeepFrames, sunJumped ? 1u : 0u, {8 * slots_, 24 * slots_}};
+  const VkDescriptorSet insertSet = bound(insertSet_);
+  vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, insertLayout_, 0, 1, &insertSet, 0, nullptr);
   vkCmdPushConstants(cmd, insertLayout_, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof ip, &ip);
   vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, evictPipeline_);
   vkCmdDispatch(cmd, (slots_ + 255) / 256, 1, 1);
@@ -626,10 +656,12 @@ void TerrainPass::recordCache(VkCommandBuffer cmd, VkExtent2D extent, const void
     sp.giStrength = static_cast<float>(frame_.giStrength);
     sp.giFloor = static_cast<float>(frame_.giFloor);
     sp.giPad = 0;
+    const bool pbr = frame_.pbr && (skip_ & 8192u) == 0;  // terrain_skip 8192: PBR's maps and highlights
     sp.flags = (frame_.skyOcclusion ? 1u : 0u) | (fieldChanges_ != skyChanges_ ? 2u : 0u) |
-               (frame_.skyView == 1 ? 4u : frame_.skyView == 2 ? 8u : frame_.skyView == 3 ? 16u : 0u);
+               (frame_.skyView == 1 ? 4u : frame_.skyView == 2 ? 8u : frame_.skyView == 3 ? 16u : 0u) |
+               (pbr ? 32u | (static_cast<uint32_t>(std::clamp(frame_.pbrView, 0, 3)) << 6) : 0u);
     skyChanges_ = fieldChanges_;
-    const VkDescriptorSet sunSets[2] = {sunSet_, smokeSet_};
+    const VkDescriptorSet sunSets[2] = {bound(sunSet_), bound(smokeSet_)};
     vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, sunLayout_, 0, 2, sunSets, 0, nullptr);
     vkCmdPushConstants(cmd, sunLayout_, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof sp, &sp);
     vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, argsPipeline_);
@@ -669,6 +701,14 @@ void TerrainPass::recordCache(VkCommandBuffer cmd, VkExtent2D extent, const void
                          nullptr, 0, nullptr);
     vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, texelBlendPipeline_);
     vkCmdDispatchIndirect(cmd, list_, 16);
+    // PBR's reflection rays (texelgi.slang reflectMain): after the blend wrote
+    // the texels' light, which they read where they hit; terrain_skip 16384: none.
+    if (pbr && texelReflectPipeline_ && (skip_ & 16384u) == 0) {
+      vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &mb, 0,
+                           nullptr, 0, nullptr);
+      vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, texelReflectPipeline_);
+      vkCmdDispatchIndirect(cmd, list_, 16);
+    }
     readers = VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT;
     vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, stepQueries_, 8);
     giRan_ = gi;

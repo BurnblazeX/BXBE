@@ -352,15 +352,16 @@ int run(const Args& args, const Store& store) {
     return store.dir() / "levels";
   }();
   Host host{cvars, console, renderer, devui, store, g_programDir, assetsDir, levelsDir, windowed};
+  host.hidden = args.hidden;
   host.targetSize = [] { return std::pair<uint32_t, uint32_t>{0, 0}; };  // until there's a picture
   Game game(host);
 
   Cvar& renderScale = cvars.addFloat("render_scale", kTouch ? 0.5 : 1.0, 0.25, 1.0,
                                      "the scene's resolution, a fraction of the screen's a side (0.5: a texel 2 x 2 pixels)");
   renderScale.onChange([&](Cvar& c) { renderer.setRenderScale(c.getFloat()); });
-  Cvar& terrainSkip = cvars.addInt("terrain_skip", 0, 0, 4095,
+  Cvar& terrainSkip = cvars.addInt("terrain_skip", 0, 0, 32767,
                                    "profiling: leave out parts of the terrain's shading (1 sprite shadows, 2 glass tint, "
-                                   "4 box light, 8 textures, 16 the cards against lights only, 32 shadow edge smoothing, 64 the leaves' faces (none drawn), 128 the leaves' noise and cut-outs, 256 the trees' wood; add them), then read gpuprofile",
+                                   "4 box light, 8 textures, 16 the cards against lights only, 32 shadow edge smoothing, 64 the leaves' faces (none drawn), 128 the leaves' noise and cut-outs, 256 the trees' wood, 512/1024/2048 the texel cache's key, insert and shade passes, 4096 the art's far filtering, 8192 PBR's maps and highlights, 16384 its reflection rays; add them), then read gpuprofile",
                                    CvarSession);
   terrainSkip.onChange([&](Cvar& c) { renderer.setTerrainSkip(static_cast<uint32_t>(c.getInt())); });
   Cvar& fieldView = cvars.addEnum("field_view", "off", {"off", "voxels", "overlay", "bricks", "steps"},
@@ -409,12 +410,16 @@ int run(const Args& args, const Store& store) {
                                   "Tier B's sun: cone (WebBXB's), rays (9, a 3 x 3 grid over the sun's disc and the texel, all a tick), hard (one ray)");
   Cvar& sunSize = cvars.addFloat("sun_size", 0.12, 0.0, 0.5,
                                  "Tier B's sun: its angular diameter in radians, how fast the penumbra widens (a style knob)");
+  Cvar& glassSunSize = cvars.addFloat("glass_sun_size", 0.03, 0.0, 0.5,
+                                      "Tier B's sun through glass: the disc (radians, at most sun_size) its colour is "
+                                      "taken over; smaller keeps a stained window's panes apart further from it");
   auto sunChanged = [&](Cvar&) {
     const std::string& v = sunShadow.getString();
-    renderer.setSun(v == "cone" ? SunShadow::Cone : v == "hard" ? SunShadow::Hard : SunShadow::Rays, sunSize.getFloat());
+    renderer.setSun(v == "cone" ? SunShadow::Cone : v == "hard" ? SunShadow::Hard : SunShadow::Rays, sunSize.getFloat(), glassSunSize.getFloat());
   };
   sunShadow.onChange(sunChanged);
   sunSize.onChange(sunChanged);
+  glassSunSize.onChange(sunChanged);
   Cvar& sunMap = cvars.addEnum("sun_map", "8", {"off", "hard", "4", "6", "8"},
                                "Tier B's far sun shadow, past the field (a depth map from the sun, WebBXB's): off (the "
                                "march goes all the way), hard (one tap), or softened over a grid this wide at most");
@@ -453,6 +458,16 @@ int run(const Args& args, const Store& store) {
   giSlices.onChange(giChanged);
   giView.onChange(giChanged);
   giChanged(giView);
+  Cvar& pbrView = cvars.addEnum("pbr_view", "off", {"off", "normals", "specular", "reflect"},
+                                "debug view (Tier B's PBR): the bumped normals as colour, the specular (F0 red, roughness "
+                                "green, metal blue), or the highlights and reflections alone",
+                                CvarSession);
+  auto pbrViewChanged = [&](Cvar& c) {
+    const std::string& v = c.getString();
+    renderer.setPbrView(v == "normals" ? 1 : v == "specular" ? 2 : v == "reflect" ? 3 : 0);
+  };
+  pbrView.onChange(pbrViewChanged);
+  pbrViewChanged(pbrView);
   fieldView.onChange([&](Cvar& c) {
     const std::string& v = c.getString();
     renderer.setFieldView(v == "voxels"    ? FieldView::Voxels

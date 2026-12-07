@@ -59,6 +59,26 @@ TEST_CASE("windowed walks visit only the chunks a box overlaps") {
   CHECK(n == 60);
 }
 
+TEST_CASE("a window's chunks copy whole, the palette once, and the copy can be edited apart") {
+  ChunkWorld w(kWorldShape);
+  const Block grass = block("grass"), slab = block("marble", "slab");
+  for (int x = -30; x < 30; ++x) w.set(x, 0, x, x % 2 ? grass : slab);
+  ChunkWorld copy(kWorldShape);
+  REQUIRE(copy.copyChunks(w, 0, 11, 0, 11));
+  CHECK(copy.size() == 12);
+  CHECK(copy.stats().chunks == 1);
+  for (int x = 0; x < 12; ++x) {
+    REQUIRE(copy.get(x, 0, x));
+    CHECK(*copy.get(x, 0, x) == (x % 2 ? grass : slab));
+  }
+  CHECK_FALSE(copy.has(12, 0, 12));
+  CHECK(copy.set(1, 1, 1, slab));  // its own types: the source untouched
+  CHECK_FALSE(w.has(1, 1, 1));
+  CHECK_FALSE(copy.copyChunks(w, 0, 11, 0, 11));  // only into an empty world
+  ChunkWorld other(ChunkShape{12, -8, 24});
+  CHECK_FALSE(other.copyChunks(w, 0, 11, 0, 11));  // another shape
+}
+
 TEST_CASE("layers are a byte a cell, made on first write, and keep their chunk") {
   ChunkWorld w(kWorldShape);
   CHECK(w.layer(Layer::Water, 3, 0, 3) == 0);

@@ -11,6 +11,8 @@ struct Params {  // the draws' (terrain.slang): misc.y the picture's width, z wh
 [[vk::push_constant]] ConstantBuffer<Params> params;
 [[vk::binding(16, 0)]] StructuredBuffer<uint> texelTable;
 [[vk::binding(17, 0)]] StructuredBuffer<uint> pixelSlot;
+// The key pass's per pixel: the art's far filtering on its texel's colour (terrain.slang artFarRatio).
+[[vk::binding(27, 0)]] Texture2D<uint> artFar;
 
 // Halves by integer bit work (f32tof16 would need the 16-bit shader features
 // the base path doesn't enable): truncated, no denormals; for colours.
@@ -49,7 +51,8 @@ float4 fsMain(VertexOut in) : SV_Target {
   const uint w0 = texelTable[d], w1 = texelTable[d + 1u], w2 = texelTable[d + 2u];
   const float3 base = float3(halfValue(w0 & 0xFFFFu), halfValue(w0 >> 16), halfValue(w1 & 0xFFFFu));
   const float3 sun = float3(halfValue(w1 >> 16), halfValue(w2 & 0xFFFFu), halfValue(w2 >> 16));
-  // The view's parts on the texel's light (texelcache.slang).
+  // The art far off, then the view's parts on the texel's light (texelcache.slang).
+  const float3 far = rgbValue(artFar.Load(int3(int2(in.position.xy), 0)));
   const uint v = uint(params.misc.z) / 4u * 21u + slot * 2u;
-  return float4(rgbValue(texelTable[v]) * (base + sun * asfloat(texelTable[d + 3u])) + rgbValue(texelTable[v + 1u]), 1.0);
+  return float4(rgbValue(texelTable[v]) * (far * (base + sun * asfloat(texelTable[d + 3u]))) + rgbValue(texelTable[v + 1u]), 1.0);
 }

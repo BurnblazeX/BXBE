@@ -199,6 +199,57 @@ std::optional<Model> parseBBModel(std::string_view text, const std::string& name
     m.rgba.assign(4, 255);
   }
 
+  // LabPBR's companions (render/textures.h): the texture named <albedo>_n /
+  // _s in the model, else the file beside the albedo's; the albedo's size, or left out.
+  if (albedo) {
+    const JsonValue* an = albedo->get("name");
+    std::string albedoBase = an && an->isString() ? an->asString() : "";
+    if (albedoBase.size() > 4 && albedoBase.ends_with(".png")) albedoBase.resize(albedoBase.size() - 4);
+    const JsonValue* rel = albedo->get("relative_path");
+    const std::string relPath = rel && rel->isString() ? rel->asString() : "";
+    for (const char* suffix : {"_n", "_s"}) {
+      std::vector<uint8_t>& to = suffix[1] == 'n' ? m.normals : m.specular;
+      int w = 0, h = 0;
+      bool read = false;
+      for (size_t i = 0; texs && i < texs->asArray().size() && !read; ++i) {
+        const JsonValue& t = texs->asArray()[i];
+        const JsonValue* n = t.get("name");
+        std::string base = n && n->isString() ? n->asString() : "";
+        if (base.size() > 4 && base.ends_with(".png")) base.resize(base.size() - 4);
+        if (albedoBase.empty() || base != albedoBase + suffix) continue;
+        if (const JsonValue* r = t.get("relative_path"); r && r->isString() && !r->asString().empty()) {
+          read = readPng((dir / std::filesystem::path(std::u8string(reinterpret_cast<const char8_t*>(r->asString().data()),
+                                                                    r->asString().size())))
+                             .lexically_normal(),
+                         &to, &w, &h);
+        }
+        if (!read) {
+          if (const JsonValue* src = t.get("source"); src && src->isString()) {
+            const std::string& sv = src->asString();
+            const size_t comma = sv.find(',');
+            if (comma != std::string::npos && sv.compare(0, 5, "data:") == 0) {
+              const std::vector<uint8_t> png = base64(std::string_view(sv).substr(comma + 1));
+              read = decodePng(png.data(), png.size(), &to, &w, &h);
+            }
+          }
+        }
+      }
+      if (!read && !relPath.empty()) {
+        std::filesystem::path file = (dir / std::filesystem::path(std::u8string(
+                                                reinterpret_cast<const char8_t*>(relPath.data()), relPath.size())))
+                                         .lexically_normal();
+        file.replace_filename(file.stem().u8string() + std::u8string(suffix, suffix + 2) + u8".png");
+        std::error_code ec;
+        if (std::filesystem::is_regular_file(file, ec)) read = readPng(file, &to, &w, &h);
+      }
+      if (read && (w != m.width || h != m.height)) {
+        warn(std::format("its {} map is {} x {}, not its texture's {} x {}: left out", suffix, w, h, m.width, m.height));
+        read = false;
+      }
+      if (!read) to.clear();
+    }
+  }
+
   // UV units to pixels. Taller than its uv space by a whole number of frames: animated.
   const JsonValue* res = json.get("resolution");
   const double uvw = num(albedo ? albedo->get("uv_width") : nullptr, num(res ? res->get("width") : nullptr, m.width));
@@ -373,24 +424,47 @@ std::optional<Model> parseBBModel(std::string_view text, const std::string& name
   if (!bakes.empty()) {
     if (m.frames > 1) warn("faces turned or stretched on an animated texture show its first frame");
     const int w = shelfW, h = shelfY + shelfH;
-    std::vector<uint8_t> grown(static_cast<size_t>(w) * h * 4, 0);
-    for (int y = 0; y < m.height; ++y) {
-      std::copy_n(&m.rgba[static_cast<size_t>(y) * m.width * 4], m.width * 4, &grown[static_cast<size_t>(y) * w * 4]);
-    }
-    for (const Bake& b : bakes) {
-      for (int j = 0; j < b.size[1]; ++j) {
-        for (int i = 0; i < b.size[0]; ++i) {
-          const double s = (i + 0.5) / b.size[0], t = (j + 0.5) / b.size[1];
-          const double ua = b.rot == 1 ? t : b.rot == 3 ? 1 - t : s;
-          const double vb = b.rot == 1 ? 1 - s : b.rot == 3 ? s : t;
-          const int x = std::clamp(static_cast<int>(std::floor(b.uv[0] + (b.uv[2] - b.uv[0]) * ua)), 0, m.width - 1);
-          const int y = std::clamp(static_cast<int>(std::floor(b.uv[1] + (b.uv[3] - b.uv[1]) * vb)), 0, ownHeight - 1);
-          std::copy_n(&grown[(static_cast<size_t>(y) * w + x) * 4], 4,
-                      &grown[(static_cast<size_t>(b.to[1] + j) * w + b.to[0] + i) * 4]);
+    // Each image grown and its baked faces resampled; a normal map's normals
+    // turned with them (its x along the pixels' columns, y up their rows: its
+    // vector in the texture's (u, v) is (x, -y); in the bake's, its parts
+    // along the baked columns' way and against its rows').
+    const auto bakeInto = [&](std::vector<uint8_t>& image, bool normals) {
+      if (image.empty()) return;
+      std::vector<uint8_t> grown(static_cast<size_t>(w) * h * 4, 0);
+      if (normals) {
+        for (size_t i = 0; i < grown.size(); i += 4) grown[i] = grown[i + 1] = 128, grown[i + 2] = grown[i + 3] = 255;
+      }
+      for (int y = 0; y < m.height; ++y) {
+        std::copy_n(&image[static_cast<size_t>(y) * m.width * 4], m.width * 4, &grown[static_cast<size_t>(y) * w * 4]);
+      }
+      for (const Bake& b : bakes) {
+        const double su = b.uv[2] >= b.uv[0] ? 1 : -1, sv = b.uv[3] >= b.uv[1] ? 1 : -1;
+        // Where a step along the baked columns (i) and rows (j) goes in the texture's (u, v).
+        const double iu = b.rot == 1 ? 0 : b.rot == 3 ? 0 : su, iv = b.rot == 1 ? -sv : b.rot == 3 ? sv : 0;
+        const double ju = b.rot == 1 ? su : b.rot == 3 ? -su : 0, jv = b.rot == 1 ? 0 : b.rot == 3 ? 0 : sv;
+        for (int j = 0; j < b.size[1]; ++j) {
+          for (int i = 0; i < b.size[0]; ++i) {
+            const double s = (i + 0.5) / b.size[0], t = (j + 0.5) / b.size[1];
+            const double ua = b.rot == 1 ? t : b.rot == 3 ? 1 - t : s;
+            const double vb = b.rot == 1 ? 1 - s : b.rot == 3 ? s : t;
+            const int x = std::clamp(static_cast<int>(std::floor(b.uv[0] + (b.uv[2] - b.uv[0]) * ua)), 0, m.width - 1);
+            const int y = std::clamp(static_cast<int>(std::floor(b.uv[1] + (b.uv[3] - b.uv[1]) * vb)), 0, ownHeight - 1);
+            uint8_t* to = &grown[(static_cast<size_t>(b.to[1] + j) * w + b.to[0] + i) * 4];
+            std::copy_n(&grown[(static_cast<size_t>(y) * w + x) * 4], 4, to);
+            if (normals) {
+              const double nu = to[0] / 127.5 - 1, nv = -(1 - to[1] / 127.5);  // (x, -y)
+              const double xi = nu * iu + nv * iv, yj = -(nu * ju + nv * jv);
+              to[0] = static_cast<uint8_t>(std::clamp(std::lround((xi * 0.5 + 0.5) * 255), 0L, 255L));
+              to[1] = static_cast<uint8_t>(std::clamp(std::lround((0.5 - yj * 0.5) * 255), 0L, 255L));
+            }
+          }
         }
       }
-    }
-    m.rgba = std::move(grown);
+      image = std::move(grown);
+    };
+    bakeInto(m.normals, true);
+    bakeInto(m.specular, false);
+    bakeInto(m.rgba, false);
     m.width = w;
     m.height = h;
   }
@@ -444,6 +518,13 @@ void ModelLibrary::load(const std::filesystem::path& dir) {
     if (!readPng(file, &m.rgba, &m.width, &m.height)) {
       errors_.push_back(std::format("{}: no bark ({})", m.name, utf8(file)));
       continue;
+    }
+    for (const char* suffix : {"_n", "_s"}) {  // its companions, as a block's
+      std::vector<uint8_t>& to = suffix[1] == 'n' ? m.normals : m.specular;
+      int w = 0, h = 0;
+      std::error_code mec;
+      const std::filesystem::path map = file.parent_path() / (s.bark + suffix + ".png");
+      if (!std::filesystem::is_regular_file(map, mec) || !readPng(map, &to, &w, &h) || w != m.width || h != m.height) to.clear();
     }
     m.frameHeight = m.height;
     trees_.insert_or_assign(m.name, std::move(m));

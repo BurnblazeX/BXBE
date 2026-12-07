@@ -94,6 +94,9 @@ struct Model {
   std::vector<std::string> warnings;
   // The texture, sRGB, rows top-down: every frame, then any baked faces.
   std::vector<uint8_t> rgba;
+  // Its LabPBR normal map and specular (render/textures.h), the same size and
+  // layout (linear); empty where it has none: flat, a rough dielectric.
+  std::vector<uint8_t> normals, specular;
   int width = 0, height = 0;
   int frames = 1, frameHeight = 0;  // an animated texture's frames, stacked down it
   double frameSeconds = 0;          // how long each shows

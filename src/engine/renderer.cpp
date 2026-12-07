@@ -114,6 +114,16 @@ class FieldSunModule : public Module {
   ModuleNeeds needs() const override { return {{"field"}, Tier::B, {}}; }
 };
 
+class PbrModule : public Module {
+ public:
+  std::string_view name() const override { return "pbr"; }
+  std::string_view help() const override {
+    return "Tier B's PBR (WebBXB's LabPBR): the art's normal maps, GGX highlights, metals and reflections through the field";
+  }
+  std::string_view fallback() const override { return "flat faces in the unlit art, no highlights"; }
+  ModuleNeeds needs() const override { return {{"fieldsun"}, Tier::B, {}}; }
+};
+
 struct PushConstants {
   float time;
   uint32_t width;
@@ -158,6 +168,7 @@ Renderer::Renderer(ModuleRegistry& modules, RecordFn uiPass)
   modules_.add(std::make_unique<FieldSunModule>());
   modules_.add(std::make_unique<TexelCacheModule>());
   modules_.add(std::make_unique<GIModule>());
+  modules_.add(std::make_unique<PbrModule>());
   modules_.add(std::make_unique<ToneMapModule>());
   modules_.add(std::make_unique<AutoExposureModule>());
 
@@ -555,6 +566,8 @@ void Renderer::setScene(const World* world, const TerrainFrame& frame) {
   f.voxelAO = modules_.active("voxelao");
   f.gi = modules_.active("gi");
   f.giStrength = giStrength_, f.giFloor = giFloor_, f.giSlices = giSlices_, f.giView = giView_;
+  f.pbr = modules_.active("pbr");
+  f.pbrView = pbrView_;
   terrain_.setFrame(f);
   field_.setWorld(world);
   field_.setFrame(f.viewProjection, f.focus);
@@ -563,6 +576,7 @@ void Renderer::setScene(const World* world, const TerrainFrame& frame) {
 void Renderer::update(bool watchShaders) {
   if (!gpu_) return;
   terrain_.setTexelCache(modules_.active("texelcache"));
+  terrain_.setNoBoxLight(modules_.active("fieldsun"));
   {
     HITCH_SCOPE("terrain: update");
     terrain_.update();

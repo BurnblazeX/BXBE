@@ -20,7 +20,8 @@
 // fieldBricks (after the solid ones), the penumbra's widest (voxels), where
 // the glass's images start in fieldBricks (after the band's; a material's
 // six faces of kTexelCount² linear RGB8 texels), whether any glass is in the field, where the
-// albedo pool starts in fieldBricks (fieldAlbedo). Coordinates are the field's local voxels;
+// albedo pool starts in fieldBricks (fieldAlbedo), the glass's tint's disc
+// (tan of half glass_sun_size: fieldSunRay). Coordinates are the field's local voxels;
 // the including shader declares fieldTiles and fieldBricks
 // (StructuredBuffer<uint>) before including this. After the tiles, each tile
 // column's top (local tile y, -1 empty: int), x fastest; then each group's of
@@ -161,6 +162,8 @@ float4 fieldPaneEntered(uint word, int3 v, float3 o, float3 d, float t, int axis
 
 // What a march let through, as one number: the leaves' times the glass's mean.
 float fieldPassOf(FieldHit h) { return h.pass * dot(h.tint, float3(1.0, 1.0, 1.0) / 3.0); }
+// And in colour: the leaves' times the glass's tint.
+float3 fieldThroughOf(FieldHit h) { return h.pass * h.tint; }
 
 // Leaves the box lo..hi (voxels, inclusive): t, v and axis to the first voxel past it.
 void fieldLeave(float3 o, float3 d, float3 inv, int3 lo, int3 hi, inout float t, inout int3 v, inout int axis) {
@@ -651,9 +654,11 @@ float2 fieldSunJitter(uint i) { return (float2(float(i % 3u), float(i / 3u)) - 1
 // Its near part (fieldSunNear): the far part is the texel's, once (fieldSunFar).
 // tint: the glass's on it, the pane's image blurred over the ray's ninth of
 // the disc's square (gPaneBlur), so the nine tile it: one soft projection of
-// the pane, not nine sharp copies a little apart (jagged patches).
-float fieldSunRay(float3 p, float3 n, float3 L, uint i, out float3 tint) {
-  const float R = asfloat(fieldTiles[9]);
+// the pane, not nine sharp copies a little apart (jagged patches). glass:
+// over the glass's disc (glass_sun_size, header word 15) instead of the sun's,
+// for the cone's tint: a narrower blur keeps a stained window's panes apart.
+float fieldSunRay(float3 p, float3 n, float3 L, uint i, out float3 tint, bool glass = false) {
+  const float R = asfloat(fieldTiles[glass ? 15 : 9]);
   const float2 q = fieldSunJitter(i);
   const float3 u = normalize(cross(L, abs(L.y) < 0.99 ? float3(0.0, 1.0, 0.0) : float3(1.0, 0.0, 0.0)));
   const float3 w = cross(L, u);

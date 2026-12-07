@@ -15,6 +15,11 @@ namespace {
 
 size_t layerBytes() { return static_cast<size_t>(kTextureTexels) * kTextureTexels * 4; }
 
+// A layer of one texel repeated.
+void appendLayer(std::vector<uint8_t>& to, const uint8_t (&texel)[4]) {
+  for (size_t i = 0; i < layerBytes(); i += 4) to.insert(to.end(), texel, texel + 4);
+}
+
 std::string utf8(const std::filesystem::path& p) {
   const std::u8string s = p.u8string();
   return std::string(s.begin(), s.end());
@@ -77,14 +82,31 @@ uint16_t TerrainArt::layerFor(MaterialId id, int d) const {
 TerrainArt loadTerrainArt(const std::filesystem::path& dir) {
   TerrainArt art;
   art.rgba.assign(layerBytes(), 255);  // layer 0: white
+  appendLayer(art.normals, kFlatNormal);
+  appendLayer(art.specular, kRoughSpecular);
+  const auto finish = [&] {  // the shaded art: rgba where no _a came over it
+    if (art.shaded.size() < art.rgba.size()) art.shaded.insert(art.shaded.end(), art.rgba.begin() + art.shaded.size(), art.rgba.end());
+  };
   std::error_code ec;
-  if (!std::filesystem::is_directory(dir, ec)) return art;
-  // By material, its files by face: "" the sides, "_top", "_bottom". Sorted,
-  // so the layers come out the same every time.
+  if (!std::filesystem::is_directory(dir, ec)) {
+    finish();
+    return art;
+  }
+  // By material, its files by face: "" the sides, "_top", "_bottom"; and each
+  // face's companions by map ('n', 's', 'a'). Sorted, so the layers come out
+  // the same every time.
   std::map<std::string, std::map<std::string, std::filesystem::path>> found;
+  std::map<std::string, std::map<std::string, std::map<char, std::filesystem::path>>> maps;
   for (const auto& e : std::filesystem::directory_iterator(dir, ec)) {
     if (!e.is_regular_file() || e.path().extension() != ".png") continue;
     std::string stem = utf8(e.path().stem());
+    char map = 0;
+    for (const char* suffix : {"_n", "_s", "_a"}) {
+      if (stem.size() > 2 && stem.ends_with(suffix)) {
+        map = suffix[1];
+        stem.resize(stem.size() - 2);
+      }
+    }
     std::string face;
     for (const char* suffix : {"_top", "_bottom"}) {
       if (stem.size() > std::strlen(suffix) && stem.ends_with(suffix)) {
@@ -92,9 +114,13 @@ TerrainArt loadTerrainArt(const std::filesystem::path& dir) {
         stem.resize(stem.size() - face.size());
       }
     }
-    // Other suffixes (_a, _n, _s, slope planes) aren't read yet.
+    // Other suffixes (slope planes, _e) aren't read yet.
     if (stem.find('_') != std::string::npos) continue;
-    found[stem][face] = e.path();
+    if (map) {
+      maps[stem][face][map] = e.path();
+    } else {
+      found[stem][face] = e.path();
+    }
   }
   // A file's texels, or empty (with the problem noted) when it can't be used.
   auto texels = [&](const std::filesystem::path& file) -> std::vector<uint8_t> {
@@ -123,12 +149,42 @@ TerrainArt loadTerrainArt(const std::filesystem::path& dir) {
     }
     found.erase(missing);
   }
-  // A face's layer, or 0 (the missing texture) when its file can't be used.
-  auto layerOf = [&](const std::filesystem::path& file, Look* look) -> uint16_t {
+  // A face's layer, or 0 (the missing texture) when its file can't be used;
+  // its companions into the same layer of theirs.
+  auto layerOf = [&](const std::string& name, const std::string& face, const std::filesystem::path& file,
+                     Look* look) -> uint16_t {
     const std::vector<uint8_t> px = texels(file);
     if (px.empty()) return 0;
     *look = std::max(*look, classifyAlpha(px.data(), px.size() / 4));
+    const size_t at = art.rgba.size();
     art.rgba.insert(art.rgba.end(), px.begin(), px.end());
+    appendLayer(art.normals, kFlatNormal);
+    appendLayer(art.specular, kRoughSpecular);
+    const auto own = maps.find(name);
+    const std::map<char, std::filesystem::path>* files = nullptr;
+    if (own != maps.end()) {
+      if (const auto f = own->second.find(face); f != own->second.end()) files = &f->second;
+    }
+    std::vector<uint8_t> shaded;
+    if (files) {
+      for (const auto& [map, path] : *files) {
+        std::vector<uint8_t> m = texels(path);
+        if (m.empty()) continue;
+        ++art.pbrFiles;
+        if (map == 'n') std::copy(m.begin(), m.end(), art.normals.begin() + at);
+        if (map == 's') std::copy(m.begin(), m.end(), art.specular.begin() + at);
+        if (map == 'a') shaded = std::move(m);
+      }
+    }
+    // The shaded art: _a's texels, but a metal's (its albedo is its F0) and the main art's alpha.
+    finish();
+    if (!shaded.empty()) {
+      for (size_t i = 0; i < px.size(); i += 4) {
+        if (art.specular[at + i + 1] >= 230) std::copy_n(&px[i], 4, &shaded[i]);
+        shaded[i + 3] = px[i + 3];
+      }
+      std::copy(shaded.begin(), shaded.end(), art.shaded.begin() + at);
+    }
     return static_cast<uint16_t>(art.layers++);
   };
   for (const auto& [name, faces] : found) {
@@ -136,16 +192,26 @@ TerrainArt loadTerrainArt(const std::filesystem::path& dir) {
     Look look = Look::Opaque;
     const auto side = faces.find("");
     if (side == faces.end()) art.problems.push_back(std::format("{}_top/_bottom without {}.png", name, name));
-    m.side = m.top = m.bottom = side != faces.end() ? layerOf(side->second, &look) : 0;
+    m.side = m.top = m.bottom = side != faces.end() ? layerOf(name, "", side->second, &look) : 0;
     for (const auto& [face, file] : faces) {
       if (face.empty()) continue;
-      (face == "_top" ? m.top : m.bottom) = layerOf(file, &look);
+      (face == "_top" ? m.top : m.bottom) = layerOf(name, face, file, &look);
     }
     m.look = look;
     const MaterialId id = materialId(name);
     if (art.materials.size() <= id) art.materials.resize(id + 1);
     art.materials[id] = m;
   }
+  for (const auto& [name, faces] : maps) {
+    if (name == kMissingTexture) continue;
+    for (const auto& [face, files] : faces) {
+      const auto f = found.find(name);
+      if (f == found.end() || !f->second.contains(face)) {
+        art.problems.push_back(std::format("{}{}'s maps without {}{}.png", name, face, name, face));
+      }
+    }
+  }
+  finish();
   return art;
 }
 
