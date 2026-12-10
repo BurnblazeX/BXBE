@@ -9,11 +9,13 @@
 // it at the texel's centre as a model is lit, but for Tier C's box light: read
 // at the feet as a sprite's is (its bricks are only near surfaces: up in the
 // air there's none), the sun's N.L the face's own. Tier B: the field's sun
-// and lights at the texel. The rig isn't in the box light or the
-// field, so it doesn't shade itself (yet).
+// and lights at the texel, its own boxes' shadows (and the other casters')
+// on them and its boxes' cover of the sky (rigshadow.slang): an arm shades
+// the chest. Tier C's rig takes neither: its light is the feet's.
 
 #include "scale.slang"
 #include "lightread.slang"
+#include "cardshadow.slang"  // the casters: sprites' cards, rigs' boxes (bindings 4, 5, 23)
 
 struct Params {
   float4 row0, row1, row2, row3;  // the view-projection, by row
@@ -24,7 +26,12 @@ struct Params {
 };
 [[vk::push_constant]] ConstantBuffer<Params> params;
 
+// The faces, then from kRigLightAt each face's texels' light (Tier B: lightMain
+// writes it, a texel's at its centre; f4.w 1 when it's there, f5.w where the face's start;
+// f4.w 2: a light's cube, drawn unlit).
 [[vk::binding(30, 0)]] StructuredBuffer<float4> rigFaces;
+[[vk::binding(30, 0)]] RWStructuredBuffer<float4> rigFacesOut;  // the same, for lightMain to write (the vertex stage mayn't see it writable)
+static const uint kRigLightAt = 6u * 1024u;  // render/rigs.h kMaxRigFaces faces of six
 [[vk::binding(31, 0)]] Texture2DArray<float4> skins;
 // Tier B's field (render/field_pass.h), for the sun marched through it (kFieldSun).
 [[vk::binding(14, 0)]] StructuredBuffer<uint> fieldTiles;
@@ -32,8 +39,12 @@ struct Params {
 #include "fieldcommon.slang"
 #include "smokecommon.slang"
 #define FIELD_LAMP_SMOKE
+#define FIELD_LAMP_CARDS
 #include "fieldlamp.slang"
 #include "skycommon.slang"
+#include "texelkey.slang"
+#define GI_READ
+#include "gicommon.slang"
 
 static const float kPi = 3.14159265;
 static const float kAmbientDiffuse = 0.95;
@@ -59,27 +70,71 @@ VertexOut vsMain(uint vid : SV_VulkanVertexID) {
   return out;
 }
 
-[shader("fragment")]
-float4 fsMain(VertexOut in) : SV_Target {
-  const uint q = 6u * in.face;
-  const float4 f0 = rigFaces[q], f1 = rigFaces[q + 1u], f2 = rigFaces[q + 2u], f3 = rigFaces[q + 3u], f4 = rigFaces[q + 4u];
-  const float3 feet = rigFaces[q + 5u].xyz;
-  // The texel's centre on the face's own grid: its pixels along s and t.
-  const float2 size = max(float2(max(abs(f3.x), abs(f3.y)), max(abs(f3.z), abs(f3.w))), float2(1.0, 1.0));
-  const float2 st = (min(floor(saturate(in.st) * size), size - 1.0) + 0.5) / size;
-  const float2 pixel = float2(f1.w, f2.w) + f3.xy * st.x + f3.zw * st.y;
-  const float4 albedo = skins.Load(int4(int2(floor(pixel)), int(f0.w), 0));
-  if (albedo.a < 0.5) discard;
-  const float3 n = f4.xyz;
-  const float3 at = f0.xyz + f1.xyz * st.x + f2.xyz * st.y;
+// Tier B: what a face's texel sees round it (the sprite's spriteSky and
+// giBounceAround, per texel, over its own hemisphere): kRigSkyRays fixed
+// cosine-weighted rays through the field (the same every frame: no shimmer).
+// V the share that gets out to the sky (out of the field, or 32 m and above
+// the tops); bounce pi times the mean light the rest bring back from GI's
+// entries where they hit (giHitEntry). The rig isn't in the field, so a room
+// shuts its sky as it does the walls'.
+static const uint kRigSkyRays = 12;
+float rigSkyAt(float3 at, float3 n, out float3 bounce) {
+  bounce = float3(0.0, 0.0, 0.0);
+  const float3 o = fieldLocal(at + n * 0.01);
+  const int3 tiles = fieldTileCount();
+  const int F = kFieldVoxels;
+  const float3 D = float3(tiles * F);
+  if (any(o < 0.0) || any(o >= D)) return 1.0;  // out of the field: open
+  const int steps = (tiles.x + tiles.y + tiles.z) * F;
+  const float reach = 32.0 / asfloat(fieldTiles[3]);
+  const uint tops = kFieldHeader + uint(tiles.x * tiles.y * tiles.z * fieldStride());
+  const float3 t = normalize(cross(abs(n.y) < 0.99 ? float3(0.0, 1.0, 0.0) : float3(1.0, 0.0, 0.0), n));
+  const float3 b = cross(n, t);
+  const bool gi = giGain() > 0.0;
+  float seen = 0.0;
+  for (uint i = 0u; i < kRigSkyRays; ++i) {
+    const float u = (float(i) + 0.5) / float(kRigSkyRays);
+    const float r = sqrt(u), phi = float(i) * 2.3999632;
+    const float3 d = t * (r * cos(phi)) + b * (r * sin(phi)) + n * sqrt(1.0 - u);
+    const FieldHit h = fieldMarch(o, d, reach, steps, tiles, 0.0);
+    if (h.hit) {
+      float3 L;
+      if (gi && giHitEntry(o, d, h, L)) bounce += L;
+      continue;
+    }
+    float exit = 1.0e30;
+    [unroll] for (int a = 0; a < 3; ++a) {
+      if (d[a] != 0.0) exit = min(exit, ((d[a] > 0.0 ? D[a] : 0.0) - o[a]) / d[a]);
+    }
+    const int3 v = int3(floor(o + d * reach));
+    const int3 tile = v / F;
+    if (exit <= reach || any(v < 0) || any(v >= tiles * F) || tile.y > int(fieldTiles[tops + uint(tile.z * tiles.x + tile.x)]))
+      seen += fieldPassOf(h);
+  }
+  bounce *= kPi / float(kRigSkyRays) * giGain();
+  return seen / float(kRigSkyRays);
+}
 
+// The light at a face's texel centre at (n its normal, feet the rig's): the
+// ambient, the sun and the lights, before the albedo / pi.
+float3 rigLight(float3 at, float3 n, float3 feet) {
   BoxLit lit;
   lit.sun = float3(1.0, 1.0, 1.0);
   lit.sky = 1.0;
   lit.lamp = float3(0.0, 0.0, 0.0);
-  if ((uint(params.light.z) & 1u) != 0 && (uint(params.debug.x) & 4u) == 0) lit = boxLitAt(feet + float3(0.0, 0.01, 0.0), float3(0.0, 1.0, 0.0));
+  if ((uint(params.light.z) & 1u) != 0 && (uint(params.debug.x) & 4u) == 0) {
+    lit = boxLitAt(feet + float3(0.0, 0.01, 0.0), float3(0.0, 1.0, 0.0));
+    // The sun half a metre toward it: at the feet the cells hold the rig's own shadow (rigshadow.slang).
+    const float2 toSun = length(params.sun.xz) > 1e-3 ? normalize(params.sun.xz) : float2(1.0, 0.0);
+    lit.sun = boxLitAt(feet + float3(toSun.x * 0.5, 0.01, toSun.y * 0.5), float3(0.0, 1.0, 0.0)).sun;
+  }
   if (kFieldSun && clouds.head.y > 0.5) lit.sky *= smokeSky(at, n);  // Tier B: the smoke over it
-  const float3 ambient = skyIrradiance(n) * (kAmbientDiffuse * lerp(params.light.y, 1.0, lit.sky));
+  // Tier B: off the face (its own box behind it), the casters' shadows and the boxes' cover of the sky.
+  const float3 off = at + n * 2e-3;
+  const float cover = kFieldSun && cards[0].z > 0.5 ? rigSkyOcclusion(at, n) : 1.0;
+  float3 bounce = float3(0.0, 0.0, 0.0);
+  if (kFieldSun) lit.sky *= rigSkyAt(at, n, bounce);  // Tier B: the field's sky and GI's bounce (Tier C: the box light's)
+  const float3 ambient = (skyIrradiance(n) * lerp(params.light.y, 1.0, lit.sky) + bounce) * (kAmbientDiffuse * cover);
   const float nl = max(dot(n, params.sun.xyz), 0.0);
   float3 sun = skyLight(params.sun.w) * lit.sun * nl;
   if (kFieldSun) {
@@ -87,7 +142,47 @@ float4 fsMain(VertexOut in) : SV_Target {
     sun = float3(0.0, 0.0, 0.0);
     if (nl > 0.0 && params.sun.w > 0.0 && params.sun.y > 0.0)
       sun = fieldSun(at, n, params.sun.xyz) * smokeSun(at, params.sun.xyz) * skyLight(params.sun.w * nl);
+    if (any(sun > 0.0) && anyCasters()) sun *= sunCards(off, asfloat(fieldTiles[9]), asfloat(fieldTiles[11]) * asfloat(fieldTiles[3]));
   }
-  if (kFieldSun && fieldLampList[0].x > 0.5 && (uint(params.debug.x) & 4u) == 0) lit.lamp = fieldLampsAt(at, n, false);
-  return float4(skyAerial(albedo.rgb * (ambient + sun + lit.lamp) / kPi, at), 1.0);
+  if (kFieldSun && fieldLampList[0].x > 0.5 && (uint(params.debug.x) & 4u) == 0) lit.lamp = fieldLampsAt(off, n, anyCasters());
+  return ambient + sun + lit.lamp;
+}
+
+float2 rigFaceSize(float4 f3) { return max(float2(max(abs(f3.x), abs(f3.y)), max(abs(f3.z), abs(f3.w))), float2(1.0, 1.0)); }
+
+// Tier B: each face's texels lit once a frame (a group a face), for the
+// fragments to read: a close rig's texel covers many pixels, and each lit it
+// again (its lights' cones, the sun's) when they share the texel's centre.
+[shader("compute")]
+[numthreads(64, 1, 1)]
+void lightMain(uint3 group : SV_GroupID, uint3 lid : SV_GroupThreadID) {
+  const uint q = 6u * group.x;
+  const float4 f0 = rigFacesOut[q], f1 = rigFacesOut[q + 1u], f2 = rigFacesOut[q + 2u], f3 = rigFacesOut[q + 3u], f4 = rigFacesOut[q + 4u],
+               f5 = rigFacesOut[q + 5u];
+  if (f4.w < 0.5 || f4.w > 1.5) return;  // not lit here, or a light's
+  const uint2 size = uint2(rigFaceSize(f3));
+  const uint at = kRigLightAt + uint(f5.w);
+  for (uint k = lid.x; k < size.x * size.y; k += 64u) {
+    const float2 st = (float2(float(k % size.x), float(k / size.x)) + 0.5) / float2(size);
+    rigFacesOut[at + k] = float4(rigLight(f0.xyz + f1.xyz * st.x + f2.xyz * st.y, f4.xyz, f5.xyz), 0.0);
+  }
+}
+
+[shader("fragment")]
+float4 fsMain(VertexOut in) : SV_Target {
+  const uint q = 6u * in.face;
+  const float4 f0 = rigFaces[q], f1 = rigFaces[q + 1u], f2 = rigFaces[q + 2u], f3 = rigFaces[q + 3u], f4 = rigFaces[q + 4u],
+               f5 = rigFaces[q + 5u];
+  // The texel's centre on the face's own grid: its pixels along s and t.
+  const float2 size = rigFaceSize(f3);
+  const float2 tx = min(floor(saturate(in.st) * size), size - 1.0);
+  const float2 st = (tx + 0.5) / size;
+  const float2 pixel = float2(f1.w, f2.w) + f3.xy * st.x + f3.zw * st.y;
+  const float4 albedo = skins.Load(int4(int2(floor(pixel)), int(f0.w), 0));
+  if (albedo.a < 0.5) discard;
+  if (f4.w > 1.5) return float4(albedo.rgb, 1.0);  // a light's cube: unlit (model.slang's)
+  const float3 at = f0.xyz + f1.xyz * st.x + f2.xyz * st.y;
+  const float3 light = f4.w > 0.5 ? rigFaces[kRigLightAt + uint(f5.w) + uint(tx.y) * uint(size.x) + uint(tx.x)].rgb
+                                  : rigLight(at, f4.xyz, f5.xyz);
+  return float4(skyAerial(albedo.rgb * light / kPi, at), 1.0);
 }

@@ -21,6 +21,7 @@ model.frag   model.slang        fsMain  fragment
 model.blend  model.slang        fsBlend fragment
 rig.vert     rig.slang          vsMain  vertex
 rig.frag     rig.slang          fsMain  fragment
+rig.light    rig.slang          lightMain compute
 boxlight.sky boxlight.slang  skyMain compute
 boxlight.sun boxlight.slang  sunMain compute
 boxlight.compose boxlight.slang composeMain compute
@@ -47,6 +48,8 @@ model.shade  model.slang     fsShade fragment
 terrain.key  terrain.slang   fsKey   fragment
 terrain.keycut terrain.slang fsKeyCut fragment
 terrain.shade terrain.slang  fsShade fragment
+terrain.shadeglass terrain.slang fsShadeGlass fragment
+terrain.keyglass terrain.slang fsKeyGlass fragment
 texel.insert texeltable.slang insertMain compute
 texel.evict  texeltable.slang evictMain  compute
 terrain.sunmap.vert terrain.slang vsSunMap vertex
@@ -58,6 +61,7 @@ texel.args   texelsun.slang  argsMain compute
 texel.pick   texelsun.slang  pickMain compute
 texel.work   texelsun.slang  workArgsMain compute
 texel.lamp   texellamp.slang lampMain compute
+texel.glasslamp texellamp.slang glassLampMain compute
 texel.sun    texelsun.slang  sunMain compute
 texel.blend  texelsun.slang  blendMain compute
 texel.sky    texelsun.slang  skyMain compute

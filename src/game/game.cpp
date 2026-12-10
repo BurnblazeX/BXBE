@@ -466,7 +466,10 @@ void Game::update(double frameSeconds) {
   ticks_.advance(frameSeconds * timeScale_.getFloat());
   player_.end(ticks_.alpha());
   lastDt_ = dt * timeScale_.getFloat();
-  if (player_.present) body_.update(player_.character, lastDt_, art_.rig());
+  if (player_.present) {
+    body_.setHolding(torches_.holding && art_.torch());
+    body_.update(player_.character, lastDt_, art_.rig());
+  }
   // Following, the pivot eases after the player as WebBXB's does; free cam, WASD flies it.
   rig_.close = {camClose_[0]->getFloat(), camClose_[1]->getFloat(), camClose_[2]->getFloat(), camClose_[3]->getFloat(),
                 camClose_[4]->getFloat()};
@@ -593,6 +596,7 @@ void Game::scene(double frameSeconds) {
   view.windStrength = world_.wind.strength;
   if (player_.present && !editor_.on()) view.focus = bob.walker.position + Vec3{0, 0.9, 0};
   // The quarter the sun looks from, as a camera turn: its shadow cards show that row.
+  std::optional<Vec3> heldFlame;  // the held torch's flame, when the rig holds one
   const int sunTurn = static_cast<int>(std::lround(std::atan2(view.sunDir.x, view.sunDir.z) / (std::numbers::pi / 2)));
   if (player_.present) {
     if (const SpriteAnim* anim = art_.anim(bob)) {
@@ -603,12 +607,19 @@ void Game::scene(double frameSeconds) {
       s.row = anim->rows >= 4 ? lpcRow(bob.facing, rig_.rotationStep) : 0;
       s.shadowRow = anim->rows >= 4 ? lpcRow(bob.facing, sunTurn) : 0;
       s.facing = anim->rows >= 4 ? bob.facing : -1;
-      s.hidden = art_.rig() != nullptr;  // the rig stands there; the card still casts its shadow (for now)
+      s.hidden = art_.rig() != nullptr;  // the rig stands there and casts with its boxes (render/rigs.h)
       view.sprites.push_back(s);
     }
     if (const Rig* rig = art_.rig()) {
       view.rigs.push_back(body_.draw(*rig));
       if (bodyTraceFrames_ > 0) traceBody(view.rigs.back());
+      // The torch in his right hand, its light at its flame.
+      if (torches_.holding && art_.torch()) {
+        if (const std::optional<RigDraw> t = body_.held(*rig, *art_.torch())) {
+          view.rigs.push_back(*t);
+          heldFlame = Body::heldLight(*t);
+        }
+      }
     }
   }
   // The interior round the player: found again when it moves a Grid column or the world changes.
@@ -626,8 +637,12 @@ void Game::scene(double frameSeconds) {
     HITCH_SCOPE("game: smoke");
     smoke_.update(bodies);
   }
-  torches_.lights.setCarried(player_.present && torches_.holding ? std::optional<Light>(torchHeld(bob.walker.position, bob.facing))
-                                                                 : std::nullopt);
+  std::optional<Light> carried;
+  if (player_.present && torches_.holding) {
+    carried = torchHeld(bob.walker.position, bob.facing);
+    if (heldFlame) carried->at = *heldFlame;  // the rig's torch: at its flame
+  }
+  torches_.lights.setCarried(carried);
   if (models_.zoneChanged()) models_.place();
   interactions_.update(player_.present && !editor_.on() && !player_.freeCam
                    ? std::optional<Vec3>(bob.walker.position + Vec3{0, kChestHeight, 0})

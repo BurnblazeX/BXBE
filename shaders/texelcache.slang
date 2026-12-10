@@ -18,12 +18,17 @@
 // The table: per slot its check (0 empty), the pixel that claimed it (the
 // lowest index, inverted: texeltable.slang), and its RGB float bits.
 [[vk::binding(16, 0)]] RWStructuredBuffer<uint> texelTable;  // keys, then data (below)
+// The same table four words at a time: the shade pass writes a slot's block's first 16 words
+// (texelslot.slang: data, surface, view's parts, lights' part, light, sky) as four stores, not 16.
+[[vk::binding(16, 0)]] RWStructuredBuffer<uint4> texelTable4;
 [[vk::binding(17, 0)]] RWStructuredBuffer<uint> pixelSlot;   // per pixel: its slot, or kNoSlot
 
 static const uint kNoSlot = 0xFFFFFFFFu;
 
 #include "texelkey.slang"
 #include "pbr.slang"
+#include "texelslot.slang"
+#define TEXEL_SLOTS (uint(params.misc.z) / 4u)
 
 
 
@@ -52,31 +57,31 @@ static const uint kNoSlot = 0xFFFFFFFFu;
 
 // The shade pass: whether this fragment is the one to shade its texel's slot
 // (this pixel claimed it, and it's the texel the key pass saw here).
-bool texelClaimed(float2 frag, uint width, uint2 key, out uint slot) {
-  const uint pixel = uint(frag.y) * width + uint(frag.x);
+bool texelClaimed(float2 frag, uint widthTag, uint2 key, out uint slot) {
+  const uint pixel = uint(frag.y) * (widthTag & 8191u) + uint(frag.x);
   slot = pixelSlot[pixel];
-  return slot != kNoSlot && texelTable[slot * 4u] == key.y && texelTable[slot * 4u + 1u] == ~pixel;
+  return slot != kNoSlot && texelTable[texelRemap(slot * 4u, TEXEL_SLOTS)] == key.y &&
+         texelTable[texelRemap(slot * 4u + 1u, TEXEL_SLOTS)] == texelClaim(pixel, widthTag >> 13);
 }
 
 // The slot's colour but for the field's sun and the sky, the sun's share and
 // the sky's; listed for texelsun.slang (the sun marched only where it
 // reaches: else its visibility is 0, never read as more).
+// The slot's block's first 16 words in four stores (texelslot.slang's order), the
+// texel listed. The sky's other three words are the sky pass's (kept as they were).
 void texelStore(uint slot, float3 base, float3 sun, float3 sky, float3 lamp, bool lampCards, float3 centre, float3 n, uint face,
-                float3 view, float3 aerial) {
-  const uint d = uint(params.misc.z) + slot * 4u;
+                float3 view, float3 aerial, Pbr p, float3 sunSpec) {
   const uint slots = uint(params.misc.z) / 4u;
-  texelTable[slots * 20u + slot] = rgbBits(base);  // till the blend (texelsun.slang): hits see at least this
-  texelTable[slots * 21u + slot * 2u] = rgbBits(view);
-  texelTable[slots * 21u + slot * 2u + 1u] = rgbBits(aerial);
-  texelTable[d] = halfBits(base.r) | (halfBits(base.g) << 16);
-  texelTable[d + 1u] = halfBits(base.b) | (halfBits(sun.r) << 16);
-  texelTable[d + 2u] = halfBits(sun.g) | (halfBits(sun.b) << 16);
-  texelTable[d + 3u] = asuint(0.0);
-  const uint s = uint(params.misc.z) * 3u + slot * 4u;
-  texelTable[s] = rgbBits(sky);
-  const uint l = uint(params.misc.z) / 4u * 17u + slot * 2u;
-  texelTable[l] = halfBits(lamp.r) | (halfBits(lamp.g) << 16);
-  texelTable[l + 1u] = halfBits(lamp.b) | (lampCards ? 0x10000u : 0u);
+  const uint q = (slots + slot * (kTexelBlock / 4u));  // the block in uint4s (4 x slots words = slots uint4s)
+  texelTable4[q] = uint4(halfBits(base.r) | (halfBits(base.g) << 16), halfBits(base.b) | (halfBits(sun.r) << 16),
+                         halfBits(sun.g) | (halfBits(sun.b) << 16), asuint(0.0));
+  texelTable4[q + 1u] = uint4(p.on ? pbrNormalBits(p.n) : 0u, pbrSurfaceBits(p), p.on ? rgbBits(sunSpec) : 0u, 0u);
+  texelTable4[q + 2u] = uint4(rgbBits(view), rgbBits(aerial), halfBits(lamp.r) | (halfBits(lamp.g) << 16),
+                              halfBits(lamp.b) | (lampCards ? 0x10000u : 0u));
+  // The light (till the blend, texelsun.slang: hits see at least this) and the sky's first word.
+  const uint w = 4u * q + 12u;
+  texelTable[w] = rgbBits(base);
+  texelTable[w + 1u] = rgbBits(sky);
   if (any(sun > 0.0)) face |= 0x80u;
   uint i;
   InterlockedAdd(texelList[0], 1u, i);
@@ -85,9 +90,10 @@ void texelStore(uint slot, float3 base, float3 sun, float3 sky, float3 lamp, boo
   texelList[e + 1u] = asuint(centre.x);
   texelList[e + 2u] = asuint(centre.y);
   texelList[e + 3u] = asuint(centre.z);
-  const int3 q = int3(round(clamp(n, -1.0, 1.0) * 127.0));
-  texelList[e + 4u] = uint(q.x & 255) | (uint(q.y & 255) << 8) | (uint(q.z & 255) << 16) | (face << 24);
+  const int3 qn = int3(round(clamp(n, -1.0, 1.0) * 127.0));
+  texelList[e + 4u] = uint(qn.x & 255) | (uint(qn.y & 255) << 8) | (uint(qn.z & 255) << 16) | (face << 24);
 }
+
 
 // Set by the shade pass: shade() leaves the field's march and the lights out and keeps the
 // sun's share here, and the sky's before its occlusion (the colour it
@@ -105,10 +111,10 @@ static Pbr gPbr = pbrOff(float3(0.0, 1.0, 0.0));
 static float3 gSunSpec = float3(0.0, 0.0, 0.0);
 void texelStoreSurface(uint slot, Pbr p, float3 sunSpec) {
   const uint at = uint(params.misc.z) / 4u * 28u + slot * 4u;
-  texelTable[at] = p.on ? pbrNormalBits(p.n) : 0u;
-  texelTable[at + 1u] = pbrSurfaceBits(p);
-  texelTable[at + 2u] = p.on ? rgbBits(sunSpec) : 0u;
-  texelTable[at + 3u] = 0u;
+  texelTable[texelRemap(at, TEXEL_SLOTS)] = p.on ? pbrNormalBits(p.n) : 0u;
+  texelTable[texelRemap(at + 1u, TEXEL_SLOTS)] = pbrSurfaceBits(p);
+  texelTable[texelRemap(at + 2u, TEXEL_SLOTS)] = p.on ? rgbBits(sunSpec) : 0u;
+  texelTable[texelRemap(at + 3u, TEXEL_SLOTS)] = 0u;
 }
 
 // The key pass's target.

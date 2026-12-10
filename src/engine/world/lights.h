@@ -17,8 +17,10 @@
 // A light can be CARRIED: the player's torch (T) goes where they go, held
 // out ahead of them the way they face and to their right hand (WebBXB held it
 // toward the camera whichever way Bob faced), clear of their own card, so
-// their shadow falls behind them. It moves once it's gone a texel (kMoveStep:
-// the sprites' shadows follow that), and the box light walks to it again only
+// their shadow falls behind them; a rig's held torch puts it at its flame. It
+// moves once it's gone a millimetre (kMoveStep: a held torch's hand casts its
+// shadow every frame, so a light left a texel behind its flame put the hand's
+// shadow out of step as he eased into the idle), and the box light walks to it again only
 // once it's gone a light cell (kWalkStep; walkRevision): a walk is the
 // expensive part (1.4 ms a frame on the test phone at a texel).
 //
@@ -71,7 +73,7 @@ Light torchOn(const World& world, const Cell& tile);
 // 0 north, 1 east, 2 south, 3 west). WebBXB's hold: 1.5 m up, 0.4 ahead, 0.3 to the side.
 inline constexpr double kHeldHeight = 1.5, kHeldForward = 0.4, kHeldSide = 0.3;
 Light torchHeld(const Vec3& feet, int facing);
-inline const double& kMoveStep = kModelTexelMetres;  // a texel: how far a carried light goes before it's moved
+inline constexpr double kMoveStep = 0.001;  // how far a carried light goes before it's moved
 inline constexpr double kWalkStep = 0.25;      // a light cell: before the box light walks to it again
 
 class Lights {

@@ -143,8 +143,20 @@ std::optional<Rig> parseRig(std::string_view text, const std::string& name, cons
   const JsonValue* res = json.get("resolution");
   const double uvw = num(tex.albedo ? tex.albedo->get("uv_width") : nullptr, num(res ? res->get("width") : nullptr, rig.width));
   const double uvh = num(tex.albedo ? tex.albedo->get("uv_height") : nullptr, num(res ? res->get("height") : nullptr, rig.height));
-  const double su = uvw > 0 ? rig.width / uvw : 1, sv = uvh > 0 ? rig.height / uvh : 1;
+  const double su = uvw > 0 ? rig.width / uvw : 1;
+  double sv = uvh > 0 ? rig.height / uvh : 1;
   rig.pixelsPerUnit = su;
+  // An animated texture (world/model.cpp's): frames of the uv's height stacked
+  // down it. The uv maps the first; RigDraw::frame picks one.
+  if (const double frameH = uvh * su, frames = frameH >= 1 ? rig.height / frameH : 0;
+      frames >= 2 && std::abs(frames - std::round(frames)) < 1e-6) {
+    rig.frames = static_cast<int>(std::lround(frames));
+    rig.frameHeight = static_cast<int>(std::lround(frameH));
+    const double fps = num(tex.albedo ? tex.albedo->get("fps") : nullptr, 7);
+    const double frameTime = num(tex.albedo ? tex.albedo->get("frame_time") : nullptr, 1);
+    rig.frameSeconds = fps > 0 ? std::max(frameTime, 1.0) / fps : 0.25;
+    sv = su;
+  }
   if (std::abs(su - sv) > 1e-3) {
     warn(std::format("its texture is {} x {} pixels a uv unit, not square (animated textures aren't read on a rig): "
                      "drawn at {} both ways", su, sv, su));
@@ -390,7 +402,8 @@ void applyAnimation(const Rig& rig, const RigAnimation& anim, double t, double w
   for (const RigTrack& track : anim.tracks) {
     if (track.bone < 0 || track.bone >= static_cast<int>(pose.size())) continue;
     BonePose& p = pose[track.bone];
-    if (const auto r = sampleKeys(track.keys[0], *at)) p.rotation += *r * weight;
+    // The keys turn as the groups do (rig.h): into the pose's handedness.
+    if (const auto r = sampleKeys(track.keys[0], *at)) p.rotation += Vec3{-r->x, -r->y, r->z} * weight;
     if (const auto q = sampleKeys(track.keys[1], *at)) p.position += *q * weight;
     if (const auto s = sampleKeys(track.keys[2], *at)) {
       p.scale = {p.scale.x * (1 + (s->x - 1) * weight), p.scale.y * (1 + (s->y - 1) * weight),

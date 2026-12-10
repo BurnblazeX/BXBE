@@ -22,7 +22,9 @@ GameArt::GameArt(const std::filesystem::path& assetsDir, Renderer& renderer, Cva
       spriteFps_(cvars.addFloat("sprite_fps", 8, 1, 30,
                                 "frames a second of sprite animations that animations.json (or the built-in idle's 2) doesn't set")),
       playerRig_(cvars.addString("player_rig", "character/CharacterBase",
-                                 "the player's rig: a .bbmodel under assets/objects, drawn in the sprite's place (empty: the sprite)")) {
+                                 "the player's rig: a .bbmodel under assets/objects, drawn in the sprite's place (empty: the sprite)")),
+      playerTorch_(cvars.addString("player_torch", "decor/torch_lit",
+                                   "the torch the player's rig holds in its right hand (T): a .bbmodel under assets/objects")) {
   loadTerrain();
   loadSprites();
   loadRig();
@@ -93,9 +95,11 @@ void GameArt::loadSprites() {
 std::string GameArt::rigFileStamp() const {
   if (rigName_.empty()) return {};
   std::error_code ec;
-  const std::filesystem::path file = objectsDir_ / (rigName_ + ".bbmodel");
-  const auto time = std::filesystem::last_write_time(file, ec);
-  return ec ? std::string{} : std::format("{}", time.time_since_epoch().count());
+  const auto stamp = [&](const std::string& name) {
+    const auto time = std::filesystem::last_write_time(objectsDir_ / (name + ".bbmodel"), ec);
+    return ec ? std::string{} : std::format("{}", time.time_since_epoch().count());
+  };
+  return stamp(rigName_) + "/" + stamp(torchName_);
 }
 
 void GameArt::loadRig() {
@@ -112,12 +116,23 @@ void GameArt::loadRig() {
                 rig_->animations.size());
     }
   }
+  torchName_ = playerTorch_.getString();
+  torch_.reset();
+  if (rig_ && !torchName_.empty()) {
+    std::string error;
+    torch_ = bxbe::loadRig(objectsDir_ / (torchName_ + ".bbmodel"), torchName_, &error);
+    if (!torch_) log::warn("torch {}: {}", torchName_, error);
+  }
   rigStamp_ = rigFileStamp();
-  renderer_.setRigSkins(rig_ ? std::vector<const Rig*>{&*rig_} : std::vector<const Rig*>{}, ++rigGeneration_);
+  std::vector<const Rig*> skins;
+  if (rig_) skins.push_back(&*rig_);
+  if (torch_) skins.push_back(&*torch_);
+  renderer_.setRigSkins(std::move(skins), ++rigGeneration_);
 }
 
 bool GameArt::rigChanged() const {
-  return playerRig_.getString() != rigName_ || (watching() && rigFileStamp() != rigStamp_);
+  return playerRig_.getString() != rigName_ || playerTorch_.getString() != torchName_ ||
+         (watching() && rigFileStamp() != rigStamp_);
 }
 
 bool GameArt::terrainChanged() const { return folderStamp(terrainDir_) != terrainStamp_; }

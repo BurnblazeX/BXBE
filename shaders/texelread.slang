@@ -4,6 +4,8 @@
 // translucent faces; a pixel with no texel (the sky) is left as it was.
 
 #include "scale.slang"
+#include "texelslot.slang"
+#define TEXEL_SLOTS (uint(params.misc.z) / 4u)
 
 struct Params {  // the draws' (terrain.slang): misc.y the picture's width, z where the slots' data start
   float4 row0, row1, row2, row3, sun, light, debug, misc;
@@ -45,14 +47,14 @@ VertexOut vsMain(uint id: SV_VulkanVertexID) {
 
 [shader("fragment")]
 float4 fsMain(VertexOut in) : SV_Target {
-  const uint slot = pixelSlot[uint(in.position.y) * uint(params.misc.y) + uint(in.position.x)];
+  const uint slot = pixelSlot[uint(in.position.y) * (uint(params.misc.y) & 8191u) + uint(in.position.x)];
   if (slot == 0xFFFFFFFFu) discard;
   const uint d = uint(params.misc.z) + slot * 4u;
-  const uint w0 = texelTable[d], w1 = texelTable[d + 1u], w2 = texelTable[d + 2u];
+  const uint w0 = texelTable[texelRemap(d, TEXEL_SLOTS)], w1 = texelTable[texelRemap(d + 1u, TEXEL_SLOTS)], w2 = texelTable[texelRemap(d + 2u, TEXEL_SLOTS)];
   const float3 base = float3(halfValue(w0 & 0xFFFFu), halfValue(w0 >> 16), halfValue(w1 & 0xFFFFu));
   const float3 sun = float3(halfValue(w1 >> 16), halfValue(w2 & 0xFFFFu), halfValue(w2 >> 16));
   // The art far off, then the view's parts on the texel's light (texelcache.slang).
   const float3 far = rgbValue(artFar.Load(int3(int2(in.position.xy), 0)));
   const uint v = uint(params.misc.z) / 4u * 21u + slot * 2u;
-  return float4(rgbValue(texelTable[v]) * (far * (base + sun * asfloat(texelTable[d + 3u]))) + rgbValue(texelTable[v + 1u]), 1.0);
+  return float4(rgbValue(texelTable[texelRemap(v, TEXEL_SLOTS)]) * (far * (base + sun * asfloat(texelTable[texelRemap(d + 3u, TEXEL_SLOTS)]))) + rgbValue(texelTable[texelRemap(v + 1u, TEXEL_SLOTS)]), 1.0);
 }

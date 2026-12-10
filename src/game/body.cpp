@@ -126,7 +126,9 @@ RigDraw Body::idle(const Rig& rig) const {
   RigDraw d;
   d.rig = &rig;
   d.pose = restPose(rig);
-  if (const RigAnimation* idle = findAnimation(rig, "idle")) {
+  const RigAnimation* idle = holding_ ? findAnimation(rig, "idle_heldtorch") : nullptr;
+  if (!idle) idle = findAnimation(rig, "idle");
+  if (idle) {
     const double t = idle->length > 0 ? std::fmod(clock_, idle->length) : 0;
     applyAnimation(rig, *idle, t, 1, d.pose);
   }
@@ -144,7 +146,81 @@ void Body::pose(const Rig& rig, double dt) {
     const auto p = place.apply(x, 0, z);
     return (groundHeightAt(world_, at_, p[0], p[2]) - feet_.y) / unit;
   };
-  poseGait(rig, findGaitBones(rig), gait_, params(), GaitFrame{feet_, yaw_, unit, dt, velocity_}, draw_.pose, &ground);
+  GaitBones bones = findGaitBones(rig);
+  if (holding_) bones.arm[0] = bones.forearm[0] = -1;  // the torch arm stays as the idle holds it
+  poseGait(rig, bones, gait_, params(), GaitFrame{feet_, yaw_, unit, dt, velocity_}, draw_.pose, &ground);
+}
+
+std::optional<RigDraw> Body::held(const Rig& rig, const Rig& prop) const {
+  const int hand = rig.bone("Hand_R");
+  if (hand < 0) return std::nullopt;
+  const RigDraw body = draw(rig);
+  const std::vector<Mat4> bones = boneMatrices(rig, body.pose);
+  const auto point = [](const Mat4& m, const Vec3& v, double w) {
+    const auto r = m.apply(v.x, v.y, v.z, w);
+    return Vec3{r[0], r[1], r[2]};
+  };
+  // The socket, in the rig's units.
+  std::optional<Vec3> socket;
+  for (const RigPoint& p : rig.points) {
+    if (p.bone == hand) {
+      socket = posedPoint(rig, hand, p.at, bones);
+      break;
+    }
+  }
+  for (size_t i = 0; !socket && i < rig.cubes.size(); ++i) {
+    const RigCube& c = rig.cubes[i];
+    if (c.bone == hand) socket = point(cubeMatrix(rig, c, bones), (c.from + c.to) * 0.5, 1);
+  }
+  if (!socket) socket = posedPoint(rig, hand, rig.bones[hand].pivot, bones);
+  // The grip, in the prop's units.
+  Vec3 grip;
+  if (!prop.points.empty()) {
+    grip = prop.points.front().at;
+  } else {
+    Vec3 lo{1e30, 1e30, 1e30}, hi{-1e30, -1e30, -1e30};
+    for (const RigCube& c : prop.cubes) {
+      const Vec3 a = c.from, b = c.to;
+      if (rigCubeIsLight(c) || std::abs(b.x - a.x) < 1e-6 || std::abs(b.y - a.y) < 1e-6 || std::abs(b.z - a.z) < 1e-6) continue;
+      lo = {std::min({lo.x, a.x, b.x}), std::min({lo.y, a.y, b.y}), std::min({lo.z, a.z, b.z})};
+      hi = {std::max({hi.x, a.x, b.x}), std::max({hi.y, a.y, b.y}), std::max({hi.z, a.z, b.z})};
+    }
+    if (lo.x <= hi.x) grip = {(lo.x + hi.x) / 2, lo.y + (hi.y - lo.y) / 3, (lo.z + hi.z) / 2};
+  }
+  // The hand's frame: the prop's x along its x, its up along -z, its z along y.
+  const auto axis = [&](const Vec3& v) {
+    const Vec3 a = point(bones[hand], v, 0);
+    const double len = std::sqrt(a.x * a.x + a.y * a.y + a.z * a.z);
+    return len > 1e-12 ? a * (1 / len) : v;
+  };
+  const Vec3 px = axis({1, 0, 0}), py = axis({0, 0, -1}), pz = axis({0, 1, 0});
+  const Vec3 origin = *socket - (px * grip.x + py * grip.y + pz * grip.z);
+  Mat4 m = Mat4::identity();
+  const Vec3 cols[4] = {px, py, pz, origin};
+  for (int c = 0; c < 4; ++c) {
+    m.m[0][c] = static_cast<float>(cols[c].x);
+    m.m[1][c] = static_cast<float>(cols[c].y);
+    m.m[2][c] = static_cast<float>(cols[c].z);
+  }
+  RigDraw d;
+  d.rig = &prop;
+  d.pose = restPose(prop);
+  d.place = body.place * m;
+  d.feet = Vec3{body.place.m[0][3], body.place.m[1][3], body.place.m[2][3]};  // Tier C lights it as his body
+  if (prop.frames > 1 && prop.frameSeconds > 0) d.frame = static_cast<int>(clock_ / prop.frameSeconds);  // its flame flickers
+  return d;
+}
+
+std::optional<Vec3> Body::heldLight(const RigDraw& prop) {
+  if (!prop.rig) return std::nullopt;
+  const std::vector<Mat4> bones = boneMatrices(*prop.rig, prop.pose);
+  for (const RigCube& c : prop.rig->cubes) {
+    if (!rigCubeIsLight(c)) continue;
+    const Vec3 mid = (c.from + c.to) * 0.5;
+    const auto r = (prop.place * cubeMatrix(*prop.rig, c, bones)).apply(mid.x, mid.y, mid.z, 1);
+    return Vec3{r[0], r[1], r[2]};
+  }
+  return std::nullopt;
 }
 
 RigDraw Body::draw(const Rig& rig) const { return draw_.rig == &rig ? draw_ : idle(rig); }

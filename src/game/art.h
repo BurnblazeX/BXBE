@@ -8,7 +8,9 @@
 // idle frame facing the camera is also its body in smoke (world/smoke.h),
 // turned about its upright axis. `textures [reload]` lists or reloads them.
 // The player's rig (world/rig.h), drawn in the sprite's place: the
-// player_rig setting's .bbmodel under assets/objects ("" for the sprite).
+// player_rig setting's .bbmodel under assets/objects ("" for the sprite);
+// and the torch it holds (player_torch's, read as a rig: placed by the hand,
+// not snapped to the model grid).
 #include <cstdint>
 #include <filesystem>
 #include <optional>
@@ -47,6 +49,7 @@ class GameArt {
   const SpriteSet& sprites() const { return sprites_; }
   const SpriteProfile& profile() const { return profile_; }
   const Rig* rig() const { return rig_ ? &*rig_ : nullptr; }
+  const Rig* torch() const { return torch_ ? &*torch_ : nullptr; }
   // The character's animation: animName's, else walk, else the first there is.
   const SpriteAnim* anim(const Character& c) const;
   // An animation's rate: animations.json's, else the built-in's, else sprite_fps.
@@ -62,12 +65,13 @@ class GameArt {
   SpriteProfile profile_;
   uint64_t terrainGeneration_ = 0, spriteGeneration_ = 0, rigGeneration_ = 0;
   std::string terrainStamp_, spriteStamp_;
-  std::optional<Rig> rig_;
-  std::string rigName_, rigStamp_;  // what's loaded: the setting's name, its file's stamp
+  std::optional<Rig> rig_, torch_;
+  std::string rigName_, torchName_, rigStamp_;  // what's loaded: the setting's name, its file's stamp
   std::string rigFileStamp() const;
   Cvar& assetWatch_;
   Cvar& spriteFps_;
   Cvar& playerRig_;
+  Cvar& playerTorch_;
 };
 
 }  // namespace bxbe

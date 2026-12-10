@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <regex>
 
 #include "engine/world/scale.h"
 
@@ -40,10 +41,23 @@ Mat4 rigPlacement(const Vec3& feet, double yaw) {
   return m;
 }
 
-void appendRigFaces(const Rig& rig, const RigPose& pose, const Mat4& place, int skin, std::vector<float>& out) {
+bool rigCubeIsLight(const RigCube& cube) {
+  static const std::regex kLightCube(R"(^lightSource(?:_(\d+))?$)", std::regex::icase);  // world/model.cpp's
+  return std::regex_match(cube.name, kLightCube);
+}
+
+void appendRigFaces(const Rig& rig, const RigPose& pose, const Mat4& place, int skin, std::vector<float>& out,
+                    std::vector<RigCubeFaces>* cubeFaces, int frame, const std::optional<Vec3>& feet) {
+  const float fx = feet ? static_cast<float>(feet->x) : place.m[0][3], fy = feet ? static_cast<float>(feet->y) : place.m[1][3],
+              fz = feet ? static_cast<float>(feet->z) : place.m[2][3];
+  const double down = rig.frames > 1 ? static_cast<double>(((frame % rig.frames) + rig.frames) % rig.frames) * rig.frameHeight : 0;
   const std::vector<Mat4> bones = boneMatrices(rig, pose);
-  for (const RigCube& cube : rig.cubes) {
+  if (cubeFaces) cubeFaces->assign(rig.cubes.size(), RigCubeFaces{});
+  for (size_t ci = 0; ci < rig.cubes.size(); ++ci) {
+    const RigCube& cube = rig.cubes[ci];
     const Mat4 m = place * cubeMatrix(rig, cube, bones);
+    const bool light = rigCubeIsLight(cube);
+    if (cubeFaces) (*cubeFaces)[ci].first = static_cast<uint32_t>(out.size() / kRigFaceFloats);
     for (int d = 0; d < 6; ++d) {
       if (!cube.faces[d]) continue;
       if (out.size() / kRigFaceFloats >= kMaxRigFaces) return;
@@ -77,13 +91,101 @@ void appendRigFaces(const Rig& rig, const RigPose& pose, const Mat4& place, int 
       const float q[kRigFaceFloats] = {
           static_cast<float>(c.x),  static_cast<float>(c.y),  static_cast<float>(c.z),  static_cast<float>(skin),
           static_cast<float>(es.x), static_cast<float>(es.y), static_cast<float>(es.z), static_cast<float>(px[0]),
-          static_cast<float>(et.x), static_cast<float>(et.y), static_cast<float>(et.z), static_cast<float>(px[1]),
+          static_cast<float>(et.x), static_cast<float>(et.y), static_cast<float>(et.z), static_cast<float>(px[1] + down),
           static_cast<float>(px[2]), static_cast<float>(px[3]), static_cast<float>(px[4]), static_cast<float>(px[5]),
-          static_cast<float>(n.x),  static_cast<float>(n.y),  static_cast<float>(n.z),  0.0f,
-          place.m[0][3],            place.m[1][3],            place.m[2][3],            0.0f};
+          static_cast<float>(n.x),  static_cast<float>(n.y),  static_cast<float>(n.z),  light ? 2.0f : 0.0f,
+          fx,                       fy,                       fz,                       0.0f};
       out.insert(out.end(), q, q + kRigFaceFloats);
+      if (cubeFaces) (*cubeFaces)[ci].mask |= 1u << d;
     }
   }
+}
+
+std::vector<float> rigCubeAlbedo(const Rig& rig) {
+  const auto linear = [](uint8_t v) {
+    const double c = v / 255.0;
+    return c <= 0.04045 ? c / 12.92 : std::pow((c + 0.055) / 1.055, 2.4);
+  };
+  std::vector<float> out;
+  out.reserve(rig.cubes.size());
+  for (const RigCube& cube : rig.cubes) {
+    double sum[3] = {0, 0, 0}, count = 0;
+    for (const auto& f : cube.faces) {
+      if (!f || rig.width <= 0 || rig.rgba.size() < static_cast<size_t>(rig.width) * rig.height * 4) continue;
+      const int u0 = std::clamp(static_cast<int>(std::floor(std::min(f->uv[0], f->uv[2]))), 0, rig.width);
+      const int u1 = std::clamp(static_cast<int>(std::ceil(std::max(f->uv[0], f->uv[2]))), 0, rig.width);
+      const int v0 = std::clamp(static_cast<int>(std::floor(std::min(f->uv[1], f->uv[3]))), 0, rig.height);
+      const int v1 = std::clamp(static_cast<int>(std::ceil(std::max(f->uv[1], f->uv[3]))), 0, rig.height);
+      for (int y = v0; y < v1; ++y) {
+        for (int x = u0; x < u1; ++x) {
+          const uint8_t* p = &rig.rgba[(static_cast<size_t>(y) * rig.width + x) * 4];
+          if (p[3] < 128) continue;
+          for (int c = 0; c < 3; ++c) sum[c] += linear(p[c]);
+          ++count;
+        }
+      }
+    }
+    uint32_t rgb = 0;
+    for (int c = 0; c < 3; ++c) {
+      const double mean = count > 0 ? sum[c] / count : 0.5;
+      rgb = rgb << 8 | static_cast<uint32_t>(std::clamp(std::lround(mean * 255), 0L, 255L));
+    }
+    out.push_back(static_cast<float>(rgb));
+  }
+  return out;
+}
+
+size_t appendRigBoxes(const Rig& rig, const RigPose& pose, const Mat4& place, const std::vector<float>& albedo,
+                      const std::vector<RigCubeFaces>& faces, size_t room, std::vector<float>& out, Vec3& centre, double& radius) {
+  const std::vector<Mat4> bones = boneMatrices(rig, pose);
+  const size_t first = out.size();
+  struct Box {
+    Vec3 c;
+    double r;
+  };
+  std::vector<Box> boxes;
+  for (size_t i = 0; i < rig.cubes.size() && boxes.size() < room; ++i) {
+    const RigCube& cube = rig.cubes[i];
+    const Mat4 m = place * cubeMatrix(rig, cube, bones);
+    const Vec3 c = apply(m, (cube.from + cube.to) * 0.5, 1);
+    const Vec3 half = (cube.to - cube.from) * 0.5;
+    Vec3 axes[3];
+    double h[3];
+    for (int a = 0; a < 3; ++a) {
+      Vec3 unit;
+      at(unit, a) = 1;
+      const Vec3 e = apply(m, unit, 0);
+      const double len = std::sqrt(e.x * e.x + e.y * e.y + e.z * e.z);
+      axes[a] = len > 1e-12 ? e * (1 / len) : unit;
+      h[a] = std::abs(at(half, a)) * len;
+    }
+    if (std::min({h[0], h[1], h[2]}) < 1e-6) continue;  // flat: a card, not a box
+    for (int a = 0; a < 3; ++a) {
+      const Vec3& x = axes[a];
+      out.insert(out.end(), {static_cast<float>(x.x), static_cast<float>(x.y), static_cast<float>(x.z),
+                             static_cast<float>(-(x.x * c.x + x.y * c.y + x.z * c.z))});
+    }
+    out.insert(out.end(), {static_cast<float>(h[0]), static_cast<float>(h[1]), static_cast<float>(h[2]),
+                           i < albedo.size() ? albedo[i] : 0.0f});
+    const RigCubeFaces f = i < faces.size() ? faces[i] : RigCubeFaces{};
+    out.insert(out.end(), {static_cast<float>(f.first), static_cast<float>(f.mask), rigCubeIsLight(cube) ? 1.0f : 0.0f, 0.0f});
+    boxes.push_back({c, std::sqrt(h[0] * h[0] + h[1] * h[1] + h[2] * h[2])});
+  }
+  // The sphere: round the boxes' bounds' middle.
+  Vec3 lo{1e30, 1e30, 1e30}, hi{-1e30, -1e30, -1e30};
+  for (const Box& b : boxes) {
+    for (int a = 0; a < 3; ++a) {
+      at(lo, a) = std::min(at(lo, a), at(b.c, a) - b.r);
+      at(hi, a) = std::max(at(hi, a), at(b.c, a) + b.r);
+    }
+  }
+  centre = boxes.empty() ? apply(place, Vec3{}, 1) : (lo + hi) * 0.5;
+  radius = 0;
+  for (const Box& b : boxes) {
+    const Vec3 d = b.c - centre;
+    radius = std::max(radius, std::sqrt(d.x * d.x + d.y * d.y + d.z * d.z) + b.r);
+  }
+  return (out.size() - first) / kRigBoxFloats;
 }
 
 }  // namespace bxbe

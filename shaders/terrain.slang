@@ -260,6 +260,16 @@ void artFarAt(float2 ab) {
   gArtFar = true;
 }
 
+// Glass (Tier B, uncached): its lights are the same at every pixel of a
+// texel (taken at its centre), so the pixel that claims the nearest glass's
+// texel (the glass key pass) lists it (fsShadeGlass), texellamp.slang
+// glassLampMain lights it a thread a texel into its slot, and every pixel of
+// it takes them (fsBlend: gGlassHave, gGlassLamp, gGlassSpec).
+static bool gGlassHave = false;
+static float3 gGlassLamp = float3(0.0, 0.0, 0.0);
+static float3 gGlassSun = float3(0.0, 0.0, 0.0);  // the field's sun through the smoke (the cards stay a pixel's)
+static float3 gGlassSpec = float3(0.0, 0.0, 0.0);
+
 float4 shade(VertexOut in) {
   const uint skip = uint(params.debug.x);
   // A face a lifted block hid (the cut): its texture in the room's mean light, by form (top 1, side 0.8, bottom 0.6).
@@ -300,6 +310,8 @@ float4 shade(VertexOut in) {
   const float open = lerp(lerp(c00, c10, t.x), lerp(c01, c11, t.x), t.y);
   const float ao = (uint(params.light.z) & 2u) != 0 ? kAOMin + (1.0 - kAOMin) * open : 1.0;  // voxel AO: Tier C
   const float contact = cards[0].x > 0.5 ? spriteContact(texelCentre(in.world, n)) : 1.0;  // under a sprite
+  // The sky a rig's boxes cover (rigshadow.slang): its feet's AO, the wall behind it.
+  const float rigSky = cards[0].z > 0.5 && (skip & kSkipSpriteShadow) == 0 ? rigSkyOcclusion(texelCentre(in.world, n), n) : 1.0;
 
   BoxLit lit;
   lit.sun = float3(1.0, 1.0, 1.0);
@@ -307,7 +319,7 @@ float4 shade(VertexOut in) {
   lit.lamp = float3(0.0, 0.0, 0.0);
   if ((uint(params.light.z) & 1u) != 0 && (skip & kSkipBoxLight) == 0) lit = boxLitAt(texelCentre(in.world, n), n, (skip & kSkipTint) == 0, (skip & kSkipEdges) == 0);
   if (kFieldSun && !gDeferSun && clouds.head.y > 0.5) lit.sky *= smokeSky(texelCentre(in.world, n), n);  // uncached Tier B: the smoke over it
-  float3 ambient = skyIrradiance(pb.n) * (ao * pb.ao * kAmbientDiffuse * lerp(params.light.y, 1.0, lit.sky));
+  float3 ambient = skyIrradiance(pb.n) * (ao * pb.ao * rigSky * kAmbientDiffuse * lerp(params.light.y, 1.0, lit.sky));
   // GI's bounce for a texel the cache has no slot for (misc.w its gain, 0 with no GI): the entries round it, read.
   float3 gE;
   float gAO;
@@ -328,8 +340,8 @@ float4 shade(VertexOut in) {
     sun = float3(0.0, 0.0, 0.0);
     if (nl > 0.0 && params.sun.w > 0.0 && params.sun.y > 0.0) {
       const float3 at = texelCentre(in.world, n);
-      float3 v = gDeferSun ? float3(1.0, 1.0, 1.0) : fieldSun(at, n, params.sun.xyz) * smokeSun(at, params.sun.xyz);  // deferred: texelsun.slang marches it
-      if (any(v > 0.0) && cards[0].x > 0.5 && (skip & kSkipSpriteShadow) == 0) v *= sunCards(at, asfloat(fieldTiles[9]), asfloat(fieldTiles[11]) * asfloat(fieldTiles[3]));
+      float3 v = gDeferSun ? float3(1.0, 1.0, 1.0) : gGlassHave ? gGlassSun : fieldSun(at, n, params.sun.xyz) * smokeSun(at, params.sun.xyz);  // deferred: texelsun.slang marches it
+      if (any(v > 0.0) && anyCasters() && (skip & kSkipSpriteShadow) == 0) v *= sunCards(at, asfloat(fieldTiles[9]), asfloat(fieldTiles[11]) * asfloat(fieldTiles[3]));
       // PBR: the bumped normal's N.L, and the highlight (the texel cache's apart, unshadowed: the blend shadows it).
       sun = v * skyLight(params.sun.w * (pb.on ? max(dot(pb.n, params.sun.xyz), 0.0) : nl));
       if (pb.on) {
@@ -339,19 +351,25 @@ float4 shade(VertexOut in) {
       }
     }
   }
-  if (any(lit.lamp > 0.0) && cards[0].x > 0.5 && (skip & (kSkipSpriteShadow | kSkipLampCards)) == 0) {
+  if (any(lit.lamp > 0.0) && anyCasters() && (skip & (kSkipSpriteShadow | kSkipLampCards)) == 0) {
     lit.lamp *= lampCards(texelCentre(in.world, n), n);
   }
   if (kFieldSun && fieldLampList[0].x > 0.5 && (skip & kSkipBoxLight) == 0) {
     // Tier B's lights through the field (fieldlamp.slang), with the cards;
     // the texel cache's after (texellamp.slang).
-    const bool lampCards = cards[0].x > 0.5 && (skip & (kSkipSpriteShadow | kSkipLampCards)) == 0;
+    const bool lampCards = anyCasters() && (skip & (kSkipSpriteShadow | kSkipLampCards)) == 0;
     if (gDeferSun) {
       gLampPart = albedo.rgb * ao * contact / kPi;
       gLampCards = lampCards;
     } else {
       gLampPbr = pb;
-      lit.lamp = fieldLampsAt(texelCentre(in.world, n), n, lampCards);
+      gLampDisc = false;  // drawn every frame, not kept: the centre ray's glass and leaves (fieldlamp.slang)
+      if (gGlassHave) {
+        lit.lamp = gGlassLamp;
+        gLampSpec = gGlassSpec;
+      } else {
+        lit.lamp = fieldLampsAt(texelCentre(in.world, n), n, lampCards);
+      }
       spec += gLampSpec * ao;
       gLampPbr = pbrOff(n);
     }
@@ -359,7 +377,7 @@ float4 shade(VertexOut in) {
   if (gDeferSun && kFieldSun) {
     // The texel cache: the sun's shadow and the sky's occlusion come after (texelsun.slang).
     gSunPart = albedo.rgb * sun * contact / kPi;
-    gSkyPart = albedo.rgb * (ao * pb.ao * kAmbientDiffuse) * contact / kPi;
+    gSkyPart = albedo.rgb * (ao * pb.ao * rigSky * kAmbientDiffuse) * contact / kPi;
     gPbr = pb;
     sun = float3(0.0, 0.0, 0.0);
     ambient = float3(0.0, 0.0, 0.0);
@@ -464,9 +482,60 @@ void fsShade(VertexOut in) {
   const float3 n = normalize(float3(snorm8(in.packed), snorm8(in.packed >> 8), snorm8(in.packed >> 16)));
   float3 at, as;
   skyAerialParts(c, at, as);  // the view's parts: the read puts them on the texel's light
-  texelStore(slot, base, gSunPart, gSkyPart, gLampPart, gLampCards, texelCentre(c, n), n, faceCode(n), at * outside, as);
-  texelStoreSurface(slot, gPbr, gSunSpec);
+  texelStore(slot, base, gSunPart, gSkyPart, gLampPart, gLampCards, texelCentre(c, n), n, faceCode(n), at * outside, as, gPbr, gSunSpec);
 }
+
+// The nearest glass's texel a pixel (the glass key pass: after the key pass,
+// its depth tested not written, the faces farthest first so the nearest's is
+// the one left); their pixels' slots after 2 x slots (render/terrain_cache.cpp).
+uint glassSlotAt(float2 frag) { return uint(params.misc.z) / 2u + uint(frag.y) * (uint(params.misc.y) & 8191u) + uint(frag.x); }
+
+[shader("fragment")]
+uint2 fsKeyGlass(VertexOut in) : SV_Target0 {
+  float3 c;
+  const uint2 key = terrainKey(in, c);
+  // Only a texel two pixels across or more: a smaller one has few pixels to
+  // share its light, and its draw works it out a pixel at a time as cheaply.
+  const float2 across = max(abs(ddx(in.ab)), abs(ddy(in.ab))) * kTexels;
+  return max(across.x, across.y) > 0.5 ? uint2(0u, 0u) : key;
+}
+
+// The claiming pixel's glass fragment: its texel listed for glassLampMain
+// (after the texel list's work lists: 24 + 7 x slots, render/terrain.h
+// glassAt; 5 words a texel: slot, centre, normal and the cards' bit 24) with
+// its PBR surface words, the rest as the shade pass leaves them (the slot
+// isn't in the texel list: no other pass touches its words).
+static const uint kGlassMost = 65536;  // texellamp.slang's, render/terrain.h kGlassMost
+[shader("fragment")]
+void fsShadeGlass(VertexOut in) {
+  float3 c;
+  const uint2 key = terrainKey(in, c);
+  const float2 abAtCentre = terrainAbAt(in, c);  // derivatives: before any lane returns
+  const uint pixel = glassSlotAt(in.position.xy);
+  const uint slot = pixelSlot[pixel];
+  if (slot == kNoSlot || texelTable[texelRemap(slot * 4u, TEXEL_SLOTS)] != key.y ||
+      texelTable[texelRemap(slot * 4u + 1u, TEXEL_SLOTS)] != texelClaim(pixel, uint(params.misc.y) >> 13)) return;
+  VertexOut v = in;
+  v.world = c;
+  v.ab = abAtCentre;
+  gDeferSun = true;  // no sun or lights here: the surface (gPbr) and whether the cards shadow the lights (gLampCards)
+  shade(v);
+  const float3 n = normalize(float3(snorm8(in.packed), snorm8(in.packed >> 8), snorm8(in.packed >> 16)));
+  texelStoreSurface(slot, gPbr, float3(0.0, 0.0, 0.0));
+  const uint at = 24u + 7u * (uint(params.misc.z) / 4u);
+  uint i;
+  InterlockedAdd(texelList[at], 1u, i);
+  if (i >= kGlassMost) return;  // past the list: fsBlend works its lights out a pixel at a time
+  const uint e = at + 8u + i * 5u;
+  const float3 centre = texelCentre(c, n);
+  texelList[e] = slot;
+  texelList[e + 1u] = asuint(centre.x);
+  texelList[e + 2u] = asuint(centre.y);
+  texelList[e + 3u] = asuint(centre.z);
+  const int3 q = int3(round(n * 127.0));
+  texelList[e + 4u] = (uint(q.x) & 255u) | ((uint(q.y) & 255u) << 8) | ((uint(q.z) & 255u) << 16) | (gLampCards ? 0x1000000u : 0u);
+}
+
 
 // Opaque art: no discard, so the GPU can drop hidden fragments early (a
 // phone's tile GPU stops doing that for a whole pipeline that discards).
@@ -478,6 +547,23 @@ float4 fsOpaque(VertexOut in) : SV_Target {
 
 [shader("fragment")]
 float4 fsBlend(VertexOut in) : SV_Target {
+  // The nearest glass's texel's lights and sun, lit once for it (misc.y bit 22: its texels claimed this frame).
+  if ((uint(params.misc.y) & 0x400000u) != 0u) {
+    float3 c;
+    const uint2 key = terrainKey(in, c);
+    const uint slot = pixelSlot[glassSlotAt(in.position.xy)];
+    const uint d = uint(params.misc.z) + slot * 4u;
+    // Lit by glassLampMain this frame (word 3 its frame; a texel past the list isn't).
+    if (slot != kNoSlot && texelTable[texelRemap(slot * 4u, TEXEL_SLOTS)] == key.y &&
+        texelTable[texelRemap(d + 3u, TEXEL_SLOTS)] == (uint(params.misc.y) >> 13 & 511u) + 1u) {
+      const uint w0 = texelTable[texelRemap(d, TEXEL_SLOTS)], w1 = texelTable[texelRemap(d + 1u, TEXEL_SLOTS)],
+                 w2 = texelTable[texelRemap(d + 2u, TEXEL_SLOTS)];
+      gGlassLamp = float3(halfValue(w0 & 0xFFFFu), halfValue(w0 >> 16), halfValue(w1 & 0xFFFFu));
+      gGlassSpec = float3(halfValue(w1 >> 16), halfValue(w2 & 0xFFFFu), halfValue(w2 >> 16));
+      gGlassSun = rgbValue(texelTable[texelRemap(uint(params.misc.z) / 4u * 20u + slot, TEXEL_SLOTS)]);
+      gGlassHave = true;
+    }
+  }
   artFarAt(in.ab);
   const float4 c = shade(in);
   return float4(skyAerial(c.rgb * outsideShade(in.world, params.debug.yzw, params.light.w), in.world), c.a);

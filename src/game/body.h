@@ -11,7 +11,16 @@
 // The gait's numbers are cvars, walk_* at a walk and sprint_* at a sprint
 // (Debug tab, Walk); `gait 0` turns it off. His feet stand on the ground
 // under them (world/ground.h groundHeightAt), walking or standing: slopes and treads.
+//
+// Holding a torch (T), the idle is the rig's "Idle_HeldTorch" where it has one
+// and the gait leaves the right arm as that holds it; the torch (a .bbmodel
+// read as a rig, GameArt::torch) is drawn in the right hand (held): its grip
+// (a locator on it, else a third of the way up its solid cubes, in their
+// middle) at the hand's socket (a locator on Hand_R, else its cube's middle),
+// its up along the fist (the hand's -z: x runs along the forearm), and its
+// light at its lightSource cube (heldLight).
 #include <array>
+#include <optional>
 #include <vector>
 
 #include "engine/render/rigs.h"
@@ -37,6 +46,11 @@ class Body {
   void reset(const Character& c);
   // The pose update made (the idle alone if it wasn't of this rig).
   RigDraw draw(const Rig& rig) const;
+  void setHolding(bool holding) { holding_ = holding; }
+  // The prop in rig's right hand, as this frame's pose has it (none: no Hand_R).
+  std::optional<RigDraw> held(const Rig& rig, const Rig& prop) const;
+  // Where a placed prop's light is: its lightSource cube's middle, in metres (none: it has none).
+  static std::optional<Vec3> heldLight(const RigDraw& prop);
 
   double yaw() const { return yaw_; }
   const GaitState& gait() const { return gait_; }
@@ -54,6 +68,7 @@ class Body {
   Cell at_{};  // the block he stands on: the feet's ground is stepped from it (world/ground.h)
   int facing_ = -1;
   bool placed_ = false;
+  bool holding_ = false;
   GaitState gait_;
   RigDraw draw_;
   Cvar& gaitOn_;

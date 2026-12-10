@@ -36,7 +36,9 @@
 //   way the bounce comes from (octahedral, unorm16 x 2; 0 not yet): its
 //   first moment's (each ray's light along it, over its cosine), eased as
 //   the bounce is, so a texel turned by a normal map reads the bounce at its
-//   own normal (giTilt; WebBXB's texel GI keeps the moment itself).
+//   own normal (giTilt; WebBXB's texel GI keeps the moment itself), [14] [15]
+//   Tier B's lights at it (rgb halves) and, in [15]'s top 16 bits, the
+//   lights' list's upload they were taken with ([0].z; 0 not yet).
 // Then kGiCards cards' light (two words each: rgb halves, the light on the
 // sprite's card, its albedo left out; texelgi.slang cardsMain), for the rays
 // that hit a sprite.
@@ -54,7 +56,7 @@ uint giMaskOf() { return gi[11]; }
 uint giMaskOf() { return params.giMask; }
 #endif
 
-static const uint kGiWords = 14;
+static const uint kGiWords = 16;
 static const uint kGiCards = 8;          // sprites' cards whose light the rays see
 static const uint kGiProbes = 32;
 static const uint kGiNone = 0xFFFFFFFFu;

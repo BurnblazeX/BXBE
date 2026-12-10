@@ -1,6 +1,7 @@
 // --- Rigs: jointed .bbmodel characters read, keyed and posed ---
 #include <doctest/doctest.h>
 
+#include <cmath>
 #include <filesystem>
 #include <numbers>
 #include <fstream>
@@ -327,4 +328,60 @@ TEST_CASE("a posed rig's faces: corner, edges right and down seen from outside, 
   CHECK(placed[1] == doctest::Approx(2 + 16.5 * unit));
   CHECK(placed[0] == doctest::Approx(1 - 2.5 * unit));
   CHECK(placed[2] == doctest::Approx(3 - 4.5 * unit));
+}
+
+TEST_CASE("a posed rig's boxes: rows take each cube's corners to its half sides, inside the sphere") {
+  const Rig rig = readRig("boxes", kRig);
+  const Mat4 place = rigPlacement({1, 2, 3}, 0.7);
+  const std::vector<Mat4> bones = boneMatrices(rig, restPose(rig));
+  std::vector<float> boxes;
+  Vec3 centre;
+  double radius = 0;
+  const std::vector<float> albedo(rig.cubes.size(), 65536.0f * 10 + 256.0f * 20 + 30);
+  std::vector<RigCubeFaces> faces;
+  std::vector<float> drawn;
+  appendRigFaces(rig, restPose(rig), place, 0, drawn, &faces);
+  REQUIRE(appendRigBoxes(rig, restPose(rig), place, albedo, faces, kMaxRigBoxes, boxes, centre, radius) == rig.cubes.size());
+  REQUIRE(boxes.size() == rig.cubes.size() * kRigBoxFloats);
+  for (size_t i = 0; i < rig.cubes.size(); ++i) {
+    const float* b = &boxes[i * kRigBoxFloats];
+    const RigCube& cube = rig.cubes[i];
+    const Mat4 m = place * cubeMatrix(rig, cube, bones);
+    CHECK(b[15] == albedo[i]);
+    CHECK(b[16] == faces[i].first);
+    CHECK(b[17] == faces[i].mask);
+    for (int k = 0; k < 8; ++k) {
+      const double x = (k & 1) ? cube.to.x : cube.from.x, y = (k & 2) ? cube.to.y : cube.from.y, z = (k & 4) ? cube.to.z : cube.from.z;
+      const auto w = m.apply(x, y, z, 1);
+      for (int a = 0; a < 3; ++a) {
+        const float* row = &b[4 * a];
+        const double local = row[0] * w[0] + row[1] * w[1] + row[2] * w[2] + row[3];
+        CHECK(std::abs(local) == doctest::Approx(b[12 + a]).epsilon(1e-4));
+      }
+      const double dx = w[0] - centre.x, dy = w[1] - centre.y, dz = w[2] - centre.z;
+      CHECK(std::sqrt(dx * dx + dy * dy + dz * dz) <= radius + 1e-4);
+    }
+  }
+}
+
+TEST_CASE("an animation's rotation keys turn a bone as its group's own rotation does") {
+  const Rig rig = readRig("keyturn", kRig);
+  const int arm = rig.bone("Arm");
+  REQUIRE(arm >= 0);
+  RigAnimation anim;
+  anim.name = "turn";
+  anim.loop = RigLoop::Hold;
+  RigTrack track;
+  track.bone = arm;
+  RigKey key;
+  key.pre = key.post = {30, 50, 70};
+  track.keys[0].push_back(key);
+  anim.tracks.push_back(track);
+  RigPose pose = restPose(rig);
+  applyAnimation(rig, anim, 0, 1, pose);
+  Rig turned = rig;
+  turned.bones[arm].rotation = turned.bones[arm].rotation + Vec3{30, 50, 70};
+  const auto a = boneMatrices(rig, pose), b = boneMatrices(turned, restPose(turned));
+  checkNear(posedPoint(rig, arm, {4, 10, 0}, a), posedPoint(turned, arm, {4, 10, 0}, b));
+  checkNear(posedPoint(rig, arm, {6, 18, 2}, a), posedPoint(turned, arm, {6, 18, 2}, b));
 }

@@ -34,6 +34,7 @@ struct Params {
 
 static const float kRoomFixed = 256.0;  // boxlight.slang's
 static const uint kRoomSkyRays = 4;
+static const uint kRoomShare = 8;  // a point is lit a frame in this many (a power of two)
 static const float kRoomSkyReach = 32.0;  // metres (texelsun.slang kSkyReach)
 
 uint roomHash(uint x) {
@@ -46,10 +47,15 @@ uint roomHash(uint x) {
 }
 float roomUnit(uint h) { return float(h >> 8) / 16777216.0; }
 
-// x: the column (x + 64 z), y: the level over the floor.
+// x: a run of kRoomShare columns (x + 64 z), y: the level over the floor.
+// An eighth of the points a frame, in turn (the mean is eased over half a
+// second, so it's the same): a thread the run's point whose turn it is
+// ((point x 5 + level x 3 + frame) % 8 == 0), so no lane waits idle.
 [shader("compute")]
 [numthreads(64, 1, 1)]
-void roomMain(uint3 id: SV_DispatchThreadID) {
+void roomMain(uint3 gid: SV_DispatchThreadID) {
+  const uint turn = (0u - 5u * (gid.y * 3u + uint(params.row2.x))) & (kRoomShare - 1u);
+  const uint3 id = uint3(gid.x * kRoomShare + turn, gid.y, 0u);
   const int2 col = int2(int(id.x % 64u), int(id.x / 64u));
   const int level = int(params.row0.w) + int(id.y);
   if (col.y >= 64 || level >= int(params.row1.x)) return;
@@ -66,6 +72,7 @@ void roomMain(uint3 id: SV_DispatchThreadID) {
   float3 sun = float3(0.0, 0.0, 0.0);
   if (params.sun.w > 0.0 && L.y > 0.0) sun = fieldSun(p, L, L) * smokeSun(p, L, true);
   const float open = fieldSkySeen(p, up, kRoomSkyRays, kRoomSkyReach) * smokeSky(p, up, 4u, 0u, false, false, true);
+  gLampDisc = false;  // a mean over the room: the centre ray's glass and leaves
   const float3 lamp = fieldLampList[0].x > 0.5 ? fieldLampsAt(p, up, false, 1.0) : float3(0.0, 0.0, 0.0);
   const float3 light = params.row1.y * 0.95 * lerp(params.row1.w, 1.0, open) + params.row1.z * sun * 0.5 + lamp;
   const uint3 q = uint3(round(saturate(light / 4.0) * 4.0 * kRoomFixed));

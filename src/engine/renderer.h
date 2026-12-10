@@ -75,9 +75,15 @@ class Renderer {
   void setTexelSlices(int sun, int sky) { terrain_.setTexelSlices(sun, sky); }
   // Tier B's GI (the `gi` module): a gain a bounce, its entries lit a frame in
   // so many, the debug view (0 off, 1 the bounce, 2 the entries' light).
-  void setGI(double strength, double floor, int slices, int view) {
-    giStrength_ = strength, giFloor_ = floor, giSlices_ = slices, giView_ = view;
+  // hz > 0: an entry is lit about that many times a second, so a fast frame
+  // rate spreads the work over more frames (slices at least `slices`, at most
+  // kGiMaxSlices); 0 keeps `slices`.
+  void setGI(double strength, double floor, int slices, int view, double hz) {
+    giStrength_ = strength, giFloor_ = floor, giSlices_ = slices, giView_ = view, giHz_ = hz;
   }
+  // The last frame's length (the frame loop's), for the work spread by rate (GI's slices).
+  void noteFrameMs(double ms);
+  int giSlicesNow() const { return giSlicesNow_; }
   std::string giSummary() const { return terrain_.giSummary(); }
   // Tier B's PBR (the `pbr` module): its debug view (0 off, 1 the normals, 2 the specular, 3 what it adds alone).
   void setPbrView(int view) { pbrView_ = view; }
@@ -152,7 +158,9 @@ class Renderer {
   double agxPower_ = 1.1, agxSaturation_ = 1.05;
   double giStrength_ = 1;
   double giFloor_ = 0.05;
-  int giSlices_ = 2, giView_ = 0;
+  int giSlices_ = 2, giView_ = 0, giSlicesNow_ = 2;
+  double giHz_ = 0, frameMsEased_ = 0;
+  static constexpr int kGiMaxSlices = 8;
   int pbrView_ = 0;
   Exposure exposure_;
   double exposureEV_ = 0, exposureTarget_ = 0, meteredLog2_ = 0;

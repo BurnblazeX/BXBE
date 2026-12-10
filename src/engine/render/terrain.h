@@ -96,7 +96,7 @@ struct SpriteDraw {
   int layer = 0, column = 0, row = 0;
   int shadowRow = 0;  // the row the sun sees, for its shadow card
   int facing = -1;    // its world facing, for the rows the lights see (-1: one row)
-  bool hidden = false;  // a rig stands there (rigs.h): only its shadows and contact
+  bool hidden = false;  // a rig stands there (rigs.h): no card, its boxes cast; only Tier C's cells' reach
 };
 inline constexpr int kMaxSpriteCards = 64;  // sprites casting shadows in a frame
 
@@ -356,6 +356,7 @@ class TerrainPass {
   void destroyRigs();
   void uploadRigSkins();
   void recordRigFaces(VkCommandBuffer cmd);
+  void recordRigLight(VkCommandBuffer cmd, const void* push, uint32_t pushSize);
   void sortBlend();
   void sortModelBlend();  // the translucent model faces, farthest first, into their buffer
   void writeImages();
@@ -412,6 +413,12 @@ class TerrainPass {
   VmaAllocation rigFacesMemory_ = VK_NULL_HANDLE;
   uint32_t rigFaceCount_ = 0;
   VkPipeline rigPipeline_ = VK_NULL_HANDLE;
+  VkPipeline rigLightPipeline_ = VK_NULL_HANDLE;  // Tier B (rig.slang lightMain)
+  bool rigLit_ = false;                          // this frame's faces have their texels' light
+  // Each skin's rig's cubes' mean albedo (rigs.h rigCubeAlbedo), for their boxes; of rigGeneration_ albedoRigs_.
+  std::vector<std::vector<float>> rigAlbedo_;
+  uint64_t albedoRigs_ = UINT64_MAX;
+  std::vector<std::vector<RigCubeFaces>> rigCubeFaces_;  // this frame's, by frame_.rigs: where each cube's faces went
   int spriteFeetRow_ = 32;
   float spriteHalfWidth_ = 16;  // pixels
   // The box light: its texture, what the walks read, and their pipelines.
@@ -495,6 +502,7 @@ class TerrainPass {
   float fieldLampsStrength_ = -1;
   double fieldLampsAt_ = -1;  // the wall clock at the last update, seconds
   bool recordFieldLamps(VkCommandBuffer cmd);  // true when the list went up
+  uint64_t fieldLampStaticHash_ = 0, fieldLampStamp_ = 0;  // GI's stamp: the list but the carried light (recordFieldLamps)
   uint64_t fieldLampUploads_ = 0;               // counts the uploads: the leaves and smoke relight their lamps on one
   const ShaderLibrary* shaders_ = nullptr;
   const PipelineCache* cache_ = nullptr;
@@ -505,9 +513,16 @@ class TerrainPass {
     VkImageView view = VK_NULL_HANDLE;
   };
   CacheImage keyImage_;
+  CacheImage glassKeyImage_;  // Tier B: the nearest glass's texel a pixel (the glass key pass)
   CacheImage farImage_;  // the key pass's far filtering (kFarFormat), binding 27
   VkRenderPass keyRenderPass_ = VK_NULL_HANDLE, shadeRenderPass_ = VK_NULL_HANDLE, loadRenderPass_ = VK_NULL_HANDLE;
   VkFramebuffer keyFramebuffer_ = VK_NULL_HANDLE, shadeFramebuffer_ = VK_NULL_HANDLE;
+  // Tier B's glass: the pass keying the nearest glass's texel a pixel (after the key pass, its
+  // depth tested not written), and whether this frame's claim them (terrain.slang fsShadeGlass:
+  // a texel's sun and lights worked out once, by the pixel that claims it).
+  VkRenderPass glassKeyRenderPass_ = VK_NULL_HANDLE;
+  VkFramebuffer glassKeyFramebuffer_ = VK_NULL_HANDLE;
+  bool glassClaimed_ = false;
   VkBuffer table_ = VK_NULL_HANDLE, pixelSlots_ = VK_NULL_HANDLE;
   VmaAllocation tableMemory_ = VK_NULL_HANDLE, pixelSlotMemory_ = VK_NULL_HANDLE;
   uint32_t slots_ = 0;
@@ -518,13 +533,21 @@ class TerrainPass {
   VkDescriptorPool insertPool_ = VK_NULL_HANDLE;
   VkDescriptorSet insertSet_ = VK_NULL_HANDLE;
   VkPipeline insertPipeline_ = VK_NULL_HANDLE, evictPipeline_ = VK_NULL_HANDLE, texelSkyPipeline_ = VK_NULL_HANDLE,
-             texelLampPipeline_ = VK_NULL_HANDLE;
+             texelLampPipeline_ = VK_NULL_HANDLE, texelGlassLampPipeline_ = VK_NULL_HANDLE;
   VkPipeline texelPickPipeline_ = VK_NULL_HANDLE, workArgsPipeline_ = VK_NULL_HANDLE;  // the sun's and sky's work lists
   // Where in the list the work lists start (texelsun.slang pickMain): after the texels.
   uint32_t workAt() const { return 8 + 5 * slots_; }
+  // The glass's list after the work lists (terrain.slang fsShadeGlass, texellamp.slang glassLampMain):
+  // [0] the count, 5 words a texel from 8, at most kGlassMost.
+  static constexpr uint32_t kGlassMost = 65536;
+  uint32_t glassAt() const { return workAt() + 2 * (8 + slots_); }
   uint64_t skyChanges_ = UINT64_MAX;    // the field's changes the sky's rays last saw
   bool tableFresh_ = false;     // the table just made: zeroed before its first use
   uint32_t cacheFrame_ = 0;     // frames recorded: when a slot was last seen
+  // A slot's claim carries the frame's tag (texeltable.slang texelClaim), so last frame's
+  // lose without being emptied; every claim is emptied when the tag comes round to 0.
+  static constexpr uint32_t kClaimTagMask = 511;
+  static constexpr uint32_t kEvictSlices = 16;  // a frame ages this share of the slots (all of them when it must)
   // The sun store (texelsun.slang sunMain): its epoch and what it last saw.
   uint32_t sunEpoch_ = 0, fieldEpoch_ = 0;
   bool fieldWhole_ = true;                         // the field built again since the sun last saw it
@@ -561,6 +584,7 @@ class TerrainPass {
   double stepMs_[7] = {};  // before the cache, its keys, insert, shade, sun; the main pass; GI
   VkPipeline keyPipeline_ = VK_NULL_HANDLE, keyCutPipeline_ = VK_NULL_HANDLE, keyModelPipeline_ = VK_NULL_HANDLE;
   VkPipeline shadePipeline_ = VK_NULL_HANDLE, shadeModelPipeline_ = VK_NULL_HANDLE, readPipeline_ = VK_NULL_HANDLE;
+  VkPipeline glassKeyPipeline_ = VK_NULL_HANDLE, glassShadePipeline_ = VK_NULL_HANDLE;
   // Interiors: the lift mask (set 0, binding 7) and the faces lifted blocks hide.
   InteriorFrame interior_;
   VkBuffer liftBuffer_ = VK_NULL_HANDLE;
@@ -632,7 +656,8 @@ class TerrainPass {
   VkBuffer modelHits_ = VK_NULL_HANDLE;
   VmaAllocation modelHitsMemory_ = VK_NULL_HANDLE;
   void writeModelHits(const std::vector<int32_t>& quads);
-  void writeReflectSet();  // the texel cache's kernel set: the art, the model faces and their index
+  void writeReflectSet();
+  void writeRigKernelSet();  // the kernels' set's rig faces and skins (35, 36: texelgi.slang)  // the texel cache's kernel set: the art, the model faces and their index
   std::vector<int32_t> modelBlendQuads_;  // the translucent faces (16 ints each), as built
   std::vector<std::array<float, 3>> modelBlendCentres_;  // and their centres, metres
   Vec3 modelSortedFor_{0, 0, 0};

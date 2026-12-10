@@ -559,13 +559,28 @@ void Renderer::swapchainChanged(const RenderTarget& swapchain) {
   }
 }
 
+void Renderer::noteFrameMs(double ms) {
+  if (!(ms > 0) || ms > 1000) return;
+  frameMsEased_ = frameMsEased_ <= 0 ? ms : frameMsEased_ + (ms - frameMsEased_) * 0.02;
+  int s = giSlices_;
+  if (giHz_ > 0 && frameMsEased_ > 0) {
+    // The slices that keep an entry's updates near giHz_ a second, with a
+    // quarter slice of hysteresis so a frame rate near a step doesn't flip it.
+    const double ideal = 1000.0 / (frameMsEased_ * giHz_);
+    s = giSlicesNow_;
+    if (ideal >= s + 1.0 || ideal < s - 0.25) s = static_cast<int>(ideal);
+    s = std::clamp(s, giSlices_, std::max(giSlices_, kGiMaxSlices));
+  }
+  giSlicesNow_ = s;
+}
+
 void Renderer::setScene(const World* world, const TerrainFrame& frame) {
   terrain_.setWorld(world);
   TerrainFrame f = frame;
   f.boxLight = f.boxLight && modules_.active("boxlight");
   f.voxelAO = modules_.active("voxelao");
   f.gi = modules_.active("gi");
-  f.giStrength = giStrength_, f.giFloor = giFloor_, f.giSlices = giSlices_, f.giView = giView_;
+  f.giStrength = giStrength_, f.giFloor = giFloor_, f.giSlices = giSlicesNow_, f.giView = giView_;
   f.pbr = modules_.active("pbr");
   f.pbrView = pbrView_;
   terrain_.setFrame(f);

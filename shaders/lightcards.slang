@@ -5,8 +5,10 @@
 // The includer declares the frame's cards (StructuredBuffer<float4> cards:
 // [0].x the count, then per card (feet xyz, world facing or -1) and (layer,
 // column, row the sun sees, feet's pixel row)) and the sheets' silhouette
-// distances (Texture2DArray<float> sheetDist), at its own bindings.
+// distances (Texture2DArray<float> sheetDist), at its own bindings; the rigs'
+// boxes ride after the cards (rigshadow.slang).
 #include "scale.slang"
+#include "rigshadow.slang"
 
 static const float kFrame = 32.0;
 static const float kCardPi = 3.14159265;
@@ -31,7 +33,7 @@ float cardDistance(int layer, int2 frameAt, float2 q) {
 // q, radius r (metres). Each card upright at its feet, turned to the light,
 // showing the row it sees (as lampCards), hit analytically, softened as
 // sunCards: the cone from p to the flame is r t wide at the card, t the share
-// of the way there.
+// of the way there. Then the rigs' boxes (rigshadow.slang rigSoft), the same cone.
 float lightCards(float3 p, float3 q, float r) {
   const int count = int(cards[0].x);
   const float size = kFrame / kPixelsPerMetre;
@@ -62,7 +64,11 @@ float lightCards(float3 p, float3 q, float r) {
     }
     const float d = cardDistance(int(frame.x), int2(int(frame.y), row) * int(kFrame), at);
     vis = min(vis, saturate((d - 0.5) / width));
-    if (vis <= 0.0) break;
+    if (vis <= 0.0) return 0.0;
+  }
+  if (cards[0].z > 0.5) {
+    const float len = length(dir);
+    if (len > 1e-4) vis = min(vis, rigSoft(p, dir / len, len, r / len, r));
   }
   return vis;
 }

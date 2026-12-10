@@ -22,19 +22,21 @@
 // is, min(d / (R t)): d the hit's distance to the frame's silhouette (the
 // sheets' distances, binding 23, past the frame's edge as far again), t the
 // ray's length to the card, R the cone's radius a metre, R t capped at capM.
+// Then the rigs' boxes (rigshadow.slang rigSoft), the same cone, along the
+// sun 64 m.
 [[vk::binding(23, 0)]] Texture2DArray<float> sheetDist;  // quarter pixels, 1 = 255 of them
 
 #include "lightcards.slang"
 
 float sunCards(float3 p, float R, float capM) {
   const float3 L = params.sun.xyz;
+  float vis = cards[0].z > 0.5 ? rigSoft(p, L, 64.0, R, capM) : 1.0;
   const float flat = length(L.xz);
-  if (flat < 1e-3) return 1.0;  // straight overhead, a card has no shadow
+  if (flat < 1e-3 || vis <= 0.0) return vis;  // straight overhead, a card has no shadow
   const float3 toward = float3(L.x, 0.0, L.z) / flat;
   const float3 right = float3(toward.z, 0.0, -toward.x);
   const float size = kFrame / kPixelsPerMetre;
   const int count = int(cards[0].x);
-  float vis = 1.0;
   for (int i = 0; i < count; ++i) {
     const float3 feet = cards[1 + 2 * i].xyz;
     const float4 frame = cards[2 + 2 * i];
@@ -127,7 +129,8 @@ void cellTaps(float3 p, float3 n, out float3 q[4], out float wt[4]) {
 // brightest light no card blocks over the brightest of all that reach it. On
 // the box light's scale, from the four taps, blended. For each light, each
 // card turned to face THAT light, showing the row it sees (worked out once a
-// card, not a tap); solid where the tap's ray to the light meets it.
+// card, not a tap); solid where the tap's ray to the light meets it. The
+// rigs' boxes the same way, a tap shut where its segment meets one.
 float3 lampCards(float3 p, float3 n) {
   const int count = int(lamps[0].x);
   const int cardCount = int(cards[0].x);
@@ -143,7 +146,12 @@ float3 lampCards(float3 p, float3 n) {
     const float3 v = b.rgb * lampBand(d, a.w, b.w, lamps[0].z, lamps[0].w);
     if (!any(v > 0.0)) continue;
     all = max(all, v);
-    if (!nearLampCard(p, L)) {
+    // A rig's boxes near p's segment to the light, within two cells of it (as nearLampCard).
+    bool nearRig = false;
+    const float3 toL = L - p;
+    const float lenL = length(toL);
+    for (uint r = 0u; r < uint(cards[0].z) && !nearRig; ++r) nearRig = rigNear(r, p, toL / max(lenL, 1e-4), lenL, 2.0 / grid.origin.w);
+    if (!nearRig && !nearLampCard(p, L)) {
       open = max(open, v);
       continue;
     }
@@ -181,6 +189,14 @@ float3 lampCards(float3 p, float3 n) {
         const int2 pixel = int2(floor(float2(u, 1.0 - vv) * kFrame));
         const int2 at = int2(int(frame.y), row) * int(kFrame) + clamp(pixel, 0, int(kFrame) - 1);
         if (sheets.Load(int4(at, int(frame.x), 0)).a >= 0.5) shut[k] = true;
+      }
+    }
+    if (nearRig) {
+      for (int k = 0; k < 4; ++k) {
+        if (shut[k]) continue;
+        const float3 dir = L - q[k];
+        const float len = length(dir);
+        if (len > 1e-4 && rigBlocks(q[k], dir / len, len)) shut[k] = true;
       }
     }
     float seen = 0.0;

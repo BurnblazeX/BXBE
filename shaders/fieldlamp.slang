@@ -12,7 +12,8 @@
 // player most, faded in and out over a quarter second as they join or leave
 // those (a light lit or put out shows at once).
 //
-// The list: [0] (count, strength), then three each: (xyz where, metres; the
+// The list: [0] (count, strength, GI's stamp: moved on when any light but
+// the carried one changes, the carried one's index + 1, 0 none), then three each: (xyz where, metres; the
 // flame's radius), (rgb its colour times its fade; the reach), (its lane in
 // the texel cache, -1 none; the lane's generation).
 // The including shader has included fieldcommon.slang (and lightcards.slang
@@ -63,6 +64,18 @@ static const float kLampClear = 3.0;
 static const uint kLampDiscRays = 16;
 static const float kLampGlassBlur = 0.06;
 static bool gLampDisc = true;
+// The lights fieldLampsAt takes: from gLampFirst, every gLampStride-th (GI
+// splits them over its 16 lanes, so no lane marches them all while the rest wait).
+static int gLampFirst = 0;
+static int gLampStride = 1;
+// A light it leaves out (GI keeps the others' sum and takes the carried one fresh), -1 none.
+static int gLampSkip = -1;
+// Reflections' hits: only the kLampMarchMost brightest lights at the point
+// (falloff x N.L, unshadowed) march their shadows; the rest take the mean of
+// theirs, weighted by what each gives (a hit seen in a gloss: a dim light's
+// own shadow there doesn't show, and many lights made the rays most of the frame).
+static const int kLampMarchMost = 6;
+static bool gLampMarchMost = false;
 float3 fieldLampShadow(float3 p, float3 n, float3 q, float r) {
   const float voxel = asfloat(fieldTiles[3]);
   const float3 o = fieldSunOrigin(p, n);
@@ -137,10 +150,33 @@ float3 fieldLampsAt(float3 p, float3 n, bool cardsOn, float wrap = 0.0) {
   // Lanes 0-3 after the slots' data, 4-7 after GI's eased bounce (texelcache.slang).
   const uint at = params.data * 2u + gLampSlot * 4u, atHi = params.data * 6u + gLampSlot * 4u;
   uint kept[8];
-  for (uint k = 0u; k < 8u; ++k) kept[k] = cached ? table[k < 4u ? at + k : atHi + k - 4u] : 0u;
+  for (uint k = 0u; k < 8u; ++k) kept[k] = cached ? table[texelRemap(k < 4u ? at + k : atHi + k - 4u, TEXEL_SLOTS)] : 0u;
   uint was[8] = kept;
 #endif
-  for (int i = 0; i < count; ++i) {
+  // The brightest kLampMarchMost's least (gLampMarchMost): below it, the marched ones' mean shadow.
+  float cut = -1.0;
+  if (gLampMarchMost && (count - gLampFirst + gLampStride - 1) / gLampStride > kLampMarchMost) {
+    float top[kLampMarchMost];
+    for (int k = 0; k < kLampMarchMost; ++k) top[k] = 0.0;
+    for (int i = gLampFirst; i < count; i += gLampStride) {
+      if (i == gLampSkip) continue;
+      const float4 a = fieldLampList[1 + 3 * i], b = fieldLampList[2 + 3 * i];
+      const float3 to = a.xyz - p;
+      const float d = length(to);
+      if (d >= b.w) continue;
+      float g = fieldLampFalloff(d, b.w) * saturate((dot(n, to / max(d, 1e-4)) + wrap) / (1.0 + wrap)) * dot(b.rgb, float3(0.2126, 0.7152, 0.0722));
+      for (int k = 0; k < kLampMarchMost; ++k) {
+        const float t = top[k];
+        top[k] = max(t, g);
+        g = min(t, g);
+      }
+    }
+    cut = top[kLampMarchMost - 1];
+  }
+  float3 rest = float3(0.0, 0.0, 0.0);
+  float restSeen = 0.0, restOf = 0.0;
+  for (int i = gLampFirst; i < count; i += gLampStride) {
+    if (i == gLampSkip) continue;
     const float4 a = fieldLampList[1 + 3 * i], b = fieldLampList[2 + 3 * i];
     const float3 to = a.xyz - p;
     const float d = length(to);
@@ -179,6 +215,13 @@ float3 fieldLampsAt(float3 p, float3 n, bool cardsOn, float wrap = 0.0) {
       continue;
     }
 #endif
+    if (cut >= 0.0) {
+      const float g = fall * nl * dot(b.rgb, float3(0.2126, 0.7152, 0.0722));
+      if (g < cut) {
+        rest += b.rgb * v;
+        continue;
+      }
+    }
     float3 s;
 #ifdef FIELD_LAMP_CACHE
     if (fresh) {
@@ -195,17 +238,23 @@ float3 fieldLampsAt(float3 p, float3 n, bool cardsOn, float wrap = 0.0) {
     s *= fieldLampSmoke(p, a);
 #endif
     sum += b.rgb * (v * s);
+    if (cut >= 0.0) {
+      const float g = fall * nl * dot(b.rgb, float3(0.2126, 0.7152, 0.0722));
+      restSeen += g * dot(s, float3(0.2126, 0.7152, 0.0722));
+      restOf += g;
+    }
 #ifdef FIELD_LAMP_PBR
-    if (gLampPbr.on) gLampSpec += b.rgb * s * (through * pbrSpec(gLampPbr, toL));
+    if (gLampPbr.on && any(s > 0.0)) gLampSpec += b.rgb * s * (through * pbrSpec(gLampPbr, toL));
 #endif
   }
 #ifdef FIELD_LAMP_CACHE
   if (cached) {
     for (uint k = 0u; k < 8u; ++k) {
-      if (kept[k] != was[k]) table[k < 4u ? at + k : atHi + k - 4u] = kept[k];
+      if (kept[k] != was[k]) table[texelRemap(k < 4u ? at + k : atHi + k - 4u, TEXEL_SLOTS)] = kept[k];
     }
   }
 #endif
+  if (cut >= 0.0) sum += rest * (restOf > 0.0 ? restSeen / restOf : 1.0);
 #ifdef FIELD_LAMP_PBR
   gLampSpec *= fieldLampList[0].y;
 #endif

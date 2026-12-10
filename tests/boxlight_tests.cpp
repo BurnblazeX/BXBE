@@ -349,7 +349,7 @@ TEST_CASE("lights are placed on tiles and taken off them") {
   CHECK(Light{}.levelAt(12.01) == LightLevel::Dark);
 }
 
-TEST_CASE("a carried torch follows its holder, a texel at a time, after the placed ones") {
+TEST_CASE("a carried torch follows its holder, a millimetre at a time, after the placed ones") {
   World w;
   Part stone;
   stone.material = materialId("stone");
@@ -367,9 +367,9 @@ TEST_CASE("a carried torch follows its holder, a texel at a time, after the plac
   CHECK(lights.all().back().kind == "held torch");  // still last
   const uint64_t r = lights.revision();
   lights.setCarried(torchHeld({1 + kMoveStep / 2, 0.75, 1}, 0));
-  CHECK(lights.revision() == r);  // under a texel: not moved
+  CHECK(lights.revision() == r);  // under a step: not moved
   const uint64_t walked = lights.walkRevision();
-  lights.setCarried(torchHeld({1 + kMoveStep, 0.75, 1}, 0));
+  lights.setCarried(torchHeld({1 + 2 * kMoveStep, 0.75, 1}, 0));
   CHECK(lights.revision() != r);
   CHECK(lights.walkRevision() == walked);  // moved, but not walked to again
   lights.setCarried(torchHeld({1 + kWalkStep, 0.75, 1}, 0));

@@ -284,8 +284,8 @@ bool TerrainPass::create(Gpu& gpu) {
       {1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, kLightStages, nullptr},
       {2, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1, kLightStages, nullptr},
       {3, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},   // the terrain art
-      {4, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},   // the sprite sheets
-      {5, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},   // the shadow cards
+      {4, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 1, VK_SHADER_STAGE_FRAGMENT_BIT | VK_SHADER_STAGE_COMPUTE_BIT, nullptr},   // the sprite sheets
+      {5, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_FRAGMENT_BIT | VK_SHADER_STAGE_COMPUTE_BIT, nullptr},   // the shadow cards and rigs' boxes (rig.slang lightMain too)
       {6, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, kLightStages, nullptr},   // the sun's tint
       {7, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, kLightStages, nullptr},  // the lift
       {8, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_FRAGMENT_BIT | VK_SHADER_STAGE_COMPUTE_BIT, nullptr},  // the room meter (Tier B lights it: fieldroom.slang)
@@ -303,14 +303,14 @@ bool TerrainPass::create(Gpu& gpu) {
       {20, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},  // its view
       {21, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT | VK_SHADER_STAGE_COMPUTE_BIT, nullptr},  // the sun map
       {22, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_FRAGMENT_BIT | VK_SHADER_STAGE_COMPUTE_BIT, nullptr},  // its numbers
-      {23, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},  // the sheets' silhouette distances
+      {23, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 1, VK_SHADER_STAGE_FRAGMENT_BIT | VK_SHADER_STAGE_COMPUTE_BIT, nullptr},  // the sheets' silhouette distances
       {24, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, kLightStages, nullptr},  // Tier B's lights (the leaves' vertices: the smoke on their way)
       {25, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, kLightStages, nullptr},  // GI's cache (read: gicommon.slang GI_READ)
       {26, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},  // the art, filtered far off
       {27, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},  // the key pass's far filtering, for the read
       {28, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},  // the art's normals and specular (pbr.slang)
       {29, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},  // the model atlas's
-      {30, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},  // the rigs' posed faces
+      {30, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT | VK_SHADER_STAGE_COMPUTE_BIT, nullptr},  // the rigs' posed faces; Tier B their texels' light (rig.slang lightMain)
       {31, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr}};  // their skins
   VkDescriptorSetLayoutCreateInfo dsl{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
   dsl.bindingCount = 32;
@@ -458,11 +458,11 @@ bool TerrainPass::create(Gpu& gpu) {
   if (!createSky()) return false;
   if (!createSunMap()) return false;
   if (!createRigs(gpu)) return false;
-  // The shadow cards: a header (x the count) and two vec4 a card, filled each
-  // frame by vkCmdUpdateBuffer.
+  // The shadow cards: a header (x the count) and two vec4 a card, then the
+  // rigs' boxes (rigs.h appendRigBoxes), filled each frame by vkCmdUpdateBuffer.
   {
     VkBufferCreateInfo bi{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
-    bi.size = sizeof(float) * 4 * (1 + 2 * kMaxSpriteCards);
+    bi.size = sizeof(float) * 4 * (1 + 2 * kMaxSpriteCards + 2 * kMaxShadowRigs) + sizeof(float) * kRigBoxFloats * kMaxRigBoxes;
     bi.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
     VmaAllocationCreateInfo ai{};
     ai.usage = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE;
@@ -718,7 +718,7 @@ bool TerrainPass::buildPipeline(const ShaderLibrary& shaders, const PipelineCach
       {3, 0, VK_FORMAT_R32_UINT, offsetof(TerrainVertex, look)},
       {4, 0, VK_FORMAT_R32G32B32A32_UINT, offsetof(TerrainVertex, ao)}};
   enum class Kind { Solid, Blend, Sprite, Marker, Smoke, Model, ModelBlend, Leaves, Outline, Path,
-                    Key, KeyModel, Shade, ShadeModel, Read, Sky, SunMap, SunMapModel, Rig };
+                    Key, KeyModel, Shade, ShadeModel, Read, Sky, SunMap, SunMapModel, Rig, GlassKey, GlassShade };
   // One of the four: the terrain's solid and cut-out faces, its translucent
   // ones (blended, not writing depth), the sprites (no vertex buffer, both
   // sides), the hover border (no vertex buffer, both sides, blended).
@@ -734,12 +734,13 @@ bool TerrainPass::buildPipeline(const ShaderLibrary& shaders, const PipelineCach
     stages[0].pSpecializationInfo = stages[1].pSpecializationInfo = scaleSpecialization(fieldSun_);
     VkPipelineVertexInputStateCreateInfo vertexInput{VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO};
     const bool key = kind == Kind::Key || kind == Kind::KeyModel;
-    const bool shade = kind == Kind::Shade || kind == Kind::ShadeModel;
+    const bool shade = kind == Kind::Shade || kind == Kind::ShadeModel || kind == Kind::GlassShade;
+    const bool glassKey = kind == Kind::GlassKey;  // one target, depth tested not written
     const bool read = kind == Kind::Read;
     const bool skyDraw = kind == Kind::Sky;  // a full-screen triangle where the depth is still far
     const bool sunMap = kind == Kind::SunMap || kind == Kind::SunMapModel;  // terrain_sunmap.cpp
     const bool terrain = kind == Kind::Solid || kind == Kind::Blend || kind == Kind::Key || kind == Kind::Shade ||
-                         kind == Kind::SunMap;
+                         kind == Kind::SunMap || glassKey || kind == Kind::GlassShade;
     if (terrain) {
       vertexInput.vertexBindingDescriptionCount = 1;
       vertexInput.pVertexBindingDescriptions = &binding;
@@ -764,7 +765,7 @@ bool TerrainPass::buildPipeline(const ShaderLibrary& shaders, const PipelineCach
     depth.depthTestEnable = !read;  // the shade pass: against the key pass's depth, not writing
     const bool blended =
         kind == Kind::Blend || kind == Kind::Marker || kind == Kind::ModelBlend || kind == Kind::Outline || kind == Kind::Path;
-    depth.depthWriteEnable = shade || read || skyDraw ? VK_FALSE : (blended && kind != Kind::Path ? VK_FALSE : VK_TRUE);
+    depth.depthWriteEnable = shade || read || skyDraw || glassKey ? VK_FALSE : (blended && kind != Kind::Path ? VK_FALSE : VK_TRUE);
     // Reversed Z; the path strictly, so a pixel it's drawn once stays drawn once.
     depth.depthCompareOp = kind == Kind::Path || sunMap ? VK_COMPARE_OP_GREATER : VK_COMPARE_OP_GREATER_OR_EQUAL;
     VkPipelineColorBlendAttachmentState attachment{};
@@ -801,7 +802,7 @@ bool TerrainPass::buildPipeline(const ShaderLibrary& shaders, const PipelineCach
     gp.pColorBlendState = &blend;
     gp.pDynamicState = &dynamic;
     gp.layout = layout_;
-    gp.renderPass = key ? keyRenderPass_ : shade ? shadeRenderPass_ : read ? loadRenderPass_ : sunMap ? sunMapRenderPass_ : renderPass_;
+    gp.renderPass = key ? keyRenderPass_ : glassKey ? glassKeyRenderPass_ : shade ? shadeRenderPass_ : read ? loadRenderPass_ : sunMap ? sunMapRenderPass_ : renderPass_;
     VkPipeline built = VK_NULL_HANDLE;
     if (vkCreateGraphicsPipelines(dev, cache.handle(), 1, &gp, nullptr, &built) != VK_SUCCESS) {
       log::error("the {} pipeline didn't build", fs);
@@ -829,6 +830,10 @@ bool TerrainPass::buildPipeline(const ShaderLibrary& shaders, const PipelineCach
     ok = build("terrain.vert", "terrain.keycut", Kind::Key, &keyCutPipeline_) && ok;
     ok = build("model.vert", "model.key", Kind::KeyModel, &keyModelPipeline_) && ok;
     ok = build("terrain.vert", "terrain.shade", Kind::Shade, &shadePipeline_) && ok;
+    if (fieldSun_) {  // the glass's sun and lights, a texel's once (Tier B)
+      ok = build("terrain.vert", "terrain.keyglass", Kind::GlassKey, &glassKeyPipeline_) && ok;
+      ok = build("terrain.vert", "terrain.shadeglass", Kind::GlassShade, &glassShadePipeline_) && ok;
+    }
     ok = build("model.vert", "model.shade", Kind::ShadeModel, &shadeModelPipeline_) && ok;
     ok = build("texel.read.vert", "texel.read.frag", Kind::Read, &readPipeline_) && ok;
     ok = buildInsertPipeline(shaders, cache) && ok;
@@ -876,8 +881,9 @@ bool TerrainPass::buildPipeline(const ShaderLibrary& shaders, const PipelineCach
       smokeFieldPipeline_ = built;
       smokeFieldDue_ = true;
     }
-    // The room meter, from the field (fieldroom.slang).
-    for (auto [name, slot] : {std::pair{"room.field", &fieldRoomPipeline_}, std::pair{"room.fieldease", &fieldRoomEasePipeline_}}) {
+    // The room meter, from the field (fieldroom.slang); the rigs' texels' light (rig.slang).
+    for (auto [name, slot] : {std::pair{"room.field", &fieldRoomPipeline_}, std::pair{"room.fieldease", &fieldRoomEasePipeline_},
+                              std::pair{"rig.light", &rigLightPipeline_}}) {
       cp.stage.module = shaders.module(name);
       VkPipeline made = VK_NULL_HANDLE;
       if (vkCreateComputePipelines(dev, cache.handle(), 1, &cp, nullptr, &made) != VK_SUCCESS) {
@@ -2398,6 +2404,7 @@ void TerrainPass::writeModelHits(const std::vector<int32_t>& quads) {
 // reflectMain): the model faces (29) and their index (30), the terrain art
 // (31) and its maps (32), the model atlas (33) and its maps (34).
 void TerrainPass::writeReflectSet() {
+  writeRigKernelSet();
   // Before the images are made (and after they're gone): written once they are.
   if (!sunSet_ || !albedo_.view() || !pbrMaps_.view() || !modelAtlas_.view() || !modelPbr_.view()) return;
   if (!modelHits_) {
@@ -2558,6 +2565,26 @@ bool TerrainPass::recordFieldLamps(VkCommandBuffer cmd) {
     a[8] = static_cast<float>(lane);
     a[9] = lane >= 0 ? static_cast<float>(fieldLampGen_[lane]) : 0.0f;
   }
+  // GI's entries keep the sum of every light but the carried one (taken
+  // fresh, texelgi.slang): its stamp moves on when any of the rest changes
+  // (FNV-1a over their where, radius, colour and reach), the strength or the field.
+  uint64_t hash = 1469598103934665603ull;
+  const auto mix = [&](const void* p, size_t n) {
+    for (size_t k = 0; k < n; ++k) hash = (hash ^ static_cast<const uint8_t*>(p)[k]) * 1099511628211ull;
+  };
+  int carriedAt = -1;
+  for (size_t i = 0; i < fieldLamps_.size(); ++i) {
+    if (fieldLamps_[i].key == "carried") {
+      carriedAt = static_cast<int>(i);
+      continue;
+    }
+    mix(&data[4 * (1 + 3 * i)], 8 * sizeof(float));
+  }
+  mix(&strength, sizeof(strength));
+  mix(&fieldChanges_, sizeof(fieldChanges_));
+  if (hash != fieldLampStaticHash_) fieldLampStaticHash_ = hash, ++fieldLampStamp_;
+  data[2] = static_cast<float>(fieldLampStamp_ % 65535 + 1);  // 1-65535: GI's entries keep their lights' sum while it holds
+  data[3] = static_cast<float>(carriedAt + 1);
   VkBufferMemoryBarrier b{VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER};
   b.srcQueueFamilyIndex = b.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
   b.buffer = fieldLampsBuffer_;
@@ -2763,7 +2790,7 @@ void TerrainPass::recordFieldRoom(VkCommandBuffer cmd) {
   vkCmdPushConstants(cmd, leafLightLayout_, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(push), &push);
   if (levels > 0) {
     vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, fieldRoomPipeline_);
-    vkCmdDispatch(cmd, 64 * 64 / 64, static_cast<uint32_t>(levels), 1);
+    vkCmdDispatch(cmd, 64 * 64 / 64 / 8, static_cast<uint32_t>(levels), 1);  // a thread a run of 8 columns (fieldroom.slang kRoomShare)
     mb.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
     vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &mb, 0,
                          nullptr, 0, nullptr);
@@ -2993,12 +3020,17 @@ void TerrainPass::record(VkCommandBuffer cmd, VkExtent2D extent) {
   // This frame's shadow cards, after the last frames' reads of them.
   {
     GPU_ZONE("cards");
-    const size_t count = std::min<size_t>(frame_.sprites.size(), kMaxSpriteCards);
+    // A sprite a rig stands in casts no card: the rig's boxes do.
+    std::vector<const SpriteDraw*> carded;
+    for (const SpriteDraw& s : frame_.sprites) {
+      if (!s.hidden && carded.size() < static_cast<size_t>(kMaxSpriteCards)) carded.push_back(&s);
+    }
+    const size_t count = carded.size();
     std::vector<float> cards(4 * (1 + 2 * count), 0.0f);
     cards[0] = static_cast<float>(count);
     cards[1] = spriteHalfWidth_;  // the contact discs' radius, in pixels (cardshadow.slang spriteContact)
     for (size_t i = 0; i < count; ++i) {
-      const SpriteDraw& s = frame_.sprites[i];
+      const SpriteDraw& s = *carded[i];
       float* c = &cards[4 * (1 + 2 * i)];
       c[0] = static_cast<float>(s.feet.x);
       c[1] = static_cast<float>(s.feet.y);
@@ -3008,6 +3040,39 @@ void TerrainPass::record(VkCommandBuffer cmd, VkExtent2D extent) {
       c[5] = static_cast<float>(s.column);
       c[6] = static_cast<float>(s.shadowRow);
       c[7] = static_cast<float>(spriteFeetRow_);
+    }
+    // The rigs' boxes (shaders/rigshadow.slang): [0].z rigs from float4 [0].w,
+    // two float4 each (sphere; first box's float4, boxes), then the boxes.
+    if (albedoRigs_ != rigGeneration_ || rigAlbedo_.size() != rigSkins_.size()) {
+      rigAlbedo_.clear();
+      for (const Rig* r : rigSkins_) rigAlbedo_.push_back(r ? rigCubeAlbedo(*r) : std::vector<float>{});
+      albedoRigs_ = rigGeneration_;
+    }
+    {
+      std::vector<float> boxes;
+      std::vector<std::array<float, 8>> rigs;
+      for (size_t ri = 0; ri < frame_.rigs.size(); ++ri) {
+        const RigDraw& d = frame_.rigs[ri];
+        const auto it = std::find(rigSkins_.begin(), rigSkins_.end(), d.rig);
+        if (!d.rig || it == rigSkins_.end() || rigs.size() >= kMaxShadowRigs) continue;
+        const size_t had = boxes.size() / kRigBoxFloats;
+        Vec3 centre;
+        double radius = 0;
+        const size_t n = appendRigBoxes(*d.rig, d.pose, d.place, rigAlbedo_[it - rigSkins_.begin()],
+                                        ri < rigCubeFaces_.size() ? rigCubeFaces_[ri] : std::vector<RigCubeFaces>{},
+                                        kMaxRigBoxes - had, boxes, centre, radius);
+        if (!n) continue;
+        rigs.push_back({static_cast<float>(centre.x), static_cast<float>(centre.y), static_cast<float>(centre.z),
+                        static_cast<float>(radius), static_cast<float>(had), static_cast<float>(n), 0.0f, 0.0f});
+      }
+      const size_t rigAt = cards.size() / 4, boxAt = rigAt + 2 * rigs.size();
+      cards[2] = static_cast<float>(rigs.size());
+      cards[3] = static_cast<float>(rigAt);
+      for (auto& r : rigs) {
+        r[4] = static_cast<float>(boxAt + 5 * static_cast<size_t>(r[4]));  // the first box's float4
+        cards.insert(cards.end(), r.begin(), r.end());
+      }
+      cards.insert(cards.end(), boxes.begin(), boxes.end());
     }
     VkBufferMemoryBarrier b{VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER};
     b.srcQueueFamilyIndex = b.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
@@ -3027,9 +3092,13 @@ void TerrainPass::record(VkCommandBuffer cmd, VkExtent2D extent) {
     // when they moved, or the walks laid the sun over them again.
     // After a rolled slice of the sun's walks, the cards over just those cells.
     const double now = std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
-    if (cardsDirty_ || cards != lastCards_) cardsMovedAt_ = now;
+    // Moved: the cards, or the rigs' boxes by a centimetre or so (a breath
+    // shouldn't redo the cells every frame).
+    std::vector<float> moved = cards;
+    for (size_t i = 4 * (1 + 2 * count); i < moved.size(); ++i) moved[i] = std::round(moved[i] * 64.0f) / 64.0f;
+    if (cardsDirty_ || moved != lastCards_) cardsMovedAt_ = now;
     // Every cell while they move and for the fade after (the shadows easing).
-    const bool cardsAll = cardsDirty_ || cards != lastCards_ || now - cardsMovedAt_ <= kCardFade + 0.05;
+    const bool cardsAll = cardsDirty_ || moved != lastCards_ || now - cardsMovedAt_ <= kCardFade + 0.05;
     // Only the cells the shadows can reach: each card swept away from the sun
     // to the floor (boxlight.h cardShadowBox), however long the shadow, with
     // the last pass's box so a shadow moved off its cells clears. Global light
@@ -3044,7 +3113,8 @@ void TerrainPass::record(VkCommandBuffer cmd, VkExtent2D extent) {
       for (int a = 0; a < 3; ++a) (*box)[0][a] = std::min((*box)[0][a], lo[a]), (*box)[1][a] = std::max((*box)[1][a], hi[a]);
     };
     if (light_) {
-      for (size_t i = 0; i < count; ++i) {
+      // Every sprite, a rig's hidden one too: its frame is as tall and wide as the rig.
+      for (size_t i = 0; i < std::min<size_t>(frame_.sprites.size(), kMaxSpriteCards); ++i) {
         std::array<int, 3> lo{}, hi{};
         if (!cardShadowBox(region_, frame_.sprites[i].feet, spriteFeetRow_, kCardFramePixels, frame_.sunDir, lo, hi)) continue;
         for (int a = 0; a < 3; ++a) lo[a] += region_.box0[a], hi[a] += region_.box0[a];
@@ -3075,7 +3145,7 @@ void TerrainPass::record(VkCommandBuffer cmd, VkExtent2D extent) {
       // The cells left shaded: this pass's box when it went over all of the
       // last one's, else (a rolled slice) both.
       cardBox_ = cardsAll ? shadows : box;
-      lastCards_ = cards;
+      lastCards_ = moved;
       cardsDirty_ = false;
       if (n) {
         VkMemoryBarrier mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
@@ -3118,7 +3188,14 @@ void TerrainPass::record(VkCommandBuffer cmd, VkExtent2D extent) {
                       readPipeline_ && keyFramebuffer_ && shadeFramebuffer_ && table_ && pixelSlots_ &&
                       cacheExtent_.width == extent.width && cacheExtent_.height == extent.height;
   Push push{};
-  push.misc[1] = static_cast<float>(extent.width);
+  // The picture's width, and over it (from bit 13) the frame's tag the insert claims slots with
+  // (texeltable.slang texelClaim; recordCache counts the frame on, hence the + 1).
+  // Bit 22: this frame's glass texels are claimed, their sun and lights worked out once
+  // (terrain.slang fsShadeGlass), while their pixels' slots (from 2 x slots) fit the claims' 2^23.
+  glassClaimed_ = cached && (skip_ & 32768u) == 0 && blendCount_ && blendVertices_ && glassKeyPipeline_ &&
+                  glassShadePipeline_ && glassKeyFramebuffer_ &&
+                  2 * uint64_t{slots_} + uint64_t{extent.width} * extent.height < (uint64_t{1} << 23);
+  push.misc[1] = static_cast<float>(extent.width + (((cacheFrame_ + 1) & kClaimTagMask) << 13) + (glassClaimed_ ? 1u << 22 : 0u));
   push.misc[2] = static_cast<float>(4 * slots_);  // where the texel table's data start
   // GI's gain for a texel the cache has no slot for (it reads the bounce itself), 0 with no GI this frame.
   push.misc[3] = giRan_ ? static_cast<float>(frame_.giStrength) : 0.0f;
@@ -3147,6 +3224,7 @@ void TerrainPass::record(VkCommandBuffer cmd, VkExtent2D extent) {
     recordSkyUploads(cmd);  // outside the render pass
   }
   if (cached) recordCache(cmd, extent, &push, sizeof(push), kPushStages);
+  if (drawing) recordRigLight(cmd, &push, sizeof(push));
   VkRenderPassBeginInfo rb{VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO};
   rb.renderPass = cached ? loadRenderPass_ : renderPass_;
   rb.framebuffer = framebuffer_;
@@ -3199,6 +3277,7 @@ void TerrainPass::record(VkCommandBuffer cmd, VkExtent2D extent) {
     }
     // ... and the faces lifted blocks hid.
     if (revealedCount_) {
+      GPU_ZONE("draw: revealed");
       // Their own pipeline (the cut faces'): after the read, the bound one is a fullscreen triangle's.
       vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline_);
       vkCmdPushConstants(cmd, layout_, kStages, 0, sizeof(push), &push);
@@ -3311,6 +3390,7 @@ void TerrainPass::record(VkCommandBuffer cmd, VkExtent2D extent) {
     }
     // ... and the models' translucent faces, farthest first (after the solid quads in their buffer).
     if (modelBlendPipeline_ && modelQuadCount_ > modelSolidCount_) {
+      GPU_ZONE("draw: model translucent");
       vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, modelBlendPipeline_);
       vkCmdPushConstants(cmd, layout_, kStages, 0, sizeof(push), &push);
       vkCmdDraw(cmd, 6 * (modelQuadCount_ - modelSolidCount_), 1, 6 * modelSolidCount_, 0);
@@ -3591,9 +3671,9 @@ void TerrainPass::destroy() {
   destroySunMap();
   for (VkPipeline* p : {&pipeline_, &opaquePipeline_, &blendPipeline_, &spritePipeline_, &markerPipeline_, &outlinePipeline_, &pathPipeline_, &smokePipeline_, &skyPipeline_,
                         &sunPipeline_, &composePipeline_, &smokeLightPipeline_, &roomPipeline_, &roomEasePipeline_,
-                        &fieldRoomPipeline_, &fieldRoomEasePipeline_,
+                        &fieldRoomPipeline_, &fieldRoomEasePipeline_, &rigLightPipeline_,
                         &lampPipeline_, &cardPipeline_, &modelPipeline_, &modelBlendPipeline_, &rigPipeline_, &leafPipeline_, &leafLightPipeline_,
-                        &smokeFieldPipeline_, &keyPipeline_, &keyCutPipeline_, &keyModelPipeline_, &shadePipeline_, &shadeModelPipeline_, &readPipeline_,
+                        &smokeFieldPipeline_, &keyPipeline_, &keyCutPipeline_, &keyModelPipeline_, &shadePipeline_, &glassKeyPipeline_, &glassShadePipeline_, &shadeModelPipeline_, &readPipeline_,
                         &carryBricksPipeline_, &carryRunsPipeline_}) {
     if (*p) vkDestroyPipeline(dev, *p, nullptr);
     *p = VK_NULL_HANDLE;

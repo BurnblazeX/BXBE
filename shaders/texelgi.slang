@@ -55,6 +55,43 @@
 [[vk::binding(26, 0)]] Texture2DArray<float> sheetDist;
 [[vk::binding(28, 0)]] Texture2DArray<float4> sheets;  // sRGB, read linear
 #include "lightcards.slang"
+// The rigs' posed faces, then their texels' light as rig.slang lightMain lit
+// them this frame (render/rigs.h), and their skins.
+[[vk::binding(35, 0)]] StructuredBuffer<float4> rigFaces;
+[[vk::binding(36, 0)]] Texture2DArray<float4> rigSkins;  // sRGB, read linear
+static const uint kRigLightAt = 6u * 1024u;  // rig.slang's
+
+// Where a ray hit a rig's box (rigshadow.slang rigHit: the box, the face it
+// went in by) at p: that face's texel on its own grid (as rig.slang fsMain
+// finds it). 2: L the light leaving it, its skin's albedo / pi times its
+// light (a light's cube: the albedo, unlit); 1: only its albedo and normal
+// (its light isn't worked out: past kMaxRigTexels); 0: no face there.
+uint rigHitLight(float3 p, uint box, uint face, out float3 L, out float3 albedo, out float3 n) {
+  L = float3(0.0, 0.0, 0.0);
+  albedo = L;
+  n = float3(0.0, 1.0, 0.0);
+  if (face > 5u) return 0u;
+  const uint mask = uint(cards[box + 4u].y);
+  if (((mask >> face) & 1u) == 0u) return 0u;
+  const uint q = 6u * (uint(cards[box + 4u].x) + countbits(mask & ((1u << face) - 1u)));
+  const float4 f0 = rigFaces[q], f1 = rigFaces[q + 1u], f2 = rigFaces[q + 2u], f3 = rigFaces[q + 3u], f4 = rigFaces[q + 4u],
+               f5 = rigFaces[q + 5u];
+  const float2 st = saturate(float2(dot(p - f0.xyz, f1.xyz) / max(dot(f1.xyz, f1.xyz), 1e-12),
+                                    dot(p - f0.xyz, f2.xyz) / max(dot(f2.xyz, f2.xyz), 1e-12)));
+  const float2 size = max(float2(max(abs(f3.x), abs(f3.y)), max(abs(f3.z), abs(f3.w))), float2(1.0, 1.0));
+  const float2 tx = min(floor(st * size), size - 1.0);
+  const float2 c = (tx + 0.5) / size;
+  const float2 pixel = float2(f1.w, f2.w) + f3.xy * c.x + f3.zw * c.y;
+  albedo = rigSkins.Load(int4(int2(floor(pixel)), int(f0.w), 0)).rgb;
+  n = f4.xyz;
+  if (f4.w > 1.5) {
+    L = albedo;
+    return 2u;
+  }
+  if (f4.w < 0.5) return 1u;
+  L = albedo / kRigPi * rigFaces[kRigLightAt + uint(f5.w) + uint(tx.y) * uint(size.x) + uint(tx.x)].rgb;
+  return 2u;
+}
 #define FIELD_LAMP_CARDS
 #define FIELD_LAMP_SMOKE
 #include "fieldlamp.slang"
@@ -144,12 +181,14 @@ void argsMain(uint3 lid: SV_GroupThreadID) {
     gi[11] = params.giMask;
   }
   const uint c = j / 8u, r = j % 8u;
-  const uint count = min(uint(cards[0].x), kGiCards);
+  const uint count = min(uint(cards[0].x + cards[0].z), kGiCards);  // the cards, then the rigs (rigshadow.slang)
   float4 lane = float4(0.0, 0.0, 0.0, 0.0);
   float3 chest = float3(0.0, 0.0, 0.0);
   const bool smoky = clouds.head.y > 0.5;
   if (c < count) {
-    chest = cards[1u + 2u * c].xyz + float3(0.0, 0.5 * kFrame / kPixelsPerMetre, 0.0);
+    const uint cardCount = uint(cards[0].x);
+    chest = c < cardCount ? cards[1u + 2u * c].xyz + float3(0.0, 0.5 * kFrame / kPixelsPerMetre, 0.0)
+                          : cards[uint(cards[0].w) + 2u * (c - cardCount)].xyz;  // a rig's: its boxes' sphere's centre
     const float3 up = float3(0.0, 1.0, 0.0);
     const int3 tiles = fieldTileCount();
     const float3 D = float3(tiles * kFieldVoxels);
@@ -202,7 +241,7 @@ void argsMain(uint3 lid: SV_GroupThreadID) {
 uint giFindTexel(uint2 key) {
   for (uint i = 0u; i < 128u; ++i) {
     const uint s = (key.x + i) & params.mask;
-    const uint check = table[s * 4u];
+    const uint check = table[texelRemap(s * 4u, TEXEL_SLOTS)];
     if (check == key.y) return s;
     if (check == 0u) break;
   }
@@ -221,7 +260,7 @@ bool giHitLight(float3 p, float3 n, uint f, bool ask, out float3 L) {
   uint t = giFindTexel(texelKey(c, f));
   if (t == kGiNone) t = giFindTexel(texelKey(c, f + 8u));
   if (t != kGiNone) {
-    L = rgbValue(table[params.data / 4u * 20u + t]);
+    L = rgbValue(table[texelRemap(params.data / 4u * 20u + t, TEXEL_SLOTS)]);
     return true;
   }
   const int3 cell = giCellOf(p - n * (giCellMetres() * 0.25));
@@ -239,7 +278,9 @@ float giLuma(float3 c) { return dot(c, float3(0.2126, 0.7152, 0.0722)); }
 // each upright at its feet, turned to p, showing the row p sees (as
 // lightCards turns one to a light); a hit where its frame's texel is opaque.
 // L the light leaving it there (the texel's albedo / pi times the card's
-// light, cardsMain), t how far. false: none.
+// light, cardsMain), t how far. false: none. Then the rigs' boxes
+// (rigshadow.slang rigHit): the texel there as the rig lit it (rigHitLight),
+// else its albedo / pi times the rig's light (its slot after the cards').
 bool giCardHit(float3 p, float3 d, float tMax, out float3 L, out float t) {
   L = float3(0.0, 0.0, 0.0);
   t = tMax;
@@ -276,6 +317,24 @@ bool giCardHit(float3 p, float3 d, float tMax, out float3 L, out float t) {
     t = tc;
     found = true;
   }
+  float tr;
+  float3 albedo;
+  uint rig, box, face;
+  if (cards[0].z > 0.5 && rigHit(p, d, t, tr, albedo, rig, box, face)) {
+    float3 Lr, ar, nr;
+    const uint known = rigHitLight(p + d * tr, box, face, Lr, ar, nr);
+    if (known == 2u) {
+      L = Lr;
+    } else if (uint(cards[0].x) + rig < kGiCards) {
+      const uint w = giCardAt(uint(cards[0].x) + rig);
+      const float3 E = float3(halfValue(gi[w] & 0xFFFFu), halfValue(gi[w] >> 16), halfValue(gi[w + 1u] & 0xFFFFu));
+      L = (known == 1u ? ar : albedo) / kGiPi * E;
+    } else {
+      L = float3(0.0, 0.0, 0.0);
+    }
+    t = tr;
+    found = true;
+  }
   return found;
 }
 
@@ -307,7 +366,9 @@ groupshared float4 giRayLight[64];  // a ray's bounce (rgb) and whether it count
 groupshared float4 giRayMisc[64];   // its sky, its AO, whether it started inside; lanes 0-3: the cards on the quarter's sun (w)
 groupshared float4 giRaySky[64];    // its sky's tint x it (rgb)
 groupshared float3 giRayWay[64];    // its bounce's luminance along its way, over its cosine (the first moment's estimate)
-groupshared float4 giLaneSun[64];   // lanes 0-3: a quarter's sun (w) and tint x it (rgb); lane 4: the lights (rgb); 5, 6: the smoke on the sun, the sky (w)
+groupshared float3 giLaneLamp[64];  // the lights this lane took (gLampFirst its index), summed by lane 0
+groupshared float3 giCarried[4];    // an entry's carried light, fresh each update (lane 15's)
+groupshared float4 giLaneSun[64];   // lanes 0-3: a quarter's sun (w) and tint x it (rgb); 5, 6: the smoke on the sun, the sky (w)
 
 [shader("compute")]
 [numthreads(64, 1, 1)]
@@ -353,9 +414,12 @@ void updateMain(uint3 id: SV_DispatchThreadID, uint3 lid: SV_GroupThreadID) {
   const uint w9 = live ? gi[a + 9u] : 0u, made = live ? gi[a + 11u] : 0u;
   const uint slices = max((params.giFlags >> 8) & 0xFFu, 1u);
   const bool retake = made == 0u || ((made != params.epoch + 1u || (w9 & 2u) != 0u) && ((params.frame / slices + slot) & 3u) == 0u);
+  const uint lampGen = uint(fieldLampList[0].z), w15 = live ? gi[a + 15u] : 0u;
+  const bool lampRetake = count == 0u || (w15 >> 16) != lampGen || ((params.frame / slices + slot) & 7u) == 0u;
   float4 lane = float4(0.0, 0.0, 0.0, 0.0);
   float4 rayLight = float4(0.0, 0.0, 0.0, 0.0), rayMisc = float4(0.0, 0.0, 0.0, 1.0), raySky = float4(0.0, 0.0, 0.0, 0.0);
   float3 rayWay = float3(0.0, 0.0, 0.0);
+  float3 lampPart = float3(0.0, 0.0, 0.0);
   const bool smoky = clouds.head.y > 0.5;
   if (i == 5u || i == 6u) lane.w = 1.0;  // no smoke
   if (live && inField) {
@@ -431,13 +495,34 @@ void updateMain(uint3 id: SV_DispatchThreadID, uint3 lid: SV_GroupThreadID) {
         lane = float4(t * sv, sv);
       }
       // The cards on it, fresh (they move): lightCards toward a far point on the sun's way, as wide as the disc.
-      if (cards[0].x > 0.5) rayMisc.w = lightCards(pq, pq + L * 64.0, 64.0 * asfloat(fieldTiles[9]));
+      if (anyCasters()) rayMisc.w = lightCards(pq, pq + L * 64.0, 64.0 * asfloat(fieldTiles[9]));
     }
     const float3 pm = leaf ? mid : giOnSurface(mid, n, tiles);
     // Tier B's lights at the face's middle, fresh, with the cards (one ray a light: averaged over updates).
-    if (i == 4u && fieldLampList[0].x > 0.5) {
+    // Each lane takes every 16th light, from its own index: when the list
+    // changed since they were taken (uploaded again: a light moved, came or
+    // went, the field changed), for a new entry, and in an eighth of the
+    // updates (the cards on them move); else as kept (word 14, 15). The
+    // carried light isn't kept (it moves a texel at a time, and the rest
+    // would be taken again each time): lane 15 takes it fresh each update.
+    const int carried = int(fieldLampList[0].w) - 1;
+    if (fieldLampList[0].x > 0.5 && lampRetake) {
       gLampDisc = false;
-      lane = float4(fieldLampsAt(pm, n, cards[0].x > 0.5), 0.0);
+      gLampFirst = int(i);
+      gLampStride = int(kGiRays);
+      gLampSkip = carried;
+      lampPart = fieldLampsAt(pm, n, anyCasters());
+    }
+    if (i == kGiRays - 1u) {
+      float3 c = float3(0.0, 0.0, 0.0);
+      if (carried >= 0) {
+        gLampDisc = false;
+        gLampFirst = carried;
+        gLampStride = 1 << 20;
+        gLampSkip = -1;
+        c = fieldLampsAt(pm, n, anyCasters());
+      }
+      giCarried[lid.x / kGiRays] = c;
     }
     if (i == 5u && smoky && L.y > 0.0) lane.w = smokeSun(pm + n * 0.01, L);
     if (i == 6u && smoky) lane.w = smokeSky(pm + n * 0.01, n, 8u, params.frame);
@@ -447,6 +532,7 @@ void updateMain(uint3 id: SV_DispatchThreadID, uint3 lid: SV_GroupThreadID) {
   giRayMisc[lid.x] = rayMisc;
   giRaySky[lid.x] = raySky;
   giLaneSun[lid.x] = lane;
+  giLaneLamp[lid.x] = lampPart;
   GroupMemoryBarrierWithGroupSync();
   if (!live || i != 0u) return;
   if (!inField) {
@@ -519,7 +605,16 @@ void updateMain(uint3 id: SV_DispatchThreadID, uint3 lid: SV_GroupThreadID) {
   }
   const uint3 tq = uint3(round(saturate(tint) * 255.0));
   gi[a + 9u] = (tq.x << 8) | (tq.y << 16) | (tq.z << 24) | strayed;  // not buried, the sun not stale
-  const float3 lamp = giLaneSun[base + 4u].rgb;
+  float3 lamp = float3(0.0, 0.0, 0.0);
+  if (lampRetake) {
+    for (uint j = 0u; j < kGiRays; ++j) lamp += giLaneLamp[base + j];
+    gi[a + 14u] = halfBits(lamp.r) | (halfBits(lamp.g) << 16);
+    gi[a + 15u] = halfBits(lamp.b) | (lampGen << 16);
+  } else {
+    const uint w14 = gi[a + 14u];
+    lamp = float3(halfValue(w14 & 0xFFFFu), halfValue(w14 >> 16), halfValue(w15 & 0xFFFFu));
+  }
+  lamp += giCarried[lid.x / kGiRays];
   const float3 E = skyLight(params.sunLight * nl) * tint * (sunV * cardSun * smokeS) +
                    skyIrradiance(n) * (kGiAmbient * V * smokeK) * skyTint + lamp + bounceNew;
   // The albedo of what's just under the surface at the middle (a carpet's, not the floor's under it); leaves' their species'.
@@ -706,7 +801,7 @@ float3 reflectHitLight(float3 c, float3 n, float3 nS, float ao) {
     float3 t;
     float v = fieldSunHard(c, n, L, t);
     if (v > 0.0 && clouds.head.y > 0.5) v *= smokeSun(c + n * 0.01, L);
-    if (v > 0.0 && cards[0].x > 0.5) v *= lightCards(c, c + L * 64.0, 64.0 * asfloat(fieldTiles[9]));
+    if (v > 0.0 && anyCasters()) v *= lightCards(c, c + L * 64.0, 64.0 * asfloat(fieldTiles[9]));
     E += skyLight(params.sunLight * max(dot(nS, L), 0.0)) * t * v;
   }
   // The sky, occluded as GI's entry there sees it (asked for), with its bounce; without one, a few rays of its own.
@@ -726,7 +821,9 @@ float3 reflectHitLight(float3 c, float3 n, float3 nS, float ao) {
   E += skyIrradiance(nS) * (kGiAmbient * ao * lerp(giOn ? params.giFloor : params.sun.w, 1.0, V));
   if (fieldLampList[0].x > 0.5) {
     gLampDisc = false;
-    E += fieldLampsAt(c, nS, cards[0].x > 0.5);
+    gLampMarchMost = true;
+    E += fieldLampsAt(c, nS, anyCasters());
+    gLampMarchMost = false;
   }
   return E;
 }
@@ -738,7 +835,7 @@ void reflectMain(uint3 id: SV_DispatchThreadID) {
   const uint e = 8u + id.x * 5u;
   const uint slot = list[e];
   const uint sa = (params.mask + 1u) * 28u + slot * 4u;
-  const uint sw = table[sa + 1u];
+  const uint sw = table[texelRemap(sa + 1u, TEXEL_SLOTS)];
   const float rough = float((sw >> 24) & 127u) / 127.0;
   if (sw == 0u || rough * rough >= kReflectRoughEnd) return;
   // A debug view in the blend (sky_view, gi_view, pbr_view's normals or specular): left as it showed it.
@@ -747,7 +844,7 @@ void reflectMain(uint3 id: SV_DispatchThreadID) {
   const float3 c = float3(asfloat(list[e + 1u]), asfloat(list[e + 2u]), asfloat(list[e + 3u]));
   const uint w = list[e + 4u];
   const float3 n = normalize(float3(snormOf(w), snormOf(w >> 8), snormOf(w >> 16)));
-  const Pbr p = pbrFromBits(table[sa], sw, n, normalize(sky.camera.xyz - c));
+  const Pbr p = pbrFromBits(table[texelRemap(sa, TEXEL_SLOTS)], sw, n, normalize(sky.camera.xyz - c));
   const float share = pbrRayShare(p);
   if (share <= 0.0) return;
   const int3 tiles = fieldTileCount();
@@ -764,6 +861,23 @@ void reflectMain(uint3 id: SV_DispatchThreadID) {
       if (r[a] != 0.0) exit = min(exit, ((r[a] > 0.0 ? D[a] : 0.0) - o[a]) / r[a]);
     }
     const FieldHit h = fieldMarch(o, r, max(exit, 0.0), (tiles.x + tiles.y + tiles.z) * kFieldVoxels, tiles, 0.0);
+    // A rig nearer than what the field holds (they aren't in it): its texel as
+    // lit this frame (rigHitLight), else lit here, else its albedo in the floor.
+    if (cards[0].z > 0.5) {
+      const float3 wo = fieldWorld(o);
+      float tr;
+      float3 ra;
+      uint rr, rb, rf;
+      if (rigHit(wo, r, (h.hit ? h.t : max(exit, 0.0)) * asfloat(fieldTiles[3]), tr, ra, rr, rb, rf)) {
+        const float3 at = wo + r * tr;
+        float3 Lr, ar, nr;
+        const uint known = rigHitLight(at, rb, rf, Lr, ar, nr);
+        if (known == 1u) Lr = ar / kGiPi * reflectHitLight(at, nr, nr, 1.0);
+        else if (known == 0u) Lr = ra * reflectFloor(-r);
+        L += thr * Lr;
+        break;
+      }
+    }
     if (!h.hit) {
       L += thr * skyRadiance(r, false) * fieldThroughOf(h);  // out of the field
       break;
@@ -793,7 +907,7 @@ void reflectMain(uint3 id: SV_DispatchThreadID) {
     float3 base;
     const uint t = wq > 0.0 ? kGiNone : giFindTexel(texelKey(hc, f + (s.model ? 8u : 0u)));
     if (t != kGiNone) {
-      base = rgbValue(table[params.data / 4u * 20u + t]);  // a rough texel the cache holds: lit as it's seen
+      base = rgbValue(table[texelRemap(params.data / 4u * 20u + t, TEXEL_SLOTS)]);  // a rough texel the cache holds: lit as it's seen
     } else {
       base = s.albedo / kGiPi * reflectHitLight(hc, hn, q.n, q.ao);
     }
@@ -811,8 +925,8 @@ void reflectMain(uint3 id: SV_DispatchThreadID) {
   const float3 add = p.F * share * L;
   if (!any(add > 0.0)) return;
   const uint d = params.data + slot * 4u;
-  const uint w0 = table[d], w1 = table[d + 1u];
+  const uint w0 = table[texelRemap(d, TEXEL_SLOTS)], w1 = table[texelRemap(d + 1u, TEXEL_SLOTS)];
   const float3 base = float3(halfValue(w0 & 0xFFFFu), halfValue(w0 >> 16), halfValue(w1 & 0xFFFFu)) + add;
-  table[d] = halfBits(base.r) | (halfBits(base.g) << 16);
-  table[d + 1u] = halfBits(base.b) | (w1 & 0xFFFF0000u);
+  table[texelRemap(d, TEXEL_SLOTS)] = halfBits(base.r) | (halfBits(base.g) << 16);
+  table[texelRemap(d + 1u, TEXEL_SLOTS)] = halfBits(base.b) | (w1 & 0xFFFF0000u);
 }

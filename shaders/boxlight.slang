@@ -62,6 +62,7 @@ struct Params {
 // The sprites' shadow cards (terrain.slang's layout), their sheets, and per cell 1 where a card shadowed it.
 [[vk::binding(15, 0)]] StructuredBuffer<float4> cards;
 [[vk::binding(16, 0)]] Texture2DArray<float4> sheets;
+#include "rigshadow.slang"  // the rigs' boxes, after the cards
 // Per surface cell, how much a sprite's card shades it, 0..255: eased toward
 // shaded or not over kCardFade (cardMain) while a neighbour's shaded, so a
 // shadow moves smoothly cell to cell; at once otherwise (no ghost).
@@ -287,6 +288,7 @@ void composeMain(uint3 id: SV_DispatchThreadID) {
 // facing the sun, its frame as the sun sees it (cardshadow.slang's test).
 bool cardShades(float3 p) {
   const float3 L = params.sun.xyz;
+  if (cards[0].z > 0.5 && rigBlocks(p, L, 64.0)) return true;  // a rig's boxes (rigshadow.slang)
   const float flat = length(L.xz);
   if (flat < 1e-3) return false;  // straight overhead, a card has no shadow
   const float3 toward = float3(L.x, 0.0, L.z) / flat;

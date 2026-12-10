@@ -15,8 +15,11 @@
 //   Units are model units (24 a block); the model stands on y 0, centred on x
 //   and z. Euler angles in degrees, turned x, then y, then z (three.js 'ZYX').
 //   A bone's frame: its parent's, moved to its pivot, turned by its rotation.
-//   An animation adds to a bone's rotation (x and y negated, as Blockbench's
-//   animator shows them: Bedrock's handedness) and its position (x negated),
+//   A pose's rotation is in Bedrock's handedness (x and y negated: the gait's
+//   turns are written in it), its position x negated. An animation's rotation
+//   keys turn as the groups' own rotations do (so the file's keys are negated
+//   into the pose): the user's keyed poses only read that way (a step's thigh
+//   forward, a held torch's forearm in front), 2026-12-10. It adds them,
 //   and scales it; keyframes linear, smooth (Catmull-Rom), step or bezier, a
 //   keyframe with two data points jumping from the first to the second.
 //   Loop modes: loop (wraps), once (the bone back at rest after the end), hold
@@ -95,6 +98,9 @@ struct Rig {
   std::vector<uint8_t> rgba, normals, specular;
   int width = 0, height = 0;
   double pixelsPerUnit = 1;  // the texture's pixels a uv unit (2 for the characters)
+  // An animated texture: frames stacked down it, each frameHeight pixels, frameSeconds each (1: still).
+  int frames = 1, frameHeight = 0;
+  double frameSeconds = 0;
   std::vector<std::string> warnings;
 
   int bone(std::string_view name) const;  // -1 when there's none

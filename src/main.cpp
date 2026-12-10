@@ -362,9 +362,9 @@ int run(const Args& args, const Store& store) {
   Cvar& renderScale = cvars.addFloat("render_scale", kTouch ? 0.5 : 1.0, 0.25, 1.0,
                                      "the scene's resolution, a fraction of the screen's a side (0.5: a texel 2 x 2 pixels)");
   renderScale.onChange([&](Cvar& c) { renderer.setRenderScale(c.getFloat()); });
-  Cvar& terrainSkip = cvars.addInt("terrain_skip", 0, 0, 32767,
+  Cvar& terrainSkip = cvars.addInt("terrain_skip", 0, 0, 65535,
                                    "profiling: leave out parts of the terrain's shading (1 sprite shadows, 2 glass tint, "
-                                   "4 box light, 8 textures, 16 the cards against lights only, 32 shadow edge smoothing, 64 the leaves' faces (none drawn), 128 the leaves' noise and cut-outs, 256 the trees' wood, 512/1024/2048 the texel cache's key, insert and shade passes, 4096 the art's far filtering, 8192 PBR's maps and highlights, 16384 its reflection rays; add them), then read gpuprofile",
+                                   "4 box light, 8 textures, 16 the cards against lights only, 32 shadow edge smoothing, 64 the leaves' faces (none drawn), 128 the leaves' noise and cut-outs, 256 the trees' wood, 512/1024/2048 the texel cache's key, insert and shade passes, 4096 the art's far filtering, 8192 PBR's maps and highlights, 16384 its reflection rays, 32768 the glass's sun and lights a texel's once (each pixel works them out instead); add them), then read gpuprofile",
                                    CvarSession);
   terrainSkip.onChange([&](Cvar& c) { renderer.setTerrainSkip(static_cast<uint32_t>(c.getInt())); });
   Cvar& fieldView = cvars.addEnum("field_view", "off", {"off", "voxels", "overlay", "bricks", "steps"},
@@ -447,18 +447,23 @@ int run(const Args& args, const Store& store) {
   Cvar& giFloor = cvars.addFloat("gi_floor", 0.05, 0, 0.5,
                                "Tier B's GI: a share of the sky's ambient left however shut in (GI off has 0.1)");
   Cvar& giSlices = cvars.addInt("gi_slices", 2, 1, 64,
-                                "Tier B's GI: a surface cache entry is lit a frame in this many (new ones at once)");
+                                "Tier B's GI: a surface cache entry is lit a frame in at least this many (new ones at once)");
+  Cvar& giHz = cvars.addFloat("gi_hz", 30, 0, 1000,
+                              "Tier B's GI: about how often a second an entry is lit, so a high frame rate spreads it over "
+                              "more frames (up to 8); 0 keeps gi_slices");
   Cvar& giView = cvars.addEnum("gi_view", "off", {"off", "bounce", "entries"},
                                "debug view (Tier B's GI): the bounce alone on a grey surface, or the light leaving the "
                                "surface cache's entries (the half-metre faces the bounce comes from)",
                                CvarSession);
   auto giChanged = [&](Cvar&) {
     const std::string& v = giView.getString();
-    renderer.setGI(giStrength.getFloat(), giFloor.getFloat(), static_cast<int>(giSlices.getInt()), v == "bounce" ? 1 : v == "entries" ? 2 : 0);
+    renderer.setGI(giStrength.getFloat(), giFloor.getFloat(), static_cast<int>(giSlices.getInt()), v == "bounce" ? 1 : v == "entries" ? 2 : 0,
+                   giHz.getFloat());
   };
   giStrength.onChange(giChanged);
   giFloor.onChange(giChanged);
   giSlices.onChange(giChanged);
+  giHz.onChange(giChanged);
   giView.onChange(giChanged);
   giChanged(giView);
   Cvar& pbrView = cvars.addEnum("pbr_view", "off", {"off", "normals", "specular", "reflect"},
@@ -1083,6 +1088,7 @@ int run(const Args& args, const Store& store) {
       sectionMs[PerfGraph::Record] -= wait;
       const double nowMs = 1000.0 * static_cast<double>(end) / ticksPerSecond;
       perfGraph.push(1000.0 * static_cast<double>(end - lastFrameEnd) / ticksPerSecond, sectionMs, wait, nowMs);
+      renderer.noteFrameMs(1000.0 * static_cast<double>(end - lastFrameEnd) / ticksPerSecond);
       lastFrameEnd = end;
       if (renderer.gpuFramesRead() != gpuFramesSeen) {
         gpuFramesSeen = renderer.gpuFramesRead();
