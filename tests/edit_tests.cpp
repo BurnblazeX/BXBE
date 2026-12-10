@@ -34,7 +34,9 @@ TEST_CASE("parts stack on the Grid until the tile is full") {
   REQUIRE(b);
   CHECK(b->count == 2);
   CHECK_FALSE(withPart(&*b, slab(0)));  // that layer's taken
-  CHECK_FALSE(withPart(&*b, slab(1), true));  // a model in the tile keeps a part's room
+  GridCells middle;  // a model's cubes in the middle layer
+  middle.set(static_cast<size_t>(cellAt(1, 1, 1)));
+  CHECK_FALSE(withPart(&*b, slab(1), middle));  // not into a model's cells
   b = withPart(&*b, slab(1));
   REQUIRE(b);
   CHECK(b->count == 3);
@@ -46,6 +48,41 @@ TEST_CASE("parts stack on the Grid until the tile is full") {
   REQUIRE(less);
   CHECK(less->count == 2);
   CHECK_FALSE(withoutPart(*withPart(nullptr, full()), 0));
+}
+
+TEST_CASE("parts pack where their volumes don't meet") {
+  const auto shaped = [](Shape shape, int state, Facing f, int x, int y, int z) {
+    Part p;
+    p.material = materialId("stone");
+    p.shape = shape;
+    p.state = static_cast<uint8_t>(state);
+    p.facing = f;
+    p.at = static_cast<uint8_t>(cellAt(x, y, z));
+    return p;
+  };
+  // A slope a tile high, rising east: the cells over its low side are free.
+  const Part slope = shaped(Shape::Slope, 2, Facing::E, 0, 0, 0);
+  const GridCells taken = partTakenCells(slope);
+  CHECK(taken.test(static_cast<size_t>(cellAt(0, 0, 1))));
+  CHECK(taken.test(static_cast<size_t>(cellAt(2, 2, 1))));
+  CHECK_FALSE(taken.test(static_cast<size_t>(cellAt(0, 1, 1))));
+  CHECK_FALSE(taken.test(static_cast<size_t>(cellAt(0, 2, 1))));
+  auto b = withPart(nullptr, slope);
+  REQUIRE(b);
+  CHECK(withPart(&*b, shaped(Shape::Cube, 0, Facing::None, 0, 2, 0)));
+  CHECK_FALSE(withPart(&*b, shaped(Shape::Cube, 0, Facing::None, 2, 2, 0)));
+  // Steps: a cube in the room over the low step.
+  b = withPart(nullptr, shaped(Shape::Steps, 0, Facing::E, 0, 0, 0));
+  REQUIRE(b);
+  CHECK(withPart(&*b, shaped(Shape::Cube, 0, Facing::None, 0, 2, 1)));
+  // 27 cubes fill a tile; a 28th has no room.
+  std::optional<Block> all;
+  for (int i = 0; i < 27; ++i) {
+    const auto c = atCell(i);
+    all = withPart(all ? &*all : nullptr, shaped(Shape::Cube, 0, Facing::None, c[0], c[1], c[2]));
+    REQUIRE(all);
+  }
+  CHECK(all->count == 27);
 }
 
 TEST_CASE("a click's Grid cell is as near as the part goes") {
@@ -103,7 +140,10 @@ TEST_CASE("a model's cubes take the Grid cells they reach into") {
   stack = *withPart(&stack, slab(1));
   stack = *withPart(&stack, slab(2));
   w.setBlock(0, 0, 0, stack);
-  CHECK_FALSE(occupancy.fits(w, {above}));  // a full tile of parts has no room
+  CHECK_FALSE(occupancy.fits(w, {above}));  // not into the parts' cells
+  w.setBlock(0, 0, 0, *withPart(nullptr, slab(0)));
+  CHECK(occupancy.fits(w, {above}));  // a slab under it leaves it room
+  CHECK(occupancy.tileCells(0, 0, 0).count() == 9);
 }
 
 TEST_CASE("marker edits undo and redo") {

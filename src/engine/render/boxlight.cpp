@@ -167,7 +167,8 @@ void maskBlock(const BoxRegion& region, const World& world, const TerrainArt* ar
         uint32_t* glass = &m.glass[static_cast<size_t>(region.block(l[0], l[1], l[2])) * w];
         // Most blocks are whole and opaque: every cell solid.
         const bool whole = block.count == 1 && block.first().shape == Shape::Full;
-        if (whole && !isGlassMaterial(block.first().material) && !isTranslucentMaterial(block.first().material)) {
+        if (whole && !isGlassMaterial(block.first().material) && !isTranslucentMaterial(block.first().material) &&
+            !isLeavesMaterial(block.first().material)) {
           for (int b = 0; b < n * n * n; ++b) setBit(solid, b);
           return;
         }
@@ -186,6 +187,17 @@ void maskBlock(const BoxRegion& region, const World& world, const TerrainArt* ar
               if (!isSolidAt(world, wx, wy + lift, wz)) continue;
               const Part* part = partAt(world, wx, wy, wz);
               const MaterialId id = part ? part->material : block.first().material;
+              if (isLeavesMaterial(id)) {  // a leaf cell, as a tree's: the whole cell, letting kLeafPass through
+                setBit(glass, cellBit(n, i, j, k));
+                m.glassCells = true;
+                if (!m.glassAt[blockAt]) {
+                  m.glassAt[blockAt] = static_cast<uint32_t>(m.tints.size());
+                  m.tints.resize(m.tints.size() + n * n * n, 0);
+                }
+                m.tints[m.glassAt[blockAt] + cellBit(n, i, j, k)] =
+                    packModelCell(Vec3{kLeafPass, kLeafPass, kLeafPass}, {0, 0, 0}, {4, 4, 4});
+                continue;
+              }
               const bool passes = isGlassMaterial(id) || isTranslucentMaterial(id);
               setBit(passes ? glass : solid, cellBit(n, i, j, k));
               if (!passes) continue;
@@ -228,10 +240,11 @@ BoxMasks buildBoxMasks(const BoxRegion& region, const World& world, const Terrai
   m.glassAt.assign(region.blocks(), 0);
   m.tints.assign(1, 0);
   world.blocks().forEachBlockIn(region.lo[0], region.lo[0] + nx - 1, region.lo[2], region.lo[2] + region.size[2] - 1,
-                                [&](int x, int y, int z, const Block& block) {
+                                [&](int x, int y, int z, const Block&) {
                                   const int ly = y - region.lo[1];
                                   if (ly < 0 || ly >= ny) return;
-                                  maskBlock(region, world, art, m, x, y, z, block);
+                                  // Smoke left out: the smoke's own shadows are the clouds'.
+                                  if (const Block* solid = world.block(x, y, z)) maskBlock(region, world, art, m, x, y, z, *solid);
                                 });
   return m;
 }
@@ -622,8 +635,20 @@ bool updateBoxLight(BoxLightBuild& b, const World& world, const std::vector<std:
     const bool inside = l[0] >= 1 && l[2] >= 1 && l[0] < r.size[0] - 1 && l[2] < r.size[2] - 1 &&
                         l[1] < r.size[1] - 1 && (l[1] >= 1 || (l[1] == 0 && r.lo[1] == kYMin));
     if (!inside) {
-      if (world.block(c[0], c[1], c[2])) return false;
-      continue;  // emptied outside the region: nothing there was in the masks
+      // A window on a wider world: a block off a clipped side isn't in it,
+      // and one on a clipped edge is masked like any (that border isn't kept
+      // clear); elsewhere the border must stay air.
+      bool beside = false, masked = l[1] < r.size[1] - 1 && (l[1] >= 1 || (l[1] == 0 && r.lo[1] == kYMin));
+      for (int a : {0, 2}) {
+        const bool clipped = r.size[a] < r.spanHi[a] - r.spanLo[a] + 1;
+        if (l[a] < 0 || l[a] >= r.size[a]) beside = beside || clipped, masked = false;
+        if ((l[a] == 0 || l[a] == r.size[a] - 1) && !clipped) masked = false;
+      }
+      if (beside) continue;
+      if (!masked) {
+        if (world.block(c[0], c[1], c[2])) return false;
+        continue;  // emptied outside the region: nothing there was in the masks
+      }
     }
     const int64_t k = key(l[0], l[1], l[2]);
     if (!(flag[k] & 1)) flag[k] |= 1, edited.push_back(k);
@@ -703,12 +728,28 @@ bool updateBoxLight(BoxLightBuild& b, const World& world, const std::vector<std:
     }
   }
   std::sort(found.begin(), found.end());
-  std::erase_if(b.cells.cells, [&](uint32_t v) { return (flag[blockOfCell(v)] & 2) != 0; });
+  // The list ascends z-major: only the near blocks' slab of it is redone.
+  int zLo = r.size[2], zHi = -1;
+  for (const int64_t k : near) zLo = std::min(zLo, unkey(k)[2]), zHi = std::max(zHi, unkey(k)[2]);
+  std::vector<uint32_t>& cells = b.cells.cells;
+  const auto from = std::lower_bound(cells.begin(), cells.end(), packCell(0, 0, zLo * n));
+  const auto to = std::lower_bound(from, cells.end(), packCell(0, 0, (zHi + 1) * n));
+  std::vector<uint32_t> slab;
+  slab.reserve(static_cast<size_t>(to - from));
+  std::copy_if(from, to, std::back_inserter(slab), [&](uint32_t v) { return (flag[blockOfCell(v)] & 2) == 0; });
   std::vector<uint32_t> merged;
-  merged.reserve(b.cells.cells.size() + found.size());
-  std::merge(b.cells.cells.begin(), b.cells.cells.end(), found.begin(), found.end(), std::back_inserter(merged));
-  b.cells.cells = std::move(merged);
-  b.bricks = buildBoxBricks(r, b.cells);
+  merged.reserve(cells.size() - static_cast<size_t>(to - from) + slab.size() + found.size());
+  merged.insert(merged.end(), cells.begin(), from);
+  std::merge(slab.begin(), slab.end(), found.begin(), found.end(), std::back_inserter(merged));
+  merged.insert(merged.end(), to, cells.end());
+  cells = std::move(merged);
+  // The bricks: the near blocks' again, then all numbered in block order (as buildBoxBricks).
+  for (const int64_t k : near) b.bricks.of[static_cast<size_t>(k)] = kNoBrick;
+  for (uint32_t v : found) b.bricks.of[static_cast<size_t>(blockOfCell(v))] = 0;
+  b.bricks.count = 0;
+  for (uint32_t& k : b.bricks.of) {
+    if (k != kNoBrick) k = b.bricks.count++;
+  }
   b.ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
   return true;
 }

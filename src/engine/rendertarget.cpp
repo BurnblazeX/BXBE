@@ -1,6 +1,7 @@
 #include "engine/hitch.h"
 #include "engine/rendertarget.h"
 
+#include <tracy/Tracy.hpp>
 #include <stb_image_write.h>
 
 #include <algorithm>
@@ -144,37 +145,46 @@ RenderTarget::Frame RenderTarget::draw(const std::array<float, 4>& clear, const 
 
   auto waited = Clock::now();
   {
+    ZoneScopedN("draw: the frame's fence");
     HITCH_SCOPE("draw: the frame's fence");
     vkWaitForFences(dev, 1, &done_[f], VK_TRUE, UINT64_MAX);
   }
   waitMs_ = msSince(waited);
   if (!captures_.empty() && captures_.front().recorded && captures_.front().frame == f) finishCapture();
   waited = Clock::now();
-  const Acquired a = acquire(f);
+  Acquired a;
+  {
+    ZoneScopedN("draw: acquire");
+    HITCH_SCOPE("draw: acquire");
+    a = acquire(f);
+  }
   waitMs_ += msSince(waited);
   if (a.result != Frame::Drawn) return a.result;
   vkResetFences(dev, 1, &done_[f]);
 
   VkCommandBuffer cmd = commands_[f];
-  vkResetCommandBuffer(cmd, 0);
-  VkCommandBufferBeginInfo begin{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
-  begin.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
-  vkBeginCommandBuffer(cmd, &begin);
-  if (before) before(cmd, f);
-  VkClearValue value{};
-  std::copy(clear.begin(), clear.end(), value.color.float32);
-  VkRenderPassBeginInfo pass{VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO};
-  pass.renderPass = renderPass_;
-  pass.framebuffer = framebuffers_[a.image];
-  pass.renderArea.extent = imageExtent();
-  pass.clearValueCount = 1;
-  pass.pClearValues = &value;
-  vkCmdBeginRenderPass(cmd, &pass, VK_SUBPASS_CONTENTS_INLINE);
-  if (inPass) inPass(cmd, f);
-  vkCmdEndRenderPass(cmd);
-  if (after) after(cmd, f);
-  if (!captures_.empty() && !captures_.front().recorded) recordCapture(cmd, f, a.image);
-  vkEndCommandBuffer(cmd);
+  {
+    ZoneScopedN("draw: record");
+    vkResetCommandBuffer(cmd, 0);
+    VkCommandBufferBeginInfo begin{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
+    begin.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+    vkBeginCommandBuffer(cmd, &begin);
+    if (before) before(cmd, f);
+    VkClearValue value{};
+    std::copy(clear.begin(), clear.end(), value.color.float32);
+    VkRenderPassBeginInfo pass{VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO};
+    pass.renderPass = renderPass_;
+    pass.framebuffer = framebuffers_[a.image];
+    pass.renderArea.extent = imageExtent();
+    pass.clearValueCount = 1;
+    pass.pClearValues = &value;
+    vkCmdBeginRenderPass(cmd, &pass, VK_SUBPASS_CONTENTS_INLINE);
+    if (inPass) inPass(cmd, f);
+    vkCmdEndRenderPass(cmd);
+    if (after) after(cmd, f);
+    if (!captures_.empty() && !captures_.front().recorded) recordCapture(cmd, f, a.image);
+    vkEndCommandBuffer(cmd);
+  }
 
   const VkPipelineStageFlags waitStage = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
   VkSubmitInfo submit{VK_STRUCTURE_TYPE_SUBMIT_INFO};
@@ -185,13 +195,24 @@ RenderTarget::Frame RenderTarget::draw(const std::array<float, 4>& clear, const 
   submit.pCommandBuffers = &cmd;
   submit.signalSemaphoreCount = a.signal ? 1u : 0u;
   submit.pSignalSemaphores = &a.signal;
-  if (VkResult s = vkQueueSubmit(gpu_->queue, 1, &submit, done_[f]); s != VK_SUCCESS) {
+  VkResult submitted;
+  {
+    ZoneScopedN("draw: submit");
+    HITCH_SCOPE("draw: submit");
+    submitted = vkQueueSubmit(gpu_->queue, 1, &submit, done_[f]);
+  }
+  if (VkResult s = submitted; s != VK_SUCCESS) {
     log::error("vkQueueSubmit failed ({})", static_cast<int>(s));
     return Frame::Failed;
   }
   frame_ = (frame_ + 1) % kFramesInFlight;
   waited = Clock::now();
-  const Frame p = present(a.image);
+  Frame p;
+  {
+    ZoneScopedN("draw: present");
+    HITCH_SCOPE("draw: present");
+    p = present(a.image);
+  }
   waitMs_ += msSince(waited);
   return p == Frame::Drawn && a.suboptimal ? Frame::Stale : p;
 }

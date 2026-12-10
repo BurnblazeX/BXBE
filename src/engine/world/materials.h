@@ -30,6 +30,16 @@ size_t materialCount();
 bool isGlassMaterial(MaterialId id);
 bool isNatureMaterial(MaterialId id);
 
+// Two built-in materials with no art of their own, placed through any shape:
+// leaves, drawn and lit as a tree's leaf cells (each Grid cell the part
+// fills one), solid to walk on and into; smoke, each Grid cell a smoke cube
+// that stays (world/smoke.h placed clouds), walked through, never picked in
+// play (World::block leaves it out; the editor sees it with rawBlock).
+inline constexpr std::string_view kLeavesMaterial = "leaves";
+inline constexpr std::string_view kSmokeMaterial = "smoke";
+bool isLeavesMaterial(MaterialId id);
+bool isSmokeMaterial(MaterialId id);
+
 // From the material's art (render/textures.h applyLooks), false until it's
 // read: a see-through one (cut out or translucent) hides nothing behind it
 // (faces.h); a translucent one lets light through as glass does.

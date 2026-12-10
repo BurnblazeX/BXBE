@@ -306,6 +306,7 @@ float3 giOnSurface(float3 p, float3 n, int3 tiles) {
 groupshared float4 giRayLight[64];  // a ray's bounce (rgb) and whether it counts (w)
 groupshared float4 giRayMisc[64];   // its sky, its AO, whether it started inside; lanes 0-3: the cards on the quarter's sun (w)
 groupshared float4 giRaySky[64];    // its sky's tint x it (rgb)
+groupshared float3 giRayWay[64];    // its bounce's luminance along its way, over its cosine (the first moment's estimate)
 groupshared float4 giLaneSun[64];   // lanes 0-3: a quarter's sun (w) and tint x it (rgb); lane 4: the lights (rgb); 5, 6: the smoke on the sun, the sky (w)
 
 [shader("compute")]
@@ -354,6 +355,7 @@ void updateMain(uint3 id: SV_DispatchThreadID, uint3 lid: SV_GroupThreadID) {
   const bool retake = made == 0u || ((made != params.epoch + 1u || (w9 & 2u) != 0u) && ((params.frame / slices + slot) & 3u) == 0u);
   float4 lane = float4(0.0, 0.0, 0.0, 0.0);
   float4 rayLight = float4(0.0, 0.0, 0.0, 0.0), rayMisc = float4(0.0, 0.0, 0.0, 1.0), raySky = float4(0.0, 0.0, 0.0, 0.0);
+  float3 rayWay = float3(0.0, 0.0, 0.0);
   const bool smoky = clouds.head.y > 0.5;
   if (i == 5u || i == 6u) lane.w = 1.0;  // no smoke
   if (live && inField) {
@@ -369,6 +371,7 @@ void updateMain(uint3 id: SV_DispatchThreadID, uint3 lid: SV_GroupThreadID) {
     const uint k = (i * 5u + 3u) & 15u;
     const float r = sqrt(u), phi = 6.2831853 * v;
     const float3 d = tx * (r * cos(phi)) + ty * (r * sin(phi)) + n * sqrt(max(1.0 - u, 0.0));
+    rayWay = d / max(sqrt(max(1.0 - u, 0.0)), 0.2);  // over its cosine, the grazing ones capped (noise)
     const float3 p = mid + tx * (((float(k & 3u) + spot.x) * 0.25 - 0.5) * g * 0.9) +
                      ty * (((float(k >> 2) + spot.y) * 0.25 - 0.5) * g * 0.9);
     float3 o = fieldSunOrigin(p, n);
@@ -440,6 +443,7 @@ void updateMain(uint3 id: SV_DispatchThreadID, uint3 lid: SV_GroupThreadID) {
     if (i == 6u && smoky) lane.w = smokeSky(pm + n * 0.01, n, 8u, params.frame);
   }
   giRayLight[lid.x] = rayLight;
+  giRayWay[lid.x] = rayWay * dot(rayLight.rgb, float3(0.2126, 0.7152, 0.0722));
   giRayMisc[lid.x] = rayMisc;
   giRaySky[lid.x] = raySky;
   giLaneSun[lid.x] = lane;
@@ -451,7 +455,7 @@ void updateMain(uint3 id: SV_DispatchThreadID, uint3 lid: SV_GroupThreadID) {
     gi[a + 4u] = (w4 & 0xFFFFFFu) | (max(count, 1u) << 24);
     return;
   }
-  float3 bounce = float3(0.0, 0.0, 0.0), skyTinted = float3(0.0, 0.0, 0.0);
+  float3 bounce = float3(0.0, 0.0, 0.0), skyTinted = float3(0.0, 0.0, 0.0), way = float3(0.0, 0.0, 0.0);
   float seen = 0.0, ao = 0.0, valid = 0.0, inside = 0.0;
   for (uint j = 0u; j < kGiRays; ++j) {
     const float4 l = giRayLight[base + j], m = giRayMisc[base + j];
@@ -461,6 +465,7 @@ void updateMain(uint3 id: SV_DispatchThreadID, uint3 lid: SV_GroupThreadID) {
     ao += m.y;
     inside += m.z;
     skyTinted += giRaySky[base + j].rgb;
+    way += giRayWay[base + j];
   }
   const float cardSun = 0.25 * (giRayMisc[base].w + giRayMisc[base + 1u].w + giRayMisc[base + 2u].w + giRayMisc[base + 3u].w);
   const float smokeS = giLaneSun[base + 5u].w, smokeK = giLaneSun[base + 6u].w;
@@ -528,23 +533,203 @@ void updateMain(uint3 id: SV_DispatchThreadID, uint3 lid: SV_GroupThreadID) {
   gi[a + 10u] = asuint(was == 0u ? y * y : lerp(m2, y * y, w));
   const uint3 sq = uint3(round(saturate(skyTint) * 255.0));
   gi[a + 12u] = sq.x | (sq.y << 8) | (sq.z << 16);
+  // The bounce's way (gicommon.slang word 13): the first moment's, eased as the bounce is.
+  const float wl = length(way);
+  if (wl > 1e-6) {
+    const uint w13 = gi[a + 13u];
+    const float3 wasWay = w13 != 0u && was != 0u ? giDirValue(w13) : way / wl;
+    const float3 wayNew = lerp(wasWay, way / wl, w);
+    if (dot(wayNew, wayNew) > 1e-8) gi[a + 13u] = giDirBits(wayNew);
+  }
   gi[a + 4u] = (gi[a + 4u] & 0xFFFFFFu) | (count << 24);
 }
 
 // --- PBR's reflections (pbr.slang): a ray a smooth texel, after the blend ---
 // A thread a listed texel whose surface (its slot's surface words) is
 // smoother than kReflectRoughEnd: one ray along R (the bumped normal's, from
-// the texel's centre to the camera) through the field, as far as
-// kReflectReach. What it hits brings back the light leaving it (giHitLight:
-// the texel cache's texel there, else GI's entry, asked for while GI runs;
-// else, nothing known yet, the hit face's albedo in the ambient's floor),
-// through the leaves and glass it crossed; one that gets out (leaves the
-// field, or ends its reach above the tops) sees the sky's view; one that ends
-// under the roofs, the ambient's floor. Times F and the ray's share (the
-// rough band's rest is the blend's ambient), into the slot's colour: after
-// the blend wrote the light leaving the texel (texelsun.slang), so what the
-// rays of GI and of other reflections read never has it.
+// the texel's centre to the camera) through the field, out to its edge.
+// WebBXB's (gpu/shade.js traceRecord, gpu/volume.js hitSurfaceTSL): what it
+// hits is read and lit on the spot, so a reflection shows the surface whether
+// or not it's on screen. Its texel: a block's part's material (the field's
+// cells word, fieldSurfaceAt) and its art at the face's texel (the art is laid
+// out in world space: the face's direction picks the layer, its place in the
+// tile the texel), or a model's face (modelHitFace: the solid faces by tile)
+// and its pixel; its _n and _s with it. Its light (reflectHitLight): the sun
+// by a hard march (the glass's tint, the cards, the smoke), the sky at the
+// bumped normal through GI's entry there (V, asked for while GI runs; else a
+// few rays), its bounce, Tier B's lights; the albedo / pi times that. A rough
+// hit the texel cache holds takes its light word instead (lit as on screen:
+// soft shadows, the lamps' lanes). A smooth hit reflects in turn, up to
+// kReflectSurfaces surfaces (WebBXB's nestedReflect: each keeps its diffuse
+// share, passes on F of the next). A hit it can't read (no art) brings back
+// what GI knows there (giHitLight), else its albedo in the ambient's floor.
+// Through the leaves and glass it crossed; out of the field, the sky's view.
+// Times F and the ray's share (the rough band's rest is the blend's ambient),
+// into the slot's colour: after the blend wrote the light leaving the texel
+// (texelsun.slang), so what the rays of GI and of other reflections read never has it.
+[[vk::binding(29, 0)]] StructuredBuffer<int4> modelQuads;  // model.slang's quads
+[[vk::binding(30, 0)]] StructuredBuffer<uint> modelHits;   // the solid ones by tile (render/terrain.cpp writeModelHits)
+[[vk::binding(31, 0)]] Texture2DArray<float4> hitArt;      // the terrain art (terrain.slang art)
+[[vk::binding(32, 0)]] Texture2DArray<float4> hitArtMaps;  // its _n at 2 x layer, _s after
+[[vk::binding(33, 0)]] Texture2DArray<float4> hitAtlas;    // the model atlas (model.slang atlas)
+[[vk::binding(34, 0)]] Texture2DArray<float4> hitAtlasMaps;
+
+static const uint kReflectSurfaces = 2;  // WebBXB's DEFAULT_REFLECT_BOUNCES: the reflection and one in it
+
 float3 reflectFloor(float3 n) { return skyIrradiance(n) * (((params.giFlags & 1u) != 0u ? params.giFloor : params.sun.w) / kGiPi); }
+
+// The art's pixel for texel t of face d (terrain.slang artPixel, the same).
+int2 hitArtPixel(int2 t, uint d) {
+  const int last = kTexelCount - 1;
+  switch (d) {
+    case 0: return int2(last - t.y, last - t.x);
+    case 1: return int2(t.y, last - t.x);
+    case 2: return int2(t.x, t.y);
+    case 3: return int2(t.x, last - t.y);
+    case 4: return int2(t.x, last - t.y);
+    default: return int2(last - t.x, last - t.y);
+  }
+}
+
+uint modelHitHash(int3 t) { return (uint(t.x) * 73856093u) ^ (uint(t.y) * 19349663u) ^ (uint(t.z) * 83492791u); }
+
+// The solid model face of direction d (+x -x +y -y +z -z) holding world
+// texel m (inside its cube), from the faces listed under m's tile; the
+// nearest when the march's voxel sits a texel off a thin cube (WebBXB's). -1: none.
+int modelHitFace(int3 m, uint d) {
+  const uint cap = modelHits[0];
+  if (cap == 0u) return -1;
+  const float U = float(kTexelCount);
+  const int3 tile = int3(floor((float3(m) + 0.5 * U) / U));
+  const uint key0 = (uint(tile.x + 32768) & 0xFFFFu) | ((uint(tile.z + 32768) & 0xFFFFu) << 16);
+  const uint key1 = (uint(tile.y + 32768) & 0xFFFFu) | 0x80000000u;
+  uint h = modelHitHash(tile) & (cap - 1u);
+  for (uint i = 0u; i < 64u; ++i) {
+    const uint e = 1u + 4u * h;
+    const uint k1 = modelHits[e + 1u];
+    if (k1 == 0u) return -1;
+    if (k1 == key1 && modelHits[e] == key0) {
+      int best = -1;
+      float bestD = 1.5;  // farther than this: not this face
+      const uint first = modelHits[e + 2u], count = modelHits[e + 3u];
+      for (uint j = 0u; j < count; ++j) {
+        const int q = int(modelHits[first + j]);
+        const int4 q0 = modelQuads[4 * q];
+        if (uint(q0.w & 7) != d) continue;
+        const int3 lo = q0.xyz, hi = modelQuads[4 * q + 1].xyz - 1;
+        const float dd = length(float3(max(lo - m, int3(0, 0, 0)) + max(m - hi, int3(0, 0, 0))));
+        if (dd < bestD) {
+          bestD = dd;
+          best = q;
+          if (dd < 0.5) break;
+        }
+      }
+      return best;
+    }
+    h = (h + 1u) & (cap - 1u);
+  }
+  return -1;
+}
+
+// What a reflection hit: its albedo (linear), its _n and _s texels and the
+// art's frame on the face. known false: nothing to read there.
+struct HitSurface {
+  bool known;
+  bool model;  // a model's face (the texel cache keys it face + 8)
+  float3 albedo;
+  float4 nm, sm;
+  float3 T, B;
+};
+
+// The surface at the texel centred c (world) on face hn of local voxel v.
+HitSurface hitSurface(float3 c, float3 hn, int3 v) {
+  HitSurface s;
+  s.known = false;
+  s.model = false;
+  s.albedo = float3(0.0, 0.0, 0.0);
+  s.nm = float4(0.5, 0.5, 1.0, 1.0);
+  s.sm = float4(0.0, 0.04, 0.0, 0.0);
+  s.T = float3(1.0, 0.0, 0.0);
+  s.B = float3(0.0, 1.0, 0.0);
+  const uint f = faceCode(hn);
+  bool models;
+  const uint slot = fieldSurfaceAt(v, models);
+  if (slot != 0u) {
+    // A block's part: its face's layer, the texel at its place in the tile (terrain_mesh.cpp: ab along the face's tangents).
+    const int layer = int(fieldSurfaceLayer(slot, f));
+    const uint axis = f >> 1;
+    const uint t1 = axis == 0u ? 1u : 0u, t2 = axis == 2u ? 1u : 2u;
+    const float block = kTexelMetres * kTexels;
+    const float2 ab = frac(float2(c[t1], c[t2]) / block + 0.5);
+    const int2 pixel = hitArtPixel(int2(floor(clamp(ab, 0.0, 0.99999) * kTexels)), f);
+    s.albedo = hitArt.Load(int4(pixel, layer, 0)).rgb;
+    s.nm = hitArtMaps.Load(int4(pixel, 2 * layer, 0));
+    s.sm = hitArtMaps.Load(int4(pixel, 2 * layer + 1, 0));
+    pbrBoxFrame(f, hn, s.T, s.B);
+    s.known = true;
+    return s;
+  }
+  if (!models) return s;
+  // A model's cube: the texel inside it behind the face, its face's pixel map (model.slang modelPixel; the first frame).
+  float3 q = c / kTexelMetres;
+  const uint axis = f >> 1;
+  q[axis] = round(q[axis]) - hn[axis] * 0.5;
+  const int3 m = int3(floor(q));
+  const int k = modelHitFace(m, f);
+  if (k < 0) return s;
+  const int4 q1 = modelQuads[4 * k + 1], q2 = modelQuads[4 * k + 2], q3 = modelQuads[4 * k + 3];
+  int2 px = int2(q2.y + q2.z * m[q2.x], q3.x + q3.y * m[q2.w]);
+  const int wrap = (q1.w >> 24) & 255;
+  if (wrap > 0) px = ((px % wrap) + wrap) % wrap;
+  const int2 pixel = q3.zw + px;
+  const float4 a = hitAtlas.Load(int4(pixel, 0, 0));
+  if (a.a < 1.0 / 255.0) return s;  // a hole in its texture
+  s.albedo = a.rgb;
+  s.nm = hitAtlasMaps.Load(int4(pixel, 0, 0));
+  s.sm = hitAtlasMaps.Load(int4(pixel, 1, 0));
+  s.T = float3(0.0, 0.0, 0.0);
+  s.B = float3(0.0, 0.0, 0.0);
+  s.T[q2.x] = q2.z >= 0 ? 1.0 : -1.0;
+  s.B[q2.w] = q3.y >= 0 ? -1.0 : 1.0;
+  s.known = true;
+  s.model = true;
+  return s;
+}
+
+// The light reaching a hit's texel centred c on face n (geometric), turned nS
+// by its bumps, ao its art's: the sun, the sky, the bounce, the lights (GI's
+// entry's terms, at the texel and its own normal).
+float3 reflectHitLight(float3 c, float3 n, float3 nS, float ao) {
+  float3 E = float3(0.0, 0.0, 0.0);
+  const float3 L = params.sun.xyz;
+  if (dot(n, L) > 0.0 && L.y > 0.0 && params.sunLight > 0.0) {
+    float3 t;
+    float v = fieldSunHard(c, n, L, t);
+    if (v > 0.0 && clouds.head.y > 0.5) v *= smokeSun(c + n * 0.01, L);
+    if (v > 0.0 && cards[0].x > 0.5) v *= lightCards(c, c + L * 64.0, 64.0 * asfloat(fieldTiles[9]));
+    E += skyLight(params.sunLight * max(dot(nS, L), 0.0)) * t * v;
+  }
+  // The sky, occluded as GI's entry there sees it (asked for), with its bounce; without one, a few rays of its own.
+  float V = -1.0;
+  const bool giOn = (params.giFlags & 1u) != 0u;
+  if (giOn) {
+    const uint s = giAsk(giCellOf(c - n * (giCellMetres() * 0.25)), faceCode(n), 2u);
+    if (s != kGiNone && giLit(giAt(s))) {
+      const uint a = giAt(s);
+      const uint w6 = gi[a + 6u], w7 = gi[a + 7u];
+      E += float3(halfValue(w6 & 0xFFFFu), halfValue(w6 >> 16), halfValue(w7 & 0xFFFFu));
+      V = halfValue(w7 >> 16);
+    }
+  }
+  if (V < 0.0) V = fieldSkySeen(c, n, 4u, kGiReach);
+  if (clouds.head.y > 0.5) V *= smokeSky(c + n * 0.01, n, 4u, params.frame);
+  E += skyIrradiance(nS) * (kGiAmbient * ao * lerp(giOn ? params.giFloor : params.sun.w, 1.0, V));
+  if (fieldLampList[0].x > 0.5) {
+    gLampDisc = false;
+    E += fieldLampsAt(c, nS, cards[0].x > 0.5);
+  }
+  return E;
+}
 
 [shader("compute")]
 [numthreads(64, 1, 1)]
@@ -565,27 +750,63 @@ void reflectMain(uint3 id: SV_DispatchThreadID) {
   const Pbr p = pbrFromBits(table[sa], sw, n, normalize(sky.camera.xyz - c));
   const float share = pbrRayShare(p);
   if (share <= 0.0) return;
-  const float3 r = pbrReflect(p, n);
-  const float3 o = fieldSunOrigin(c, n);
   const int3 tiles = fieldTileCount();
   const float3 D = float3(tiles * kFieldVoxels);
-  const float reach = kReflectReach / asfloat(fieldTiles[3]);
-  const FieldHit h = fieldMarch(o, r, reach, (tiles.x + tiles.y + tiles.z) * kFieldVoxels, tiles, 0.0);
-  float3 L = float3(0.0, 0.0, 0.0);
-  if (h.hit) {
-    if (h.axis < 0) return;  // it started inside: nothing to say
-    float3 hn = float3(0.0, 0.0, 0.0);
-    hn[h.axis] = r[h.axis] > 0.0 ? -1.0 : 1.0;
-    if (!giHitLight(fieldWorld(o + r * h.t), hn, faceCode(hn), (params.giFlags & 1u) != 0u, L)) {
-      L = fieldAlbedo(h.voxel, faceCode(hn)) * reflectFloor(hn);
-    }
-    L *= fieldThroughOf(h);
-  } else {
+  const bool giOn = (params.giFlags & 1u) != 0u;
+  float3 r = pbrReflect(p, n);
+  float3 o = fieldSunOrigin(c, n);
+  float3 L = float3(0.0, 0.0, 0.0), thr = float3(1.0, 1.0, 1.0);
+  for (uint b = 0u; b < kReflectSurfaces; ++b) {
+    // As far as the field goes: a reach short of it ended rays bound for a tall
+    // wall's upper part under its tops, and they took the ambient's floor (black).
     float exit = 1.0e30;
     [unroll] for (int a = 0; a < 3; ++a) {
       if (r[a] != 0.0) exit = min(exit, ((r[a] > 0.0 ? D[a] : 0.0) - o[a]) / r[a]);
     }
-    L = (exit <= reach || fieldAboveTops(o + r * reach)) ? skyRadiance(r, false) * fieldThroughOf(h) : reflectFloor(r);
+    const FieldHit h = fieldMarch(o, r, max(exit, 0.0), (tiles.x + tiles.y + tiles.z) * kFieldVoxels, tiles, 0.0);
+    if (!h.hit) {
+      L += thr * skyRadiance(r, false) * fieldThroughOf(h);  // out of the field
+      break;
+    }
+    if (h.axis < 0) {
+      if (b == 0u) return;  // it started inside: nothing to say
+      break;
+    }
+    float3 hn = float3(0.0, 0.0, 0.0);
+    hn[h.axis] = r[h.axis] > 0.0 ? -1.0 : 1.0;
+    const uint f = faceCode(hn);
+    // The hit's texel centre (terrain.slang texelCentre: across the face, its middle; on the face's plane).
+    const float3 ph = fieldWorld(o + r * h.t);
+    const float3 axisM = step(0.99, abs(hn));
+    const float3 hc = lerp((floor((ph - hn * (kTexelMetres * 0.01)) / kTexelMetres) + 0.5) * kTexelMetres,
+                           round(ph / kTexelMetres) * kTexelMetres, axisM);
+    const float3 through = fieldThroughOf(h);
+    const HitSurface s = hitSurface(hc, hn, h.voxel);
+    if (!s.known) {
+      float3 Lh;
+      if (!giHitLight(ph, hn, f, giOn, Lh)) Lh = fieldAlbedo(h.voxel, f) * reflectFloor(hn);
+      L += thr * Lh * through;
+      break;
+    }
+    const Pbr q = pbrAt(hn, s.T, s.B, s.nm, s.sm, s.albedo, -r);
+    const float wq = pbrRayShare(q);
+    float3 base;
+    const uint t = wq > 0.0 ? kGiNone : giFindTexel(texelKey(hc, f + (s.model ? 8u : 0u)));
+    if (t != kGiNone) {
+      base = rgbValue(table[params.data / 4u * 20u + t]);  // a rough texel the cache holds: lit as it's seen
+    } else {
+      base = s.albedo / kGiPi * reflectHitLight(hc, hn, q.n, q.ao);
+    }
+    base *= through;
+    if (wq <= 0.0 || b + 1u == kReflectSurfaces) {
+      L += thr * base;
+      break;
+    }
+    // Smooth: its diffuse share, and F of what it reflects in turn.
+    L += thr * base * lerp(float3(1.0, 1.0, 1.0), q.kd, wq);
+    thr *= q.F * wq * through;
+    r = pbrReflect(q, hn);
+    o = fieldSunOrigin(hc, hn);
   }
   const float3 add = p.F * share * L;
   if (!any(add > 0.0)) return;

@@ -19,6 +19,8 @@ path.frag    path.slang         fsMain  fragment
 model.vert   model.slang        vsMain  vertex
 model.frag   model.slang        fsMain  fragment
 model.blend  model.slang        fsBlend fragment
+rig.vert     rig.slang          vsMain  vertex
+rig.frag     rig.slang          fsMain  fragment
 boxlight.sky boxlight.slang  skyMain compute
 boxlight.sun boxlight.slang  sunMain compute
 boxlight.compose boxlight.slang composeMain compute

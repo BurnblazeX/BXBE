@@ -59,6 +59,7 @@ class Renderer {
     field_.setArt(art, generation);
   }
   void setSprites(const SpriteSet* set, uint64_t generation) { terrain_.setSprites(set, generation); }
+  void setRigSkins(std::vector<const Rig*> rigs, uint64_t generation) { terrain_.setRigSkins(std::move(rigs), generation); }
   void setSmoke(const SmokeClouds* smoke, double now) { terrain_.setSmoke(smoke, now); }
   void setLights(const Lights* lights) { terrain_.setLights(lights); }
   void setModels(const ModelPlacements* placed, const ModelLibrary* library) {

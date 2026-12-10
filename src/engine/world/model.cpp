@@ -140,18 +140,9 @@ ModelCube transformCube(const ModelCube& cube, const CubeTransform& t) {
   return out;
 }
 
-std::optional<Model> parseBBModel(std::string_view text, const std::string& name, const std::filesystem::path& dir,
-                                  std::string* error) {
-  const std::optional<JsonValue> parsed = parseJson(text);
-  if (!parsed || !parsed->isObject()) {
-    if (error) *error = "not a .bbmodel (no JSON object)";
-    return std::nullopt;
-  }
-  const JsonValue& json = *parsed;
-  Model m;
-  m.name = name;
-  const auto warn = [&](std::string s) { m.warnings.push_back(std::move(s)); };
-
+BBTextures readBBTextures(const JsonValue& json, const std::filesystem::path& dir, std::vector<std::string>& warnings) {
+  BBTextures out;
+  const auto warn = [&](std::string s) { warnings.push_back(std::move(s)); };
   // The texture: the albedo (not _n, _s or _e), from its file, else embedded.
   const JsonValue* texs = json.get("textures");
   const JsonValue* albedo = nullptr;
@@ -175,7 +166,7 @@ std::optional<Model> parseBBModel(std::string_view text, const std::string& name
                                                     reinterpret_cast<const char8_t*>(rel->asString().data()),
                                                     rel->asString().size())))
                                              .lexically_normal();
-      read = readPng(file, &m.rgba, &m.width, &m.height);
+      read = readPng(file, &out.rgba, &out.width, &out.height);
     }
     if (!read) {
       if (const JsonValue* src = albedo->get("source"); src && src->isString()) {
@@ -183,20 +174,20 @@ std::optional<Model> parseBBModel(std::string_view text, const std::string& name
         const size_t comma = s.find(',');
         if (comma != std::string::npos && s.compare(0, 5, "data:") == 0) {
           const std::vector<uint8_t> png = base64(std::string_view(s).substr(comma + 1));
-          read = decodePng(png.data(), png.size(), &m.rgba, &m.width, &m.height);
+          read = decodePng(png.data(), png.size(), &out.rgba, &out.width, &out.height);
         }
       }
       if (read) warn("its texture file isn't there: drawn from the copy in the model");
     }
     if (!read) {
       warn("its texture can't be read: drawn white");
-      m.width = m.height = 1;
-      m.rgba.assign(4, 255);
+      out.width = out.height = 1;
+      out.rgba.assign(4, 255);
     }
   } else {
     warn("no albedo texture: drawn white");
-    m.width = m.height = 1;
-    m.rgba.assign(4, 255);
+    out.width = out.height = 1;
+    out.rgba.assign(4, 255);
   }
 
   // LabPBR's companions (render/textures.h): the texture named <albedo>_n /
@@ -208,7 +199,7 @@ std::optional<Model> parseBBModel(std::string_view text, const std::string& name
     const JsonValue* rel = albedo->get("relative_path");
     const std::string relPath = rel && rel->isString() ? rel->asString() : "";
     for (const char* suffix : {"_n", "_s"}) {
-      std::vector<uint8_t>& to = suffix[1] == 'n' ? m.normals : m.specular;
+      std::vector<uint8_t>& to = suffix[1] == 'n' ? out.normals : out.specular;
       int w = 0, h = 0;
       bool read = false;
       for (size_t i = 0; texs && i < texs->asArray().size() && !read; ++i) {
@@ -242,13 +233,38 @@ std::optional<Model> parseBBModel(std::string_view text, const std::string& name
         std::error_code ec;
         if (std::filesystem::is_regular_file(file, ec)) read = readPng(file, &to, &w, &h);
       }
-      if (read && (w != m.width || h != m.height)) {
-        warn(std::format("its {} map is {} x {}, not its texture's {} x {}: left out", suffix, w, h, m.width, m.height));
+      if (read && (w != out.width || h != out.height)) {
+        warn(std::format("its {} map is {} x {}, not its texture's {} x {}: left out", suffix, w, h, out.width, out.height));
         read = false;
       }
       if (!read) to.clear();
     }
   }
+  out.albedo = albedo;
+  out.albedoIndex = albedoIndex;
+  return out;
+}
+
+std::optional<Model> parseBBModel(std::string_view text, const std::string& name, const std::filesystem::path& dir,
+                                  std::string* error) {
+  const std::optional<JsonValue> parsed = parseJson(text);
+  if (!parsed || !parsed->isObject()) {
+    if (error) *error = "not a .bbmodel (no JSON object)";
+    return std::nullopt;
+  }
+  const JsonValue& json = *parsed;
+  Model m;
+  m.name = name;
+  const auto warn = [&](std::string s) { m.warnings.push_back(std::move(s)); };
+
+  BBTextures textures = readBBTextures(json, dir, m.warnings);
+  m.rgba = std::move(textures.rgba);
+  m.normals = std::move(textures.normals);
+  m.specular = std::move(textures.specular);
+  m.width = textures.width;
+  m.height = textures.height;
+  const JsonValue* albedo = textures.albedo;
+  const int albedoIndex = textures.albedoIndex;
 
   // UV units to pixels. Taller than its uv space by a whole number of frames: animated.
   const JsonValue* res = json.get("resolution");
@@ -536,6 +552,8 @@ void ModelLibrary::load(const std::filesystem::path& dir) {
     if (!it->is_regular_file() || it->path().extension() != ".bbmodel") continue;
     std::string name;
     const std::filesystem::path rel = std::filesystem::relative(it->path(), dir).replace_extension();
+    // Characters are rigs (world/rig.h), jointed and off the unit grid: not placed props.
+    if (const std::filesystem::path top = *rel.begin(); top == "character" || top == "characters") continue;
     for (const auto& part : rel) {
       name += (name.empty() ? "" : "_") + utf8(part);
     }
@@ -843,7 +861,7 @@ static uint32_t meanAlbedo(const Model& m) {
 // A species' leaves' mean albedo, as leaves.slang colours them (its ramp's
 // four levels, darkened toward the crown's bottom by half of kGradient on the
 // whole), linear RGB8 with the top byte 1; 0 without a ramp.
-static uint32_t leafAlbedo(int species) {
+uint32_t leafAlbedo(int species) {
   const auto all = treeSpecies();
   if (species < 0 || static_cast<size_t>(species) >= all.size() || all[static_cast<size_t>(species)].ramp.empty()) return 0;
   const auto& ramp = all[static_cast<size_t>(species)].ramp;
@@ -878,6 +896,84 @@ std::vector<ModelBox> ModelPlacements::makeBoxes() const {
     const uint32_t leaf = p.leafCells.empty() ? 0u : leafAlbedo(p.model->leafSpecies);
     for (const auto& c : p.leafCells) {
       out.push_back({{c[0] - kHalf, c[1] - kHalf, c[2] - kHalf}, {c[0] + kHalf, c[1] + kHalf, c[2] + kHalf}, kLeafPass, leaf});
+    }
+  }
+  return out;
+}
+
+BlockLeaves blockLeaves(const World& world) {
+  BlockLeaves out;
+  const ChunkWorld& chunks = world.blocks();
+  // The block types holding leaves, then the cells of the chunks that have any.
+  std::unordered_set<int64_t> leaf, solid;
+  const auto key = [](int x, int y, int z) {
+    return (static_cast<int64_t>(x + (1 << 20)) << 42) | (static_cast<int64_t>(z + (1 << 20)) << 21) |
+           static_cast<int64_t>(y + (1 << 20));
+  };
+  const ChunkShape& shape = chunks.shape();
+  chunks.forEachChunk([&](int cx, int cz, std::span<const uint16_t> cells, std::span<const Block> palette) {
+    std::vector<uint8_t> leafy(palette.size(), 0);
+    bool any = false;
+    for (size_t t = 1; t < palette.size(); ++t) {
+      for (const Part& p : palette[t].view()) leafy[t] |= isLeavesMaterial(p.material) ? 1 : 0;
+      any = any || leafy[t];
+    }
+    if (!any) return;
+    for (size_t i = 0; i < cells.size(); ++i) {
+      if (!leafy[cells[i]]) continue;
+      const int lx = static_cast<int>(i % shape.size), lz = static_cast<int>(i / shape.size % shape.size);
+      const int y = static_cast<int>(i / (shape.size * shape.size)) + shape.yMin;
+      const int x = cx * shape.size + lx, z = cz * shape.size + lz;
+      for (const Part& p : palette[cells[i]].view()) {
+        if (!isLeavesMaterial(p.material)) continue;
+        const GridCells c = partSolidCells(p);
+        for (int b = 0; b < kGrid * kGrid * kGrid; ++b) {
+          if (!c.test(static_cast<size_t>(b))) continue;
+          const auto [gi, gj, gk] = atCell(b);
+          leaf.insert(key(x * kGrid + gi, y * kGrid + gj, z * kGrid + gk));
+        }
+      }
+    }
+  });
+  if (leaf.empty()) return out;
+  out.cells = leaf.size();
+  // A face against a block's opaque part is hidden, as one against a tree's wood.
+  const auto inSolid = [&](const TreeCell& c) {
+    const auto tile = [](int g) { return g >= 0 ? g / kGrid : -((-g + kGrid - 1) / kGrid); };
+    const int tx = tile(c[0]), ty = tile(c[1]), tz = tile(c[2]);
+    const Block* b = world.block(tx, ty, tz);
+    if (!b) return false;
+    const int at = cellAt(c[0] - tx * kGrid, c[1] - ty * kGrid, c[2] - tz * kGrid);
+    for (const Part& p : b->view()) {
+      if (isLeavesMaterial(p.material) || isGlassMaterial(p.material) || isSeeThroughMaterial(p.material)) continue;
+      if (partSolidCells(p).test(static_cast<size_t>(at))) return true;
+    }
+    return false;
+  };
+  // Each clump (joined through faces) on its own: its height runs from its lowest cell to its highest.
+  const auto unkey = [](int64_t k) {
+    return TreeCell{static_cast<int>(k >> 42) - (1 << 20), static_cast<int>(k & ((1 << 21) - 1)) - (1 << 20),
+                    static_cast<int>((k >> 21) & ((1 << 21) - 1)) - (1 << 20)};
+  };
+  std::vector<int64_t> order(leaf.begin(), leaf.end());
+  std::sort(order.begin(), order.end());  // the same clumps in the same order every time
+  std::unordered_set<int64_t> seen;
+  static constexpr int kDirs[6][3] = {{1, 0, 0}, {-1, 0, 0}, {0, 1, 0}, {0, -1, 0}, {0, 0, 1}, {0, 0, -1}};
+  const int g = kModelUnits / kGrid;
+  for (const int64_t start : order) {
+    if (!seen.insert(start).second) continue;
+    std::vector<TreeCell> clump{unkey(start)};
+    for (size_t i = 0; i < clump.size(); ++i) {
+      for (const auto& d : kDirs) {
+        const TreeCell n{clump[i][0] + d[0], clump[i][1] + d[1], clump[i][2] + d[2]};
+        const int64_t k = key(n[0], n[1], n[2]);
+        if (leaf.contains(k) && seen.insert(k).second) clump.push_back(n);
+      }
+    }
+    for (const ShownLeaf& l : leafShell(clump, inSolid)) {
+      std::array<int, 3> centre{};
+      for (int a = 0; a < 3; ++a) centre[a] = l.at[a] * g + g / 2 - kModelUnits / 2;
+      out.shown.push_back({centre, l.faces, static_cast<float>(l.height)});
     }
   }
   return out;

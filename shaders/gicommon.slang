@@ -32,7 +32,11 @@
 //   texelgi.slang updateMain), [10] the mean of the bounce's luminance squared
 //   (float: with the bounce's own mean, how far an update may stray before
 //   the history is cut short), [12] the glass's tint on the sky's way (RGB8,
-//   its rays' mean: a stained skylight colours the sky it lets in).
+//   its rays' mean: a stained skylight colours the sky it lets in), [13] the
+//   way the bounce comes from (octahedral, unorm16 x 2; 0 not yet): its
+//   first moment's (each ray's light along it, over its cosine), eased as
+//   the bounce is, so a texel turned by a normal map reads the bounce at its
+//   own normal (giTilt; WebBXB's texel GI keeps the moment itself).
 // Then kGiCards cards' light (two words each: rgb halves, the light on the
 // sprite's card, its albedo left out; texelgi.slang cardsMain), for the rays
 // that hit a sprite.
@@ -50,7 +54,7 @@ uint giMaskOf() { return gi[11]; }
 uint giMaskOf() { return params.giMask; }
 #endif
 
-static const uint kGiWords = 13;
+static const uint kGiWords = 14;
 static const uint kGiCards = 8;          // sprites' cards whose light the rays see
 static const uint kGiProbes = 32;
 static const uint kGiNone = 0xFFFFFFFFu;
@@ -60,6 +64,7 @@ static const float kGiAmbient = 0.95;    // of the sky's ambient, what reaches t
 static const float kGiPi = 3.14159265;
 static const float kGiTexelEase = 0.2;  // a frame's share of a texel's bounce (texelsun.slang blendMain)
 static const uint kGiFadeIn = 4;        // updates a new entry takes to count in full at the texels
+static const float kGiTiltMax = 2.0;    // the most a turned normal may gather over the face's own (giTilt)
 
 uint giSlotsAt() { return 16u + giMaskOf() + 1u; }
 uint giAt(uint s) { return giSlotsAt() + s * kGiWords; }
@@ -131,6 +136,31 @@ float3 giBounceOf(uint a) {
 }
 float giAOOf(uint a) { return float(gi[a + 8u] >> 16) / 65535.0; }
 
+// A way as a word (octahedral, unorm16 x 2), and back; 0 is none.
+float2 giOctWrap(float2 v) { return (1.0 - abs(v.yx)) * float2(v.x >= 0.0 ? 1.0 : -1.0, v.y >= 0.0 ? 1.0 : -1.0); }
+uint giDirBits(float3 d) {
+  d /= abs(d.x) + abs(d.y) + abs(d.z);
+  const float2 e = d.z >= 0.0 ? d.xy : giOctWrap(d.xy);
+  const uint2 q = uint2(round(saturate(e * 0.5 + 0.5) * 65534.0)) + 1u;  // never 0
+  return q.x | (q.y << 16);
+}
+float3 giDirValue(uint w) {
+  const float2 e = (float2(float(w & 0xFFFFu), float(w >> 16)) - 1.0) / 65534.0 * 2.0 - 1.0;
+  float3 d = float3(e, 1.0 - abs(e.x) - abs(e.y));
+  if (d.z < 0.0) d.xy = giOctWrap(d.xy);
+  return normalize(d);
+}
+
+// What a normal nS turned off the face's n gathers of light whose first
+// moment points along m, over what n does: (m . nS) / (m . n), the first
+// moment's irradiance (WebBXB patchLightTSL's m1), so a bump turned toward
+// the bright side catches more and one turned away less. 1 with nothing to go by.
+float giTilt(float3 m, float3 n, float3 nS) {
+  const float mn = dot(m, n);
+  if (mn < 0.05) return 1.0;
+  return clamp(dot(m, nS) / mn, 0.0, kGiTiltMax);
+}
+
 #ifdef FIELD_COMMON_IN
 // The light leaving what a march from o along d (local voxels) hit: its
 // face's entry's (word 5), times what the leaves and glass on the way let
@@ -188,8 +218,10 @@ float3 giLeafBounce(int3 c, uint face) {
 // cache has no slot for, only found). aoE: their AO, the same way. A new
 // entry fades in over its first kGiFadeIn updates (not normalised away: a
 // lone new one starts dark rather than at one update's noise).
+// nS: the normal it's seen by (a normal map's; n without one): the bounce
+// is turned to it by the entries' ways (word 13, giTilt).
 // false when none has light yet.
-bool giBounceAt(float3 c, float3 n, out float3 E, out float aoE) {
+bool giBounceAt(float3 c, float3 n, float3 nS, out float3 E, out float aoE) {
   E = float3(0.0, 0.0, 0.0);
   aoE = 1.0;
   const uint face = giFaceOf(n);
@@ -201,6 +233,8 @@ bool giBounceAt(float3 c, float3 n, out float3 E, out float aoE) {
   const float fu = q[ua] - floor(q[ua]), fv = q[va] - floor(q[va]);
   const int u0 = int(floor(q[ua])), v0 = int(floor(q[va]));
   float wsum = 0.0, ao = 0.0;
+  float3 m = float3(0.0, 0.0, 0.0);
+  const bool turned = dot(nS, n) < 0.9999;
   for (uint k = 0u; k < 4u; ++k) {
     const float w = ((k & 1u) != 0u ? fu : 1.0 - fu) * ((k >> 1) != 0u ? fv : 1.0 - fv);
     if (w <= 1e-4) continue;
@@ -215,12 +249,18 @@ bool giBounceAt(float3 c, float3 n, out float3 E, out float aoE) {
     if (s == kGiNone) continue;
     const uint a = giAt(s);
     if (!giLit(a)) continue;
-    E += giBounceOf(a) * (w * min(float(gi[a + 4u] >> 24) / float(kGiFadeIn), 1.0));
+    const float3 Ek = giBounceOf(a) * (w * min(float(gi[a + 4u] >> 24) / float(kGiFadeIn), 1.0));
+    E += Ek;
+    if (turned) {
+      const uint dw = gi[a + 13u];
+      m += (dw != 0u ? giDirValue(dw) : n) * dot(Ek, float3(0.2126, 0.7152, 0.0722));
+    }
     ao += giAOOf(a) * w;
     wsum += w;
   }
   if (wsum <= 0.0) return false;
   E /= wsum;
   aoE = ao / wsum;
+  if (turned) E *= giTilt(m, n, nS);
   return true;
 }

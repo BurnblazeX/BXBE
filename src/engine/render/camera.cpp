@@ -8,7 +8,14 @@ namespace bxbe {
 void CameraRig::update(double dt, const CameraKeys& keys, const Vec3* focus) {
   // The ease was tuned per frame at 60 Hz; this is the same fraction for any dt.
   const double ease = 1 - std::pow(1 - kCameraEase, dt * 60);
-  if (focus) pivot = pivot + (*focus - pivot) * ease;  // following: WebBXB's pivot.lerp(focus, ease)
+  // Following: WebBXB's pivot.lerp(focus, ease), quicker as it zooms in, so
+  // the player's lag behind the middle is the same share of the picture at
+  // any zoom (22 m off it lags 1.3 m at a sprint; 5 m off, 0.3 m).
+  if (focus) {
+    const double quicker = std::max(1.0, kExploreFraming.distance / std::max(distance, 0.1));
+    const double follow = 1 - std::pow(1 - kCameraEase, dt * 60 * quicker);
+    pivot = pivot + (*focus - pivot) * follow;
+  }
   // Free cam: WASD moves the pivot, screen-relative.
   double rx = 0, rz = 0;
   if (keys.w) rz -= 1;
@@ -21,29 +28,59 @@ void CameraRig::update(double dt, const CameraKeys& keys, const Vec3* focus) {
     pivot.x += (rx * c + rz * s) * step;
     pivot.z += (-rx * s + rz * c) * step;
   }
-  const CameraFraming& f = framing(mode);
-  fov += ((fovOverride > 0 ? fovOverride : f.fovDegrees) - fov) * ease;
-  pitch += (f.pitch - pitch) * ease;
+  const Target t = target();
+  fov += (t.fov - fov) * ease;
+  pitch += (t.pitch - pitch) * ease;
   heading += (settledHeading() - heading) * ease;
-  distance += (f.distance - distance) * ease;
+  distance += (t.distance - distance) * ease;
+  ahead += (t.ahead - ahead) * ease;
+  up += (t.up - up) * ease;
+}
+
+CameraRig::Target CameraRig::target() const {
+  const CameraFraming& f = framing(mode);
+  Target t{f.fovDegrees, f.distance, f.pitch, 0, 0};
+  if (mode == CameraMode::Explore) {
+    const double z = std::clamp(zoom, 0.0, 1.0);
+    t.fov += (close.fovDegrees - t.fov) * z;
+    t.distance *= std::pow(std::max(close.distance, 0.1) / t.distance, z);
+    t.pitch += (close.pitchDegrees * std::numbers::pi / 180 - t.pitch) * z;
+    t.ahead = close.ahead * z;
+    t.up = close.up * z;
+  }
+  if (fovOverride > 0) t.fov = fovOverride;
+  if (pitchOverride > 0) t.pitch = pitchOverride * std::numbers::pi / 180;
+  return t;
+}
+
+void CameraRig::pinch(double ratio) {
+  const double span = std::log(kExploreFraming.distance / std::max(close.distance, 0.1));
+  if (ratio > 0 && span > 1e-6) zoom = std::clamp(zoom + std::log(ratio) / span, 0.0, 1.0);
 }
 
 void CameraRig::settle() {
-  const CameraFraming& f = framing(mode);
-  fov = fovOverride > 0 ? fovOverride : f.fovDegrees;
-  pitch = f.pitch;
+  const Target t = target();
+  fov = t.fov;
+  pitch = t.pitch;
   heading = settledHeading();
-  distance = f.distance;
+  distance = t.distance;
+  ahead = t.ahead;
+  up = t.up;
+}
+
+Vec3 CameraRig::aim() const {
+  return {pivot.x - ahead * std::sin(heading), pivot.y + up, pivot.z - ahead * std::cos(heading)};
 }
 
 Vec3 CameraRig::eye() const {
+  const Vec3 a = aim();
   const double xz = distance * std::cos(pitch);
-  return {pivot.x + xz * std::sin(heading), pivot.y + distance * std::sin(pitch), pivot.z + xz * std::cos(heading)};
+  return {a.x + xz * std::sin(heading), a.y + distance * std::sin(pitch), a.z + xz * std::cos(heading)};
 }
 
 Vec3 CameraRig::rayThrough(double sx, double sy, double aspect) const {
   // lookAt's basis: forward, right (s) and up (u).
-  const Vec3 f = (pivot - eye()).normalized();
+  const Vec3 f = (aim() - eye()).normalized();
   const Vec3 s = Vec3{-f.z, 0, f.x}.normalized();
   const Vec3 u{s.y * f.z - s.z * f.y, s.z * f.x - s.x * f.z, s.x * f.y - s.y * f.x};
   const double t = std::tan(fov * std::numbers::pi / 360);

@@ -26,9 +26,17 @@
 // holding leaves, a bit each (block.h cellAt), and those holding glass; then
 // the glass's images (its material's number + 1 in the glass pool; 0 none:
 // white); after the band's words (below), the albedos GI's surface cache
-// lights a face with (texelgi.slang): its block's material's number + 1 in
-// the albedo pool (six faces' means, linear RGB8; 0 none) and the mean of
-// its models' textures (linear RGB8, the top byte 1; 0 none). A brick is 16 u32s,
+// lights a face with (texelgi.slang): its block's material's slot in the
+// surface pool (its record's word + 1; 0 none) and the mean of its models'
+// textures (linear RGB8, the top byte 1; 0 none), its leaves'; then its Grid
+// cells' surfaces: 0 when its opaque parts are one material and it has no
+// model cubes (the block's slot stands for every cell), else a cell map's
+// word + 1 in the surface pool (a u16 a Grid cell, cellAt order: its part's
+// material's slot, 0 none: air, glass, leaves or a model's cube). The surface
+// pool: a material's record is kSurfaceWords, its six faces' mean albedo
+// (linear RGB8, kKnownAlbedo set) then its six faces' art layers (u16 each,
+// TerrainArt::layerFor: a reflection's texel, texelgi.slang reflectMain);
+// cell maps, shared by tiles alike, go in after. Only added to. A brick is 16 u32s,
 // b³ bits used, voxel (x, y, z) bit x + b (y + b z). An empty tile's masks are
 // zero; a tile of full blocks stores nothing.
 //
@@ -59,6 +67,7 @@
 #include <cstdint>
 #include <span>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 #include "engine/render/boxlight.h"
@@ -75,7 +84,7 @@ struct FieldLayout {
   int bricks = 3;   // along a tile, in bricks
   int words = 1;    // u32s of a tile's brick mask
   int leafWords = 1;  // u32s of a tile's leaf mask, and of its glass mask (a bit a Grid cell)
-  int stride() const { return 6 + 3 * words + 2 * leafWords; }  // u32s of a tile's entry
+  int stride() const { return 7 + 3 * words + 2 * leafWords; }  // u32s of a tile's entry
   // Where in an entry: the leaf mask, the glass mask, the glass's image, the first band brick, the band mask.
   int leafAt() const { return 1 + 2 * words; }
   int glassAt() const { return 1 + 2 * words + leafWords; }
@@ -83,6 +92,7 @@ struct FieldLayout {
   int distFirstAt() const { return 2 + 2 * words + 2 * leafWords; }
   int distMaskAt() const { return 3 + 2 * words + 2 * leafWords; }
   int albedoAt() const { return 3 + 3 * words + 2 * leafWords; }  // the block's albedos, the models', the leaves'
+  int cellsAt() const { return 6 + 3 * words + 2 * leafWords; }   // its Grid cells' surfaces
   int tileBricks() const { return bricks * bricks * bricks; }
   double voxelMetres() const;
 };
@@ -102,6 +112,7 @@ double sunPenumbraCapVoxels(double voxelMetres);
 inline constexpr int kDistWords = 64;  // u32s of a band brick: 4 bits a voxel  // tile columns a side of a group (its top skips them together)  // u32s of a brick: 512 bits
 inline constexpr uint32_t kNoBricks = 0xFFFFFFFF;
 inline constexpr uint32_t kKnownAlbedo = 0x01000000;  // an albedo word's top byte: set
+inline constexpr int kSurfaceWords = 9;  // a material's record in the surface pool: six albedos, six u16 layers
 // How much light a metre of leaves lets through, as exp(-k metres): kLeafPass a box light cell.
 double leafExtinction();
 
@@ -147,10 +158,13 @@ class Field {
   static size_t imageWords();    // a material's: six faces of kTextureTexels² u32s (linear RGB8)
   // Material m's images' word, made from the art the first time (0: white, or no art).
   uint32_t glassSlot(MaterialId m, const TerrainArt* art);
-  std::vector<uint32_t> albedos;      // the albedo pool: by slot, six faces' mean albedo (linear RGB8, kKnownAlbedo set)
-  std::vector<uint32_t> albedoSlots;  // by material: its number + 1 in albedos, UINT32_MAX not looked at yet
-  // Material m's albedos' word, made from the art the first time (0: no art; the surface cache takes grey).
+  std::vector<uint32_t> albedos;      // the surface pool: materials' records (kSurfaceWords) and cell maps
+  std::vector<uint32_t> albedoSlots;  // by material: its record's word + 1 in albedos, UINT32_MAX not looked at yet
+  // Material m's record's word + 1, made from the art the first time (0: no art; the surface cache takes grey).
   uint32_t albedoSlot(MaterialId m, const TerrainArt* art);
+  // A cell map's word + 1 in the pool (a u16 a Grid cell), one made for each different map.
+  uint32_t cellMap(std::span<const uint16_t> cells);
+  std::unordered_map<std::string, uint32_t> cellMaps;  // a map's bytes: its word + 1
   void findTop(int lx, int lz);           // a column's top worked out again
 };
 

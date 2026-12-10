@@ -267,3 +267,19 @@ TEST_CASE("a model in reach is used: its row becomes what interact.json says") {
   REQUIRE(useModel(w, *back));
   CHECK(w.models.asArray()[0].asArray()[0].asString() == "decor_torch");
 }
+
+TEST_CASE("leaves placed as blocks are drawn as a tree's leaf cells") {
+  World w;
+  const MaterialId leaves = materialId(kLeavesMaterial), marble = materialId("marble");
+  w.setBlock(0, 0, 0, Block(Part{leaves, Shape::Cube, 0, Facing::None, static_cast<uint8_t>(cellAt(2, 1, 1))}));
+  w.setBlock(1, 0, 0, Block(Part{marble}));
+  BlockLeaves found = blockLeaves(w);
+  CHECK(found.cells == 1);
+  REQUIRE(found.shown.size() == 1);
+  CHECK(found.shown[0].centre == std::array<int, 3>{8, 0, 0});
+  CHECK(found.shown[0].faces == 0b111110);  // all but +x, against the marble
+  w.setBlock(0, 2, 0, Block(Part{leaves}));
+  found = blockLeaves(w);
+  CHECK(found.cells == 28);
+  CHECK(w.block(0, 2, 0) != nullptr);  // solid to walk into
+}

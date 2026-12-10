@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <cmath>
 #include <format>
+#include <map>
 #include <numbers>
 #include <set>
 
@@ -24,7 +25,8 @@ namespace {
 
 constexpr double kDragPixels = 4;      // a press that moves less is a click
 constexpr size_t kMaxBoxCells = 20000;  // one fill or clear at most
-constexpr int kMaxRowCells = 256;      // a row's reach along each axis, each way
+constexpr int kMaxRowCells = 256;      // a drag's reach along each axis, each way, in tiles
+constexpr size_t kMaxOutlined = 4000;  // parts a drag outlines one by one; past it, its box
 constexpr double kEdgeOn = 0.15;       // a row's plane seen flatter than this: its end stands
 constexpr double kGrow = 0.01;         // metres the outline stands off the surface
 constexpr uint32_t kPlaceColour = 0x66ff88, kRemoveColour = 0xff6666;
@@ -75,18 +77,6 @@ void boxEdges(Vec3 lo, Vec3 hi, std::vector<Segment>& out) {
   static constexpr int kEdges[12][2] = {{0, 1}, {1, 2}, {2, 3}, {3, 0}, {4, 5}, {5, 6},
                                         {6, 7}, {7, 4}, {0, 4}, {1, 5}, {2, 6}, {3, 7}};
   for (const auto& e : kEdges) out.push_back({c[e[0]], c[e[1]]});
-}
-
-// The box of cells a to b, inclusive.
-void cellBoxEdges(const std::array<int, 3>& a, const std::array<int, 3>& b, std::vector<Segment>& out) {
-  Vec3 lo, hi;
-  double* l[3] = {&lo.x, &lo.y, &lo.z};
-  double* h[3] = {&hi.x, &hi.y, &hi.z};
-  for (int i = 0; i < 3; ++i) {
-    *l[i] = (std::min(a[i], b[i]) - 0.5) * kBlockMetres;
-    *h[i] = (std::max(a[i], b[i]) + 0.5) * kBlockMetres;
-  }
-  boxEdges(lo, hi, out);
 }
 
 // A part's outline in a cell: its boxes, or a slope's wedge - the plane as
@@ -155,6 +145,15 @@ std::string sizeText(const std::array<int, 3>& a, const std::array<int, 3>& b, c
     text += (i ? " x " : "") + std::to_string(n[i]);
   }
   return many > 1 ? std::format("{} = {}", text, total) : text;
+}
+
+int floorDiv(int a, int b) { return a >= 0 ? a / b : -((-a + b - 1) / b); }
+// World Grid cells (tile x kGrid + cell) and metres.
+double gridOf(double m) { return (m / kBlockMetres + 0.5) * kGrid; }
+double metresOf(double g) { return (g / kGrid - 0.5) * kBlockMetres; }
+void gridBoxEdges(const std::array<int, 3>& lo, const std::array<int, 3>& hi, std::vector<Segment>& out) {
+  boxEdges(Vec3{metresOf(lo[0]), metresOf(lo[1]), metresOf(lo[2])}, Vec3{metresOf(hi[0]), metresOf(hi[1]), metresOf(hi[2])},
+           out);
 }
 
 }  // namespace
@@ -241,7 +240,7 @@ std::optional<Editor::Plan> Editor::blockPlan(const Target& t) {
   for (const auto& [cell, at] : tries) {
     if (cell[1] < kYMin || cell[1] > kYMax) continue;
     const Part part = selectedPart(at);
-    const auto block = withPart(world_.block(cell[0], cell[1], cell[2]), part, occupancy().tileHas(cell[0], cell[1], cell[2]));
+    const auto block = withPart(world_.rawBlock(cell[0], cell[1], cell[2]), part, occupancy().tileCells(cell[0], cell[1], cell[2]));
     if (!block) continue;
     Plan p;
     p.cell = cell;
@@ -301,22 +300,67 @@ std::optional<Editor::Plan> Editor::plan(const Target& t) {
   return p;
 }
 
-std::array<int, 3> Editor::startCell(const Target& t) {
-  if (kind_ == Kind::Block) {
-    if (const auto p = blockPlan(t)) return p->cell;
+// The start's part (placing: what a click would place; clearing: the part
+// hit) sets the drag's Grid: copies step by its size.
+bool Editor::dragBegin(Drag& d) {
+  d.grid = false;
+  if (!d.start || d.start->hit.model >= 0 || marking()) return false;
+  std::array<int, 3> tile;
+  if (d.removing()) {
+    tile = d.start->key();
+    const Block* b = world_.rawBlock(tile[0], tile[1], tile[2]);
+    if (!b) return false;
+    d.part = b->parts[std::clamp(d.start->hit.part, 0, b->count - 1)];
+  } else {
+    if (kind_ != Kind::Block) return false;
+    const auto p = blockPlan(*d.start);
+    if (!p) return false;
+    tile = p->cell;
+    d.part = p->part;
   }
-  return t.place;
+  const auto box = partGridBox(d.part);
+  for (int a = 0; a < 3; ++a) {
+    const int lo = box[2 * a], size = box[2 * a + 1] - lo;
+    d.origin[a] = tile[a] * kGrid + lo;
+    d.size[a] = size;
+    d.step[a] = size > 0 && kGrid % size == 0 && lo % size == 0 ? size : kGrid;
+  }
+  d.grid = true;
+  return true;
 }
 
-std::array<int, 3> Editor::dragStart(const Drag& d) { return d.erase ? d.start->key() : startCell(*d.start); }
+// The copy whose step holds Grid cell g.
+std::array<int, 3> Editor::dragSteps(const Drag& d, const std::array<int, 3>& g) const {
+  std::array<int, 3> n;
+  for (int a = 0; a < 3; ++a) {
+    const int reach = kMaxRowCells * kGrid / d.step[a];
+    n[a] = std::clamp(floorDiv(g[a] - d.origin[a], d.step[a]), -reach, reach);
+  }
+  return n;
+}
 
-// A drag fills a rectangle in a plane through the tile it starts in: first
+// The Grid cell a target stands for: placing, where a click would put its
+// part (else the cell against the face); clearing, the cell hit.
+std::array<int, 3> Editor::dragCell(const Drag& d, const Target& t) {
+  if (!d.removing()) {
+    if (const auto p = blockPlan(t)) {
+      const auto box = partGridBox(p->part);
+      return {p->cell[0] * kGrid + box[0], p->cell[1] * kGrid + box[2], p->cell[2] * kGrid + box[4]};
+    }
+  }
+  const double s = d.removing() ? -0.01 : 0.01;
+  const double p[3] = {t.hit.point.x, t.hit.point.y, t.hit.point.z};
+  std::array<int, 3> g;
+  for (int a = 0; a < 3; ++a) g[a] = static_cast<int>(std::floor(gridOf(p[a] + t.hit.normal[a] * s)));
+  return g;
+}
+
+// A drag fills a rectangle in a plane through the part it starts with: first
 // the plane of the face it started on - a floor from the ground, a wall from
 // a wall - and R turns it to the next of the three. The rectangle runs out
-// to where the cursor's ray meets the plane; one cell wide, it's a row. A
+// to where the cursor's ray meets the plane; one copy wide, it's a row. A
 // plane seen nearly edge-on gives no answer, and the last end stands.
 void Editor::dragTo(Drag& d, double sx, double sy) {
-  const auto start = dragStart(d);
   const auto& normal = d.start->hit.normal;
   int na = -1;
   for (int a = 0; a < 3; ++a) {
@@ -330,21 +374,122 @@ void Editor::dragTo(Drag& d, double sx, double sy) {
   }
   const Vec3 dir = rayThrough(sx, sy);
   const double o[3] = {fly.position.x, fly.position.y, fly.position.z}, v[3] = {dir.x, dir.y, dir.z};
+  const double hp[3] = {d.start->hit.point.x, d.start->hit.point.y, d.start->hit.point.z};
   // On the face itself when it's the face's plane, so the rectangle stays
-  // under the cursor - behind the tile placed in, in front of the one erased;
-  // through the start tile's centre otherwise.
-  const double plane = (start[c] + (c == na ? (d.erase ? 0.5 : -0.5) * normal[na] : 0)) * kBlockMetres;
+  // under the cursor; through the start part's middle otherwise.
+  const double plane = c == na ? hp[c] : metresOf(d.origin[c] + d.size[c] * 0.5);
   const double t = std::abs(v[c]) < kEdgeOn ? -1 : (plane - o[c]) / v[c];
   if (t <= 0) {
-    if (!d.end) d.end = start;
+    if (!d.end) d.end = std::array<int, 3>{};
     return;
   }
-  std::array<int, 3> end = start;
-  for (int a : d.axes) {
-    const int n = toInt((o[a] + t * v[a]) / kBlockMetres) - start[a];
-    end[a] = start[a] + std::clamp(n, -kMaxRowCells, kMaxRowCells);
+  std::array<int, 3> g = d.origin;
+  for (int a : d.axes) g[a] = static_cast<int>(std::floor(gridOf(o[a] + t * v[a])));
+  d.end = dragSteps(d, g);
+  (*d.end)[c] = 0;
+}
+
+// Placing: the start part copied at each step, into each tile as it packs
+// (block.h partTakenCells), skipped where it doesn't fit. Clearing: every
+// part with a Grid cell in the copies' box.
+Editor::DragPlan Editor::dragPlan(const Drag& d) {
+  DragPlan out;
+  if (!d.grid || !d.end) return out;
+  std::array<int, 3> nlo, nhi;
+  out.copies = 1;
+  for (int a = 0; a < 3; ++a) {
+    nlo[a] = std::min(0, (*d.end)[a]);
+    nhi[a] = std::max(0, (*d.end)[a]);
+    out.copies *= static_cast<size_t>(nhi[a] - nlo[a] + 1);
+    out.lo[a] = d.origin[a] + nlo[a] * d.step[a];
+    out.hi[a] = d.origin[a] + nhi[a] * d.step[a] + d.size[a];
   }
-  d.end = end;
+  if (out.copies > kMaxBoxCells) {
+    out.tooBig = true;
+    return out;
+  }
+  std::map<std::array<int, 3>, std::optional<Block>> tiles;
+  if (!d.removing()) {
+    const auto box = partGridBox(d.part);
+    const auto at = atCell(d.part.at);
+    for (int nx = nlo[0]; nx <= nhi[0]; ++nx) {
+      for (int ny = nlo[1]; ny <= nhi[1]; ++ny) {
+        for (int nz = nlo[2]; nz <= nhi[2]; ++nz) {
+          const int n[3] = {nx, ny, nz};
+          std::array<int, 3> tile, cell;
+          bool fits = true;
+          for (int a = 0; a < 3; ++a) {
+            const int g = d.origin[a] + n[a] * d.step[a];
+            tile[a] = floorDiv(g, kGrid);
+            const int in = g - tile[a] * kGrid;
+            cell[a] = at[a] + in - box[2 * a];
+            fits = fits && in + d.size[a] <= kGrid && cell[a] >= 0 && cell[a] < kGrid;
+          }
+          if (!fits || tile[1] < kYMin || tile[1] > kYMax) continue;
+          Part part = d.part;
+          part.at = static_cast<uint8_t>(cellAt(cell[0], cell[1], cell[2]));
+          const auto it = tiles.find(tile);
+          const Block* was = it == tiles.end() ? world_.rawBlock(tile[0], tile[1], tile[2]) : it->second ? &*it->second : nullptr;
+          auto block = withPart(was, part, occupancy().tileCells(tile[0], tile[1], tile[2]));
+          if (!block) continue;
+          tiles[tile] = std::move(*block);
+          out.parts.push_back({tile, part});
+        }
+      }
+    }
+  } else {
+    std::array<int, 3> tlo, thi;
+    for (int a = 0; a < 3; ++a) tlo[a] = floorDiv(out.lo[a], kGrid), thi[a] = floorDiv(out.hi[a] - 1, kGrid);
+    for (int x = tlo[0]; x <= thi[0]; ++x) {
+      for (int y = tlo[1]; y <= thi[1]; ++y) {
+        for (int z = tlo[2]; z <= thi[2]; ++z) {
+          const Block* b = world_.rawBlock(x, y, z);
+          if (!b) continue;
+          const std::array<int, 3> tile{x, y, z};
+          std::vector<Part> keep;
+          for (const Part& p : b->view()) {
+            const GridCells taken = partTakenCells(p);
+            bool cut = false;
+            for (int i = 0; i < kGrid * kGrid * kGrid && !cut; ++i) {
+              if (!taken.test(static_cast<size_t>(i))) continue;
+              const auto c = atCell(i);
+              cut = true;
+              for (int a = 0; a < 3; ++a) {
+                const int g = tile[a] * kGrid + c[a];
+                cut = cut && g >= out.lo[a] && g < out.hi[a];
+              }
+            }
+            if (cut) {
+              out.parts.push_back({tile, p});
+            } else {
+              keep.push_back(p);
+            }
+          }
+          if (keep.size() == b->count) continue;
+          tiles[tile] = keep.empty() ? std::nullopt : std::optional<Block>(makeBlock(keep));
+        }
+      }
+    }
+  }
+  out.tiles.assign(tiles.begin(), tiles.end());
+  return out;
+}
+
+const Editor::DragPlan& Editor::heldPlan() {
+  if (!heldPlan_ || heldEnd_ != *drag_->end) {
+    heldPlan_ = dragPlan(*drag_);
+    heldEnd_ = *drag_->end;
+  }
+  return *heldPlan_;
+}
+
+size_t Editor::applyDrag(const DragPlan& plan, bool removing) {
+  for (const auto& [c, block] : plan.tiles) {
+    const double top = world_.rawBlock(c[0], c[1], c[2]) ? surfaceLevel(world_, c[0], c[1], c[2]) : 0;
+    if (!history_.set(world_, c[0], c[1], c[2], block)) continue;
+    if (removing && (!block || surfaceLevel(world_, c[0], c[1], c[2]) != top)) removeModelsOn(c);
+  }
+  return plan.parts.size();
 }
 
 // --- Edits ---
@@ -361,12 +506,6 @@ size_t Editor::endEdit() {
   const size_t n = history_.commit();
   if (n) models_.place();
   return n;
-}
-
-bool Editor::placeBlockAt(const std::array<int, 3>& c, const Part& part) {
-  if (c[1] < kYMin || c[1] > kYMax) return false;
-  const auto block = withPart(world_.block(c[0], c[1], c[2]), part, occupancy().tileHas(c[0], c[1], c[2]));
-  return block && history_.set(world_, c[0], c[1], c[2], block);
 }
 
 void Editor::removeModelsOn(const std::array<int, 3>& c) {
@@ -386,14 +525,14 @@ void Editor::removeModelsOn(const std::array<int, 3>& c) {
 }
 
 bool Editor::removeBlockAt(const std::array<int, 3>& c) {
-  if (!world_.block(c[0], c[1], c[2])) return false;
+  if (!world_.rawBlock(c[0], c[1], c[2])) return false;
   removeModelsOn(c);
   return history_.set(world_, c[0], c[1], c[2], std::nullopt);
 }
 
 // Only the part under the cursor goes; models on the tile go when its top drops.
 bool Editor::removePart(const std::array<int, 3>& c, int i) {
-  const Block* block = world_.block(c[0], c[1], c[2]);
+  const Block* block = world_.rawBlock(c[0], c[1], c[2]);
   if (!block) return false;
   const auto rest = withoutPart(*block, i);
   if (!rest) return removeBlockAt(c);
@@ -429,27 +568,6 @@ bool Editor::removeAt(const Target& t) {
   return removePart(t.key(), std::max(t.hit.part, 0));
 }
 
-std::vector<std::array<int, 3>> Editor::boxCells(const std::array<int, 3>& a, const std::array<int, 3>& b) {
-  std::array<int, 3> lo, hi;
-  size_t n = 1;
-  for (int i = 0; i < 3; ++i) {
-    lo[i] = std::min(a[i], b[i]);
-    hi[i] = std::max(a[i], b[i]);
-    n *= static_cast<size_t>(hi[i] - lo[i] + 1);
-  }
-  if (n > kMaxBoxCells) {
-    status_ = std::format("a box of {} cells is over the {} limit", n, kMaxBoxCells);
-    return {};
-  }
-  std::vector<std::array<int, 3>> out;
-  for (int x = lo[0]; x <= hi[0]; ++x) {
-    for (int y = lo[1]; y <= hi[1]; ++y) {
-      for (int z = lo[2]; z <= hi[2]; ++z) out.push_back({x, y, z});
-    }
-  }
-  return out;
-}
-
 // --- The mouse ---
 
 void Editor::press(int button, double sx, double sy, bool shift) {
@@ -460,7 +578,9 @@ void Editor::press(int button, double sx, double sy, bool shift) {
   d.shift = shift;
   d.erase = erase_ && button == SDL_BUTTON_LEFT;
   if (shift || button == SDL_BUTTON_LEFT) d.start = targetAt(sx, sy);
+  if (dragBegin(d) && shift) d.end = std::array<int, 3>{};  // a box of one till it moves
   drag_ = d;
+  heldPlan_.reset();
 }
 
 void Editor::moveTo(double sx, double sy, bool moved) {
@@ -468,51 +588,36 @@ void Editor::moveTo(double sx, double sy, bool moved) {
   if (!drag_) return;
   Drag& d = *drag_;
   d.moved = d.moved || moved;
-  if (d.moved && d.button == SDL_BUTTON_LEFT && !d.shift && d.start &&
-      (d.erase ? d.start->hit.model < 0 : kind_ == Kind::Block)) {
-    dragTo(d, sx, sy);
+  if (!d.moved || !d.grid) return;
+  if (!d.shift) {
+    if (d.button == SDL_BUTTON_LEFT) dragTo(d, sx, sy);
+  } else if (const auto t = targetAt(sx, sy)) {
+    d.end = dragSteps(d, dragCell(d, *t));
   }
 }
 
 void Editor::release(int button, double sx, double sy) {
   pointer_ = {sx, sy};
-  const auto taken = std::exchange(drag_, std::nullopt);
+  auto taken = std::exchange(drag_, std::nullopt);
   if (!taken || taken->button != button) return;
   status_.clear();
-  const Drag& d = *taken;
+  Drag& d = *taken;
   const auto target = targetAt(sx, sy);
   const bool left = button == SDL_BUTTON_LEFT;
   if (markerRelease(d, target)) return;
-  // Rows and boxes take the part the first tile would: the same Grid cell in each.
-  const auto startPlan = d.start && kind_ == Kind::Block && !d.erase ? blockPlan(*d.start) : std::nullopt;
+  if (d.grid && d.shift && target) d.end = dragSteps(d, dragCell(d, *target));
   std::string what;
   size_t n = 0;
-  if (d.end && d.erase) {
-    beginEdit("clear");
-    for (const auto& c : boxCells(d.start->key(), *d.end)) n += removeBlockAt(c);
-    what = std::format("cleared {}", n);
-  } else if (d.end) {
-    beginEdit("place a row");
-    if (startPlan) {
-      for (const auto& c : boxCells(startPlan->cell, *d.end)) n += placeBlockAt(c, startPlan->part);
-    }
-    what = std::format("placed {}", n);
-  } else if (d.shift && d.start && target) {
-    if (left && !d.erase && startPlan) {
-      beginEdit("fill");
-      const auto endPlan = blockPlan(*target);
-      for (const auto& c : boxCells(startPlan->cell, endPlan ? endPlan->cell : target->place)) {
-        n += placeBlockAt(c, startPlan->part);
-      }
-      what = std::format("filled {} cells", n);
-    } else if (!left || d.erase) {
-      beginEdit("clear a box");
-      for (const auto& c : boxCells(d.start->key(), target->key())) n += removeBlockAt(c);
-      what = std::format("cleared {} cells", n);
-    } else {
+  if (d.grid && d.end && (d.moved || d.shift)) {
+    const DragPlan plan = dragPlan(d);
+    if (plan.tooBig) {
+      status_ = std::format("{} copies is over the {} limit", plan.copies, kMaxBoxCells);
       return;
     }
-  } else if (!d.moved && target) {
+    beginEdit(d.removing() ? "clear" : d.shift ? "fill" : "place a row");
+    n = applyDrag(plan, d.removing());
+    what = std::format("{} {} part{}", d.removing() ? "cleared" : "placed", n, n == 1 ? "" : "s");
+  } else if (!d.moved && !d.shift && target) {
     const bool placing = left && !d.erase;
     beginEdit(placing ? "place" : "remove");
     n = placing ? placeAt(*target) : removeAt(*target);
@@ -622,7 +727,7 @@ void Editor::pickUp(const std::optional<Target>& t) {
     kind_ = Kind::Model;
     model_ = p.name;
     if (!p.wall) facing_ = ((p.yaw % 4) + 4) % 4;
-  } else if (const Block* b = world_.block(t->hit.block.x, t->hit.block.y, t->hit.block.z)) {
+  } else if (const Block* b = world_.rawBlock(t->hit.block.x, t->hit.block.y, t->hit.block.z)) {
     const Part& p = b->parts[std::clamp(t->hit.part, 0, b->count - 1)];
     kind_ = Kind::Block;
     part_ = p;
@@ -678,6 +783,23 @@ void Editor::cycleSelectionState() {
       return;
     }
     model_ = next;
+  }
+  status_ = selectionText();
+}
+
+void Editor::rotateSelection() {
+  if (kind_ == Kind::Block && partShape(part_) == Shape::Segment) {
+    // Along x (E, W) -> along z (N, S) -> upright -> along x.
+    if (part_.state == kSegmentUpright) {
+      part_.state = 0;
+      facing_ = 1;
+    } else if (facing_ == 1 || facing_ == 3) {
+      facing_ = 2;
+    } else {
+      part_.state = kSegmentUpright;
+    }
+  } else {
+    facing_ = (facing_ + 1) % 4;
   }
   status_ = selectionText();
 }
@@ -753,9 +875,11 @@ void Editor::handleEvent(const SDL_Event& e) {
         if (k == SDL_SCANCODE_Y) redo();
         break;
       }
-      if (k == SDL_SCANCODE_R && drag_ && drag_->end) {
+      if (k == SDL_SCANCODE_R && drag_ && drag_->end && !drag_->shift) {
         drag_->plane = (drag_->plane + 1) % 3;
         dragTo(*drag_, pointer_.first, pointer_.second);
+      } else if (k == SDL_SCANCODE_R) {
+        rotateSelection();
       }
       if (k == SDL_SCANCODE_X) {
         erase_ = !erase_;
@@ -779,7 +903,7 @@ void Editor::update(double dt) {
             k[SDL_SCANCODE_SPACE] - (k[SDL_SCANCODE_C] || k[SDL_SCANCODE_LCTRL]),
             k[SDL_SCANCODE_LSHIFT] || k[SDL_SCANCODE_RSHIFT]);
   }
-  if (host_.windowed && !looking) {
+  if (host_.windowed && !looking && !(drag_ && scripted_)) {  // a console's held drag keeps its pointer
     float mx = 0, my = 0;
     SDL_GetMouseState(&mx, &my);
     pointer_ = windowPoint(mx, my);
@@ -787,7 +911,7 @@ void Editor::update(double dt) {
   const bool overUi = host_.windowed && devui.wantsMouse();
   hover_ = looking || overUi ? std::nullopt : targetAt(pointer_.first, pointer_.second);
   // The camera may have moved under a held row.
-  if (drag_ && drag_->moved && drag_->end) dragTo(*drag_, pointer_.first, pointer_.second);
+  if (drag_ && drag_->moved && drag_->end && !drag_->shift) dragTo(*drag_, pointer_.first, pointer_.second);
 }
 
 void Editor::drawUi() {
@@ -829,23 +953,29 @@ void Editor::drawUi() {
       if (from) label = sizeText({box[0], box[1], box[2]}, {box[3], box[4], box[5]}, {0, 2});
     }
     colour = removing ? kRemoveColour : exit ? kExitColour : kSpawnColour;
-  } else if (d && d->end && d->start) {
-    const auto a = dragStart(*d);
-    cellBoxEdges(a, *d->end, segs);
-    colour = d->erase ? kRemoveColour : kPlaceColour;
-    label = sizeText(a, *d->end, {d->axes[0], d->axes[1]}) + "  " + kPlaneNames[d->plane] + (d->erase ? ", clear" : "");
+  } else if (d && d->grid && d->end) {
+    // Every part the drag places or clears; past kMaxOutlined, its box.
+    const DragPlan& p = heldPlan();
+    colour = d->removing() ? kRemoveColour : kPlaceColour;
+    const bool each = !p.tooBig && !p.parts.empty() && p.parts.size() <= kMaxOutlined;
+    if (each) {
+      for (const auto& [c, part] : p.parts) partEdges(part, c, segs);
+    } else {
+      gridBoxEdges(p.lo, p.hi, segs);
+    }
+    const std::string size = d->shift ? sizeText({}, *d->end, {0, 2, 1})
+                                      : sizeText({}, *d->end, {d->axes[0], d->axes[1]}) + "  " + kPlaneNames[d->plane];
+    label = (p.tooBig ? std::format("{} copies: over {}", p.copies, kMaxBoxCells)
+                      : std::format("{} part{} to {}", p.parts.size(), p.parts.size() == 1 ? "" : "s",
+                                    d->removing() ? "clear" : "place")) +
+            "  " + size;
   } else if (hover_) {
     const bool removing = d ? d->button == SDL_BUTTON_RIGHT || d->erase : erase_;
     colour = removing ? kRemoveColour : kPlaceColour;
-    if (d && d->shift && d->start) {
-      const auto a = removing ? d->start->key() : startCell(*d->start);
-      const auto b = removing ? hover_->key() : hover_->place;
-      cellBoxEdges(a, b, segs);
-      label = sizeText(a, b, {0, 2, 1});
-    } else if (removing) {
+    if (removing) {
       if (hover_->hit.model >= 0) {
         cubeEdges(models_.placements().placed[hover_->hit.model].cubes, segs);
-      } else if (const Block* b = world_.block(hover_->hit.block.x, hover_->hit.block.y, hover_->hit.block.z)) {
+      } else if (const Block* b = world_.rawBlock(hover_->hit.block.x, hover_->hit.block.y, hover_->hit.block.z)) {
         partEdges(b->parts[std::clamp(hover_->hit.part, 0, b->count - 1)], hover_->key(), segs);
       }
     } else if (const auto p = plan(*hover_)) {
@@ -875,8 +1005,15 @@ std::string Editor::selectionText() const {
   if (kind_ == Kind::Model) return std::format("model {}, facing {}", model_.empty() ? "(none)" : model_, kFacingNames[facing_]);
   const Shape s = partShape(part_);
   const std::string state = stateCount(s) > 1 ? std::format(" {}", stateName(s, partState(part_))) : "";
-  return std::format("block {}, {}{}{}", materialName(part_.material), shapeName(s), state,
-                     hasFacing(s) ? std::format(", facing {}", kFacingNames[facing_]) : "");
+  Part turned = part_;
+  turned.facing = kFacings[facing_];
+  std::string facing;
+  if (s == Shape::Segment && partTurns(turned)) {
+    facing = facing_ == 1 || facing_ == 3 ? ", along x" : ", along z";
+  } else if (partTurns(turned)) {
+    facing = std::format(", facing {}", kFacingNames[facing_]);
+  }
+  return std::format("block {}, {}{}{}", materialName(part_.material), shapeName(s), state, facing);
 }
 
 // --- Commands ---
@@ -917,8 +1054,8 @@ void Editor::addCommands(Console& console) {
   console.addCommand(
       "edit",
       "edit [select <material> [shape] [state] | select model <name> | select exit <zone> [spawn] | select spawn [name] | "
-      "markers | turn <N|E|S|W> | state | erase [0|1] | "
-      "at|place|remove|pick|cycle <px> <py> | row <px> <py> <px2> <py2> [turns] | box <px> <py> <px2> <py2> [clear] | "
+      "markers | turn <N|E|S|W> | rotate | state | erase [0|1] | "
+      "at|place|remove|pick|cycle <px> <py> | row <px> <py> <px2> <py2> [turns] [hold] | box <px> <py> <px2> <py2> [clear] [hold] | drop | "
       "undo | redo | save]",
       "the editor from the console (tests), by pixels of the picture: what's there, a left click (place), a right "
       "click (remove), a middle click (pick), Shift+F (cycle), a left drag (row, R turns), a Shift drag (box; with an exit "
@@ -956,7 +1093,7 @@ void Editor::addCommands(Console& console) {
             p.material = *m;
             if (a.size() >= 4) {
               const auto s = parseShape(a[3]);
-              if (!s) return out.fail(std::format("no shape {} (full, slab, pane, slope, steps)", a[3]));
+              if (!s) return out.fail(std::format("no shape {} (full, slab, pane, slope, steps, cube, segment)", a[3]));
               p.shape = *s;
             }
             if (a.size() == 5) {
@@ -986,6 +1123,10 @@ void Editor::addCommands(Console& console) {
           facing_ = facingIndex(*f);
           return out.print(selectionText());
         }
+        if (verb == "rotate" && a.size() == 2) {
+          rotateSelection();
+          return out.print(status_);
+        }
         if (verb == "state" && a.size() == 2) {
           cycleSelectionState();
           return out.print(status_);
@@ -998,6 +1139,12 @@ void Editor::addCommands(Console& console) {
           if (!on_) return out.fail("the editor is off (editor 1)");
           verb == "undo" ? undo() : verb == "redo" ? redo() : save();
           return out.print(status_);
+        }
+        if (verb == "drop" && a.size() == 2) {
+          if (!drag_) return out.fail("no drag held");
+          release(drag_->button, pointer_.first, pointer_.second);
+          scripted_ = false;
+          return out.print(status_.empty() ? "no change" : status_);
         }
         // The rest point at pixels of the picture.
         const auto [w, h] = host_.targetSize();
@@ -1020,7 +1167,7 @@ void Editor::addCommands(Console& console) {
             out.print(std::format("model {} at {} {} {}", models_.placements().placed[hit.model].name, hit.block.x,
                                   hit.block.y, hit.block.z));
           } else {
-            const Block* b = world_.block(hit.block.x, hit.block.y, hit.block.z);
+            const Block* b = world_.rawBlock(hit.block.x, hit.block.y, hit.block.z);
             const Part& p = b->parts[hit.part];
             out.print(std::format("block {} {} {}, part {} of {} ({} {}), face {} {} {}", hit.block.x, hit.block.y,
                                   hit.block.z, hit.part + 1, b->count, materialName(p.material), shapeName(partShape(p)),
@@ -1049,9 +1196,18 @@ void Editor::addCommands(Console& console) {
           cycleModelState(targetAt(sx(0), sy(1)));
           return out.print(status_);
         }
-        if (verb == "row" && (a.size() == 6 || a.size() == 7)) {
+        // `hold` keeps the drag held (its outline drawn; `edit drop` lets go).
+        const bool hold = a.back() == "hold";
+        const size_t na = a.size() - hold;
+        const auto held = [&] {
+          scripted_ = true;
+          const DragPlan& p = heldPlan();
+          out.print(std::format("held: {} part{} to {}{}", p.parts.size(), p.parts.size() == 1 ? "" : "s",
+                                drag_->removing() ? "clear" : "place", p.tooBig ? " (over the limit)" : ""));
+        };
+        if (verb == "row" && (na == 6 || na == 7)) {
           int turns = 0;
-          if (a.size() == 7 && !parseInt(a[6], &turns)) return usage();
+          if (na == 7 && !parseInt(a[6], &turns)) return usage();
           press(SDL_BUTTON_LEFT, sx(0), sy(1), false);
           moveTo(sx(2), sy(3), true);
           for (int i = 0; i < turns && drag_ && drag_->end; ++i) {
@@ -1062,15 +1218,17 @@ void Editor::addCommands(Console& console) {
             drag_.reset();
             return out.fail("that drag makes no row (the start isn't a block face, or the selection isn't a block)");
           }
-          const std::string size = sizeText(dragStart(*drag_), *drag_->end, {drag_->axes[0], drag_->axes[1]});
+          const std::string size = sizeText({}, *drag_->end, {drag_->axes[0], drag_->axes[1]});
           const std::string plane = kPlaneNames[drag_->plane];
+          if (hold) return held();
           release(SDL_BUTTON_LEFT, sx(2), sy(3));
           return out.print(std::format("{} ({}, {})", status_, size, plane));
         }
-        if (verb == "box" && (a.size() == 6 || (a.size() == 7 && a[6] == "clear"))) {
-          const int button = a.size() == 7 ? SDL_BUTTON_RIGHT : SDL_BUTTON_LEFT;
+        if (verb == "box" && (na == 6 || (na == 7 && a[6] == "clear"))) {
+          const int button = na == 7 ? SDL_BUTTON_RIGHT : SDL_BUTTON_LEFT;
           press(button, sx(0), sy(1), true);
           moveTo(sx(2), sy(3), true);
+          if (hold && drag_ && drag_->end) return held();
           release(button, sx(2), sy(3));
           return out.print(status_.empty() ? "no box there" : status_);
         }

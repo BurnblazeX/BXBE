@@ -676,6 +676,10 @@ std::vector<ShownLeaf> shownLeafCells(const std::vector<TreeCell>& cells,
 
 }  // namespace
 
+std::vector<ShownLeaf> leafShell(const std::vector<TreeCell>& cells, const std::function<bool(const TreeCell&)>& inWood) {
+  return shownLeafCells(cells, inWood);
+}
+
 std::span<const TreeSpecies> treeSpecies() {
   static const std::vector<TreeSpecies> species = makeSpecies();
   return species;

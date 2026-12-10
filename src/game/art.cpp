@@ -17,11 +17,15 @@ GameArt::GameArt(const std::filesystem::path& assetsDir, Renderer& renderer, Cva
     : renderer_(renderer),
       terrainDir_(assetsDir / "textures" / "terrain"),
       charactersDir_(assetsDir / "sprites" / "character"),
+      objectsDir_(assetsDir / "objects"),
       assetWatch_(cvars.addBool("asset_watch", kDevBuild, "reload textures and sprites as their files change")),
       spriteFps_(cvars.addFloat("sprite_fps", 8, 1, 30,
-                                "frames a second of sprite animations that animations.json (or the built-in idle's 2) doesn't set")) {
+                                "frames a second of sprite animations that animations.json (or the built-in idle's 2) doesn't set")),
+      playerRig_(cvars.addString("player_rig", "character/CharacterBase",
+                                 "the player's rig: a .bbmodel under assets/objects, drawn in the sprite's place (empty: the sprite)")) {
   loadTerrain();
   loadSprites();
+  loadRig();
   console.addCommand("textures", "textures [reload]", "the terrain art: which materials have textures, and their looks",
                      [this](const CommandArgs& a, CommandOutput& out) {
                        if (a.size() == 2 && a[1] == "reload") {
@@ -84,6 +88,36 @@ void GameArt::loadSprites() {
                                rows * kPixelMetres);
   }
   renderer_.setSprites(&sprites_, ++spriteGeneration_);
+}
+
+std::string GameArt::rigFileStamp() const {
+  if (rigName_.empty()) return {};
+  std::error_code ec;
+  const std::filesystem::path file = objectsDir_ / (rigName_ + ".bbmodel");
+  const auto time = std::filesystem::last_write_time(file, ec);
+  return ec ? std::string{} : std::format("{}", time.time_since_epoch().count());
+}
+
+void GameArt::loadRig() {
+  rigName_ = playerRig_.getString();
+  rig_.reset();
+  if (!rigName_.empty()) {
+    std::string error;
+    rig_ = bxbe::loadRig(objectsDir_ / (rigName_ + ".bbmodel"), rigName_, &error);
+    if (!rig_) {
+      log::warn("rig {}: {}", rigName_, error);
+    } else {
+      for (const std::string& w : rig_->warnings) log::warn("rig {}: {}", rigName_, w);
+      log::info("rig: {}, {} bones, {} cubes, {} animations", rigName_, rig_->bones.size(), rig_->cubes.size(),
+                rig_->animations.size());
+    }
+  }
+  rigStamp_ = rigFileStamp();
+  renderer_.setRigSkins(rig_ ? std::vector<const Rig*>{&*rig_} : std::vector<const Rig*>{}, ++rigGeneration_);
+}
+
+bool GameArt::rigChanged() const {
+  return playerRig_.getString() != rigName_ || (watching() && rigFileStamp() != rigStamp_);
 }
 
 bool GameArt::terrainChanged() const { return folderStamp(terrainDir_) != terrainStamp_; }

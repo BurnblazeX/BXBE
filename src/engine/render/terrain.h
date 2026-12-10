@@ -70,7 +70,9 @@
 
 #include "engine/mat.h"
 #include "engine/render/boxlight.h"
+#include "engine/render/terrain_mesh.h"
 #include "engine/render/image_array.h"
+#include "engine/render/rigs.h"
 #include "engine/render/skylight.h"
 #include "engine/vec.h"
 #include "engine/world/lights.h"
@@ -94,6 +96,7 @@ struct SpriteDraw {
   int layer = 0, column = 0, row = 0;
   int shadowRow = 0;  // the row the sun sees, for its shadow card
   int facing = -1;    // its world facing, for the rows the lights see (-1: one row)
+  bool hidden = false;  // a rig stands there (rigs.h): only its shadows and contact
 };
 inline constexpr int kMaxSpriteCards = 64;  // sprites casting shadows in a frame
 
@@ -140,6 +143,7 @@ struct TerrainFrame {
   Vec3 forward{0, -1, 0};  // the camera's settled view direction: the translucent faces' order
   double heading = 0;      // the camera's heading now: the sprites face it
   std::vector<SpriteDraw> sprites;
+  std::vector<RigDraw> rigs;  // posed characters (render/rigs.h), their skins setRigSkins's
   std::optional<TileMarker> marker;  // the hover border, when there is one
   std::optional<ObjectOutline> outline;  // round what's in reach to use
   // A clicked walk: its destination tile's border, and the path there as a
@@ -193,6 +197,9 @@ class TerrainPass {
   // The art, and a count that changes when it does (a reload); null for none.
   void setArt(const TerrainArt* art, uint64_t generation) { art_ = art, artGeneration_ = generation; }
   void setSprites(const SpriteSet* set, uint64_t generation) { sprites_ = set, spriteGeneration_ = generation; }
+  // The rigs whose textures the frame's rigs draw from, a layer each (a rig not
+  // in it isn't drawn), and a count that changes when they do.
+  void setRigSkins(std::vector<const Rig*> rigs, uint64_t generation) { rigSkins_ = std::move(rigs), rigGeneration_ = generation; }
   // The clouds, and the smoke's clock now (seconds); null for none.
   void setSmoke(const SmokeClouds* smoke, double now) { smoke_ = smoke, smokeNow_ = now; }
   void setInterior(const InteriorFrame& interior) { interior_ = interior; }
@@ -344,6 +351,11 @@ class TerrainPass {
   void uploadArt();
   bool createFlatMaps(Gpu& gpu);
   void uploadSprites();
+  // terrain_rigs.cpp: the skins, and this frame's posed faces into rigFaces_.
+  bool createRigs(Gpu& gpu);
+  void destroyRigs();
+  void uploadRigSkins();
+  void recordRigFaces(VkCommandBuffer cmd);
   void sortBlend();
   void sortModelBlend();  // the translucent model faces, farthest first, into their buffer
   void writeImages();
@@ -367,6 +379,7 @@ class TerrainPass {
   void recordRoom(VkCommandBuffer cmd);
   bool makeLampImage(bool full, PreBuffers* made = nullptr);
   void buildModels(bool atlas);  // terrain_models
+  void buildLeaves(bool blocksChanged);
   bool recordLamps(VkCommandBuffer cmd);  // true when the lights were walked or their list changed
   uint32_t slice(uint32_t total) const;
 
@@ -390,6 +403,15 @@ class TerrainPass {
   bool pbrArt_ = false;            // the albedo uploaded is the shaded one (PBR's)
   VkSampler artSampler_ = VK_NULL_HANDLE;  // trilinear, anisotropic, repeating: the art far off
   ImageArray sheetDist_;  // the sheets' silhouette distances (SpriteSet::dist), binding 23
+  // The rigs (render/rigs.h): their skins, a layer each (binding 31), and the
+  // frame's posed faces (binding 30), filled by vkCmdUpdateBuffer.
+  std::vector<const Rig*> rigSkins_;
+  uint64_t rigGeneration_ = 0, uploadedRigs_ = UINT64_MAX;
+  ImageArray skins_;
+  VkBuffer rigFaces_ = VK_NULL_HANDLE;
+  VmaAllocation rigFacesMemory_ = VK_NULL_HANDLE;
+  uint32_t rigFaceCount_ = 0;
+  VkPipeline rigPipeline_ = VK_NULL_HANDLE;
   int spriteFeetRow_ = 32;
   float spriteHalfWidth_ = 16;  // pixels
   // The box light: its texture, what the walks read, and their pipelines.
@@ -433,8 +455,8 @@ class TerrainPass {
   VmaAllocation smokeAtlasMemory_ = VK_NULL_HANDLE, smokeCloudsMemory_ = VK_NULL_HANDLE;
   VmaAllocation smokeCubesMemory_ = VK_NULL_HANDLE, smokeLightMemory_ = VK_NULL_HANDLE;
   uint32_t smokeCapacity_ = 0, smokeCount_ = 0;
-  std::array<uint64_t, 8> smokeSlotRevision_{};
-  std::array<std::array<float, 6>, 8> smokeBounds_{};  // each slot's tight bounds, min then max
+  std::array<uint64_t, 16> smokeSlotRevision_{};          // SmokeClouds::kSlots (terrain_smoke.cpp checks)
+  std::array<std::array<float, 6>, 16> smokeBounds_{};  // each slot's tight bounds, min then max
   uint64_t smokeListRevision_ = 0, smokeWalkedRevision_ = 0;
   bool smokeListLifted_ = false;  // the list drew the pressed cubes: a roof was lifted
   // The field's buffers (or a dummy), and the pipelines' variant.
@@ -532,7 +554,10 @@ class TerrainPass {
   VkPipeline texelReflectPipeline_ = VK_NULL_HANDLE;  // PBR's reflection rays (texelgi.slang reflectMain)
   bool leafAskSet_ = false;                     // the sun set's 13 holds the leaf quads
   VkQueryPool stepQueries_ = VK_NULL_HANDLE;  // profiling: the cache's steps
-  bool stepsWritten_ = false;
+  uint32_t stepsWritten_ = 0;  // a bit a set of queries (kRetireFrames of them)
+  uint32_t stepBase_ = 0;      // this frame's set's first query
+  uint64_t stepFrame_ = 0;
+  std::array<uint64_t, 3> keptWorld_{};  // the field's changes, blocks' and models' revisions the cache last kept slots through
   double stepMs_[7] = {};  // before the cache, its keys, insert, shade, sun; the main pass; GI
   VkPipeline keyPipeline_ = VK_NULL_HANDLE, keyCutPipeline_ = VK_NULL_HANDLE, keyModelPipeline_ = VK_NULL_HANDLE;
   VkPipeline shadePipeline_ = VK_NULL_HANDLE, shadeModelPipeline_ = VK_NULL_HANDLE, readPipeline_ = VK_NULL_HANDLE;
@@ -603,6 +628,11 @@ class TerrainPass {
   VkDeviceSize modelQuadsBytes_ = 0;  // its size: a rebuild that fits writes over it in place
   uint32_t modelQuadCount_ = 0;  // all faces: the solid ones, then the translucent
   uint32_t modelSolidCount_ = 0;
+  // The solid faces by tile, for reflections (writeModelHits; texelgi.slang modelHitFace).
+  VkBuffer modelHits_ = VK_NULL_HANDLE;
+  VmaAllocation modelHitsMemory_ = VK_NULL_HANDLE;
+  void writeModelHits(const std::vector<int32_t>& quads);
+  void writeReflectSet();  // the texel cache's kernel set: the art, the model faces and their index
   std::vector<int32_t> modelBlendQuads_;  // the translucent faces (16 ints each), as built
   std::vector<std::array<float, 3>> modelBlendCentres_;  // and their centres, metres
   Vec3 modelSortedFor_{0, 0, 0};
@@ -635,13 +665,17 @@ class TerrainPass {
   // trees placed) and whether a face's texels are part-clear (by its texture
   // and pixel ranges); a model swapped (a torch lit) builds the rest only.
   std::vector<std::pair<const void*, std::array<int, 3>>> leavesFor_;
+  // The leaves placed as blocks (world/model.h), and the world and blocks' revision they were found in.
+  BlockLeaves blockLeaves_;
+  const World* leafWorld_ = nullptr;
+  uint64_t leafRevision_ = UINT64_MAX;
   std::map<std::array<intptr_t, 6>, bool> translucent_;
   uint64_t cachedGeneration_ = UINT64_MAX;
   Vec3 leafSortedFor_{0, 0, 0};
   std::vector<ModelBox> modelBoxes_;
   // The last box light build, kept so an edit updates it rather than building
   // it all again (updateBoxLight): the world, revision and model boxes it was of.
-  std::shared_ptr<const BoxLightBuild> lightBuild_;
+  std::shared_ptr<BoxLightBuild> lightBuild_;  // a move's thread reads it (shared const)
   bool lightBuilt_ = false, lightFull_ = true;  // full: the next build is whole (new art)
   bool lightStub_ = false;  // Tier B's stand-in installed (stubBoxLight): no box light built, moved or walked
   VkImage stubCleared_ = VK_NULL_HANDLE;  // the stand-in's images cleared into GENERAL
@@ -759,9 +793,29 @@ class TerrainPass {
   VmaAllocation depthMemory_ = VK_NULL_HANDLE;
   VkImageView depthView_ = VK_NULL_HANDLE;
   VkFramebuffer framebuffer_ = VK_NULL_HANDLE;
-  VkBuffer vertices_ = VK_NULL_HANDLE, indices_ = VK_NULL_HANDLE, blendBuffer_ = VK_NULL_HANDLE;
-  VmaAllocation vertexMemory_ = VK_NULL_HANDLE, indexMemory_ = VK_NULL_HANDLE, blendMemory_ = VK_NULL_HANDLE;
-  uint32_t indexCount_ = 0, opaqueCount_ = 0, blendCount_ = 0;  // the first opaqueCount_ indices are opaque
+  // The terrain's mesh: each chunk's kept on the CPU, drawn from groups of
+  // kMeshGroup x kMeshGroup chunks, each its own buffers (its opaque faces,
+  // then its cut-out ones), so an edit meshes its chunks again and remakes
+  // their groups, not the world's mesh (TerrainPass::remesh).
+  static constexpr int kMeshGroup = 4;
+  struct MeshGroup {
+    VkBuffer vertices = VK_NULL_HANDLE, indices = VK_NULL_HANDLE;
+    VmaAllocation vertexMemory = VK_NULL_HANDLE, indexMemory = VK_NULL_HANDLE;
+    uint32_t indexCount = 0, opaqueCount = 0;  // the first opaqueCount indices are opaque
+    Vec3 lo{0, 0, 0}, hi{0, 0, 0};
+  };
+  std::map<std::pair<int, int>, TerrainMesh> chunkMeshes_;
+  std::map<std::pair<int, int>, MeshGroup> meshGroups_;
+  bool meshWhole_ = false;  // chunkMeshes_ hold every chunk of meshedWorld_
+  void remesh();
+  void buildGroup(const std::pair<int, int>& group);
+  void buildBlendMesh();
+  // A vertex buffer to have bound where a pipeline's input needs one (the fullscreen read).
+  VkBuffer anyVertices() const;
+  // The translucent faces of every chunk, in their own vertex buffer.
+  VkBuffer blendVertices_ = VK_NULL_HANDLE, blendBuffer_ = VK_NULL_HANDLE;
+  VmaAllocation blendVertexMemory_ = VK_NULL_HANDLE, blendMemory_ = VK_NULL_HANDLE;
+  uint32_t indexCount_ = 0, blendCount_ = 0;  // every group's indices
   // The translucent faces, kept to re-sort them, and the view they're sorted for.
   std::vector<uint32_t> blendIndices_;
   std::vector<std::array<float, 4>> blendFaces_;  // centre xyz, first index (as a float's bits)

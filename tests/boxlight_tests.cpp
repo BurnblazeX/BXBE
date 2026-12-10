@@ -451,6 +451,36 @@ World strip(int x0, int x1, int z0, int z1) {
 
 }  // namespace
 
+TEST_CASE("a window's box light takes edits on its edge and passes over those off its sides") {
+  World w = strip(-100, 100, 0, 10);
+  const std::array<int, 2> middle{0, 5};
+  const BoxRegion r = boxLightRegion(w, kLightCells, &middle);
+  REQUIRE(r.clipped);
+  BoxLightBuild b = buildBoxLight(w, r, nullptr, nullptr);
+  const auto cells = b.cells.cells;
+  uint64_t from = w.blocks().revision();
+  std::vector<std::array<int, 3>> changed;
+  w.setBlock(90, 1, 5, Block(Part{materialId("marble")}));  // off the window's side
+  REQUIRE(w.blocks().changesSince(from, changed));
+  CHECK(updateBoxLight(b, w, changed, nullptr, nullptr));
+  CHECK(b.cells.cells == cells);
+  from = w.blocks().revision();
+  changed.clear();
+  w.setBlock(r.lo[0], 0, 5, Block(Part{materialId("marble")}));  // on its edge
+  w.setBlock(r.lo[0] + 5, 0, 4, Block(Part{materialId("marble"), Shape::Slab}));
+  w.eraseBlock(r.lo[0] + 9, 0, 6);
+  REQUIRE(w.blocks().changesSince(from, changed));
+  REQUIRE(updateBoxLight(b, w, changed, nullptr, nullptr));
+  const BoxLightBuild whole = buildBoxLight(w, r, nullptr, nullptr);
+  CHECK(b.masks.solid == whole.masks.solid);
+  CHECK(b.cells.cells == whole.cells.cells);
+  CHECK(b.bricks.of == whole.bricks.of);
+  CHECK(b.bricks.count == whole.bricks.count);
+  // Past the world's own side along z (not clipped): it grew, the whole build.
+  w.setBlock(r.lo[0] + 5, 0, 11, Block(Part{materialId("marble")}));
+  CHECK_FALSE(updateBoxLight(b, w, {{r.lo[0] + 5, 0, 11}}, nullptr, nullptr));
+}
+
 TEST_CASE("a world wider than the box light gets a window round the player, moved as the player nears a side") {
   const World w = strip(-100, 100, 0, 10);
   const std::array<int, 2> middle{0, 5}, east{60, 5};
@@ -592,4 +622,18 @@ TEST_CASE("a card's shadow box holds every cell it shades, however low the sun")
   std::array<int, 3> lo{}, hi{};
   CHECK_FALSE(cardShadowBox(r, feet, feetRow, frame, Vec3{0.3, -0.5, 0.2}, lo, hi));
   CHECK_FALSE(cardShadowBox(r, feet, feetRow, frame, Vec3{0, 1, 0}, lo, hi));
+}
+
+TEST_CASE("leaves placed as blocks let light through as a tree's, smoke isn't there") {
+  World w;
+  w.setBlock(0, 0, 0, Block(Part{materialId(kLeavesMaterial)}));
+  w.setBlock(1, 0, 0, Block(Part{materialId(kSmokeMaterial)}));
+  w.setBlock(2, 0, 0, Block(Part{materialId("marble")}));
+  const BoxRegion r = boxLightRegion(w, 3);
+  const BoxMasks m = buildBoxMasks(r, w);
+  const auto mid = [&](int bx) { return std::array<int, 3>{(bx - r.lo[0]) * 3 + 1, (0 - r.lo[1]) * 3 + 1, (0 - r.lo[2]) * 3 + 1}; };
+  const auto kind = [&](int bx) { const auto c = mid(bx); return boxKind(r, m, c[0], c[1], c[2]); };
+  CHECK(kind(0) == 3);  // a medium cell
+  CHECK(kind(1) == 0);  // air
+  CHECK(kind(2) == 1);  // solid
 }

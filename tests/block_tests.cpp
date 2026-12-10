@@ -1,6 +1,7 @@
 // --- Blocks: parts on the Grid, against WebBXB's world.js (world.test.mjs) ---
 #include <doctest/doctest.h>
 
+#include "engine/json.h"
 #include "engine/world/block.h"
 #include "engine/world/zone.h"
 #include "golden.h"
@@ -79,14 +80,63 @@ TEST_CASE("a block's rows read back canonical") {
   CHECK(writeJson(partRow(partFromRow(JsonValue::array({"marble", "slope", "S", "low"})))) == R"(["marble","slope","S"])");
   CHECK(writeJson(partRow(partFromRow(JsonValue::array({"marble", "full"})))) == R"(["marble"])");
   CHECK(writeJson(partRow(partFromRow(JsonValue::array({nullptr})))) == "[null]");
-  // A stack of three slabs, and no more than three parts.
-  const auto rows = parseJson(R"([["grass","slab"],["marble","slab",null,null,3],["glass","slab",null,null,6],["grass"]])");
+  // A stack of three slabs.
+  const auto rows = parseJson(R"([["grass","slab"],["marble","slab",null,null,3],["glass","slab",null,null,6]])");
   const auto b = blockFromRows(*rows);
   REQUIRE(b);
   CHECK(b->count == 3);
   CHECK(blockBoxes(*b).size() == 3);
   CHECK(blockSpan(*b) == std::array<int, 2>{0, 36});
   CHECK(writeJson(blockRows(*b)) == R"([["grass","slab"],["marble","slab",null,null,3],["glass","slab",null,null,6]])");
+  // No more than kMaxParts parts.
+  JsonValue::Array many;
+  for (int i = 0; i < kMaxParts + 1; ++i) many.push_back(JsonValue::array({"marble", "cube", nullptr, nullptr, i % 27}));
+  const auto capped = blockFromRows(JsonValue::array(std::move(many)));
+  REQUIRE(capped);
+  CHECK(capped->count == kMaxParts);
   CHECK_FALSE(blockFromRows(JsonValue::array()));
   CHECK_FALSE(blockFromRows(nullptr));
+}
+
+TEST_CASE("a cube is a Grid cell, a segment a row of them along x, z or upright") {
+  const MaterialId marble = materialId("marble");
+  const auto part = [&](Shape s, int state, Facing f, int x, int y, int z) {
+    return Part{marble, s, static_cast<uint8_t>(state), f, static_cast<uint8_t>(cellAt(x, y, z))};
+  };
+  const Part cube = part(Shape::Cube, 0, Facing::None, 2, 1, 0);
+  REQUIRE(partBoxes(cube).size() == 1);
+  CHECK(partBoxes(cube)[0] == Box36{24, 36, 12, 24, 0, 12});
+  CHECK(partSolidCells(cube).count() == 1);
+  CHECK(partFits(cube));
+  // Along x: E and W the same line; along z: N and S.
+  const Part alongX = part(Shape::Segment, 0, Facing::W, 0, 2, 1);
+  CHECK(partBoxes(alongX)[0] == Box36{0, 36, 24, 36, 12, 24});
+  CHECK(partBoxes(part(Shape::Segment, 0, Facing::N, 1, 0, 0))[0] == Box36{12, 24, 0, 12, 0, 36});
+  CHECK_FALSE(partFits(part(Shape::Segment, 0, Facing::E, 1, 0, 0)));  // a row across the tile starts at its side
+  const Part upright = part(Shape::Segment, kSegmentUpright, Facing::S, 2, 0, 2);
+  CHECK(partBoxes(upright)[0] == Box36{24, 36, 0, 36, 24, 36});
+  CHECK_FALSE(partTurns(upright));
+  CHECK(partSolidCells(upright).count() == 3);
+  // Rows: a flat segment's facing is its axis, an upright one has none.
+  CHECK(writeJson(partRow(partFromRow(JsonValue::array({"marble", "segment", "W", nullptr, 3})))) == R"(["marble","segment","E",null,3])");
+  CHECK(writeJson(partRow(partFromRow(JsonValue::array({"marble", "segment", "N", "upright", 8})))) ==
+        R"(["marble","segment",null,"upright",8])");
+  // Glass takes both.
+  CHECK(partShape(Part{materialId("glass"), Shape::Cube}) == Shape::Cube);
+  CHECK(partShape(Part{materialId("glass"), Shape::Segment}) == Shape::Segment);
+  // 27 cubes fill a tile.
+  Block b;
+  for (int c = 0; c < 27; ++c) {
+    const auto [x, y, z] = atCell(c);
+    b.parts[b.count++] = part(Shape::Cube, 0, Facing::None, x, y, z);
+  }
+  CHECK(blockSpan(b) == std::array<int, 2>{0, 36});
+  CHECK(blockBoxes(b).size() == 27);
+}
+
+TEST_CASE("zones saved while the segment was a line still read") {
+  const Part p = partFromRow(*parseJson(R"(["marble","line",null,"upright",2])"));
+  CHECK(p.shape == Shape::Segment);
+  CHECK(partState(p) == kSegmentUpright);
+  CHECK(p.at == 2);
 }

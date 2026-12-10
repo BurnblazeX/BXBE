@@ -8,15 +8,17 @@
 //   left click          place the selection on the face under the cursor, in
 //                       the Grid cell against it: a part stacks into a tile
 //                       beside the parts already there (withPart)
-//   left drag           a rectangle of blocks (one wide: a row) in the plane
-//                       of the face the drag starts on
+//   left drag           a rectangle of the part (one wide: a row) in the plane
+//                       of the face the drag starts on, a copy each part's
+//                       size on the Grid (cubes a cell apart, blocks a tile),
+//                       packed into tiles where it fits; each outlined
 //   R (while dragging)  turn the drag's plane: floor, then either wall
 //   X                   the eraser, on or off: the left button removes - a
 //                       click as a right click does, a drag a rectangle
 //   right click         remove what's under the cursor (a model, or one part of a tile)
 //   right drag          look round
-//   Shift + left drag   fill the box between two cells with the selection
-//   Shift + right drag  clear the box between two cells
+//   Shift + left drag   fill the box between two copies with the selection
+//   Shift + right drag  clear every part in the box, in steps of the part hit
 //   middle click        pick up what's under the cursor as the selection
 //   W A S D, Space      fly (Shift faster, the wheel the speed); C or Left Ctrl down
 //   Q / E               turn the selection (slopes, steps, panes, models)
@@ -112,14 +114,29 @@ class Editor {
     int yaw = 0, n = -2;  // set by plan()
     PlacedModel placed;
   };
+  // A drag repeats or clears in world Grid cells (tile x kGrid + cell): its
+  // start part's lowest cell, size, and the step its copies take (its size,
+  // or a tile where that doesn't tile).
   struct Drag {
     int button = 0;  // SDL's: 1 left, 3 right
     double sx = 0, sy = 0;  // where it started, 0..1 of the picture
     bool moved = false, shift = false, erase = false;
     std::optional<Target> start;
-    std::optional<std::array<int, 3>> end;  // a row's far cell
+    bool grid = false;  // the start gave a part to repeat (placing) or a size to clear by
+    Part part;
+    std::array<int, 3> origin{}, size{}, step{};
+    std::optional<std::array<int, 3>> end;  // the far copy, in steps from the start
     std::array<int, 2> axes{};
-    int plane = -1;  // the row's plane, by its normal axis
+    int plane = -1;  // a row's plane, by its normal axis
+    bool removing() const { return erase || button == 3; }
+  };
+  // What a drag does: each tile it changes, and the parts placed or cleared.
+  struct DragPlan {
+    std::vector<std::pair<std::array<int, 3>, Part>> parts;
+    std::vector<std::pair<std::array<int, 3>, std::optional<Block>>> tiles;
+    std::array<int, 3> lo{}, hi{};  // the Grid cells it spans, [lo, hi)
+    size_t copies = 0;
+    bool tooBig = false;
   };
 
   void addCommands(Console& console);
@@ -129,21 +146,23 @@ class Editor {
   Part selectedPart(const std::array<int, 3>& g) const;
   std::optional<Plan> blockPlan(const Target& t);
   std::optional<Plan> plan(const Target& t);
-  std::array<int, 3> startCell(const Target& t);
-  std::array<int, 3> dragStart(const Drag& d);
+  bool dragBegin(Drag& d);
+  std::array<int, 3> dragSteps(const Drag& d, const std::array<int, 3>& g) const;
+  std::array<int, 3> dragCell(const Drag& d, const Target& t);
   void dragTo(Drag& d, double sx, double sy);
+  DragPlan dragPlan(const Drag& d);
+  const DragPlan& heldPlan();
+  size_t applyDrag(const DragPlan& plan, bool removing);
   const ModelOccupancy& occupancy();
 
   // Edits: begin, change, then end, which keeps it as one undo.
   void beginEdit(std::string what);
   size_t endEdit();
-  bool placeBlockAt(const std::array<int, 3>& c, const Part& part);
   bool removeBlockAt(const std::array<int, 3>& c);
   bool removePart(const std::array<int, 3>& c, int i);
   void removeModelsOn(const std::array<int, 3>& c);
   bool placeAt(const Target& t);
   bool removeAt(const Target& t);
-  std::vector<std::array<int, 3>> boxCells(const std::array<int, 3>& a, const std::array<int, 3>& b);
 
   // The mouse's actions, also the `edit` command's.
   void press(int button, double sx, double sy, bool shift);
@@ -160,6 +179,9 @@ class Editor {
   void pickUp(const std::optional<Target>& t);
   void cycleModelState(const std::optional<Target>& t);
   void cycleSelectionState();
+  // R: a segment through its three axes (along x, along z, upright), anything
+  // else that turns a quarter (as E).
+  void rotateSelection();
   void undo();
   void redo();
   void save();
@@ -190,6 +212,9 @@ class Editor {
   std::pair<double, double> pointer_{0.5, 0.5};  // 0..1 of the picture
   std::optional<Target> hover_;
   std::optional<Drag> drag_;
+  std::optional<DragPlan> heldPlan_;  // drag_'s, for heldEnd_
+  std::array<int, 3> heldEnd_{};
+  bool scripted_ = false;  // drag_ is held by `edit ... hold`
   std::pair<float, float> pressPx_{};  // where the button went down, in window coordinates
   std::string status_;
 };

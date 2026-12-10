@@ -25,6 +25,28 @@ void Game::addDebugSections() {
     if (ImGui::Button("take placed torches away")) host_.console.exec("torch clear");
   });
 
+  panel_.addDebugSection("Camera", [&cvars] {  // the explore camera's zoom (render/camera.h CameraClose)
+    cvarControl(cvars, "cam_zoom_step", "wheel step", true);
+    ImGui::SeparatorText("zoomed in");
+    cvarControl(cvars, "cam_close_fov", "fov", true);
+    cvarControl(cvars, "cam_close_distance", "distance (m)", true);
+    cvarControl(cvars, "cam_close_pitch", "pitch", true);
+    cvarControl(cvars, "cam_close_ahead", "look ahead (m)", true);
+    cvarControl(cvars, "cam_close_up", "look up (m)", true);
+  });
+
+  panel_.addDebugSection("Walk", [&cvars] {  // the player's rig's gait (game/body.h, world/gait.h)
+    cvarControl(cvars, "gait", "procedural walk");
+    cvarControl(cvars, "gait_blend", "fade in / out (s)", true);
+    static constexpr const char* kNames[] = {"cadence", "stance", "lift", "heel", "crouch", "bob",
+                                             "lean", "arms", "elbows", "twist", "sway", "track",
+                                             "reach", "kick", "level", "fold", "bounce"};
+    for (const char* gait : {"walk", "sprint"}) {
+      ImGui::SeparatorText(gait);
+      for (const char* n : kNames) cvarControl(cvars, std::format("{}_{}", gait, n).c_str(), n, true);
+    }
+  });
+
   panel_.addDebugSection("Interiors", [&cvars] {
     cvarControl(cvars, "interiors", "lift roofs and walls");
     cvarControl(cvars, "interior_dark", "outside, under a lifted roof", true);

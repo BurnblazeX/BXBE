@@ -53,6 +53,7 @@ class SmokeSpells {
   int level_ = 1;
   bool armed_ = false;
   double tappedAt_ = -1;
+  int placedLeft_ = 0;  // placed smoke cells with no slot, last warned of
 };
 
 }  // namespace bxbe

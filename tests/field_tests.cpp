@@ -401,3 +401,58 @@ TEST_CASE("the cone: open sky lit whole, beside a wall a penumbra, behind it shu
   CHECK(between >= 2);
 }
 
+
+TEST_CASE("leaves placed as blocks are leafy, smoke is air") {
+  World w;
+  const MaterialId leaves = materialId(kLeavesMaterial), smoke = materialId(kSmokeMaterial), marble = materialId("marble");
+  w.setBlock(0, 0, 0, Block(Part{marble}));
+  w.setBlock(0, 1, 0, Block(Part{leaves, Shape::Cube, 0, Facing::None, static_cast<uint8_t>(cellAt(1, 1, 1))}));
+  w.setBlock(1, 1, 0, Block(Part{smoke}));
+  const Field f = buildField(w, {});
+  const int F = f.layout.voxels, c = F / 2;
+  const auto at = [&](int t, int a) { return (t - f.region.lo[a]) * F; };
+  CHECK(f.leafy(at(0, 0) + c, at(1, 1) + c, at(0, 2) + c));
+  CHECK_FALSE(f.solid(at(0, 0) + c, at(1, 1) + c, at(0, 2) + c));
+  CHECK_FALSE(f.leafy(at(0, 0) + 1, at(1, 1) + 1, at(0, 2) + 1));  // the tile's corner cell: air
+  CHECK_FALSE(f.solid(at(1, 0) + c, at(1, 1) + c, at(0, 2) + c));  // the smoke
+  CHECK(f.solid(at(0, 0) + c, at(0, 1) + c, at(0, 2) + c));
+}
+
+TEST_CASE("a field's tiles name each Grid cell's material and its art layers (reflections)") {
+  World w;
+  Part stone;
+  stone.material = materialId("stone"), stone.shape = Shape::Slab, stone.at = static_cast<uint8_t>(cellAt(0, 0, 0));
+  Part marble = stone;
+  marble.material = materialId("marble"), marble.at = static_cast<uint8_t>(cellAt(0, kGrid - 1, 0));
+  const Part pair[] = {stone, marble};
+  w.setBlock(0, 0, 0, makeBlock(pair));
+  w.setBlock(2, 0, 0, Block(Part{materialId("stone")}));
+  TerrainArt art;
+  art.layers = 4;
+  art.rgba.assign(4u * kTextureTexels * kTextureTexels * 4, 255);
+  art.materials.resize(std::max(stone.material, marble.material) + 1);
+  art.materials[stone.material] = {1, 2, 3, Look::Opaque};
+  art.materials[marble.material] = {3, 1, 2, Look::Opaque};
+  Field f = buildField(w, {}, nullptr, &art);
+  const auto entry = [&](int x, int y, int z) {
+    return &f.tiles[static_cast<size_t>(f.region.block(x - f.region.lo[0], y - f.region.lo[1], z - f.region.lo[2])) * f.layout.stride()];
+  };
+  const uint32_t stoneSlot = f.albedoSlot(stone.material, &art), marbleSlot = f.albedoSlot(marble.material, &art);
+  REQUIRE(stoneSlot != 0);
+  REQUIRE(marbleSlot != 0);
+  // A record: six albedos, then the faces' layers (+x -x, +y -y, +z -z), a u16 each.
+  CHECK(f.albedos[stoneSlot - 1 + 6] == (1u | (1u << 16)));
+  CHECK(f.albedos[stoneSlot - 1 + 7] == (2u | (3u << 16)));
+  CHECK(f.albedos[marbleSlot - 1 + 7] == (1u | (2u << 16)));
+  // One material, no cubes: no map (the block's slot stands for every cell).
+  CHECK(entry(2, 0, 0)[f.layout.cellsAt()] == 0);
+  CHECK(entry(2, 0, 0)[f.layout.albedoAt()] == stoneSlot);
+  // Two: a map, each cell its part's material's slot, the air between none.
+  const uint32_t map = entry(0, 0, 0)[f.layout.cellsAt()];
+  REQUIRE(map != 0);
+  const auto cell = [&](int c) { return (f.albedos[map - 1 + static_cast<uint32_t>(c) / 2] >> (16 * (c & 1))) & 0xFFFFu; };
+  CHECK(cell(cellAt(0, 0, 0)) == stoneSlot);
+  CHECK(cell(cellAt(kGrid - 1, 0, kGrid - 1)) == stoneSlot);
+  CHECK(cell(cellAt(0, kGrid - 1, 0)) == marbleSlot);
+  if (kGrid > 2) CHECK(cell(cellAt(0, 1, 0)) == 0);
+}

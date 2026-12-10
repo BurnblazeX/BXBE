@@ -3,9 +3,14 @@
 #include <algorithm>
 #include <stdexcept>
 
+#include "engine/world/materials.h"
+
 namespace bxbe {
 
-ChunkWorld::ChunkWorld(ChunkShape shape) : shape_(shape) { palette_.emplace_back(); }
+ChunkWorld::ChunkWorld(ChunkShape shape) : shape_(shape) {
+  palette_.emplace_back();
+  solid_.push_back(0);
+}
 
 bool ChunkWorld::Chunk::hasLayers() const {
   return std::any_of(layers.begin(), layers.end(), [](const auto& l) { return l != nullptr; });
@@ -44,7 +49,22 @@ uint16_t ChunkWorld::intern(const Block& block) {
   const auto t = static_cast<uint16_t>(palette_.size());
   palette_.push_back(block);
   types_.emplace(block, t);
+  solid_.push_back(t);
+  // Its twin without smoke (getSolid), interned too: the type itself when it has none.
+  Block solid;
+  for (const Part& p : block.view()) {
+    if (!isSmokeMaterial(p.material)) solid.parts[solid.count++] = p;
+  }
+  if (solid.count != block.count) solid_[t] = solid.count ? intern(solid) : 0;
   return t;
+}
+
+const Block* ChunkWorld::getSolid(int x, int y, int z) const {
+  if (!inY(y)) return nullptr;
+  const Chunk* c = find(floorDiv(x), floorDiv(z));
+  if (!c) return nullptr;
+  const uint16_t t = solid_[c->cells[cellOf(x, y, z)]];
+  return t ? &palette_[t] : nullptr;
 }
 
 const Block* ChunkWorld::get(int x, int y, int z) const {
@@ -184,6 +204,7 @@ bool ChunkWorld::copyChunks(const ChunkWorld& from, int x0, int x1, int z0, int 
   if (!(from.shape_ == shape_) || !chunks_.empty() || count_) return false;
   palette_ = from.palette_;
   types_ = from.types_;
+  solid_ = from.solid_;
   const int size = shape_.size;
   for (const auto& f : from.chunks_) {
     if ((f->cx + 1) * size - 1 < x0 || f->cx * size > x1 || (f->cz + 1) * size - 1 < z0 || f->cz * size > z1) continue;

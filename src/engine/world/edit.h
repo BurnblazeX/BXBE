@@ -27,10 +27,10 @@ namespace bxbe {
 // --- Parts on the Grid ---
 
 // The tile with a part added, each part made canonical: nullopt when it
-// won't fit (a Grid cell already taken, out of its tile, or kMaxParts there
-// already - one fewer with a model in the tile, as WebBXB's block volume
-// keeps a part's slot for it). block: what's there, nullptr for none.
-std::optional<Block> withPart(const Block* block, const Part& part, bool modelInTile = false);
+// won't fit (a Grid cell already taken by a part or, in modelCells, a
+// model's cubes; out of its tile; or kMaxParts there already). block:
+// what's there, nullptr for none.
+std::optional<Block> withPart(const Block* block, const Part& part, const GridCells& modelCells = {});
 // The tile with part i taken out; nullopt when that was its last.
 std::optional<Block> withoutPart(const Block& block, int i);
 // A part's Grid cell for a click in Grid cell g (x, y, z of the tile): as
@@ -56,7 +56,7 @@ struct WorldHit {
   int model = -1;                 // the placed model hit (ModelPlacements::placed), or -1
 };
 // The first part box or model cube (not a light) the ray enters within
-// maxMetres. Part boxes are the tile's boxes (partBoxes: a slope its
+// maxMetres, smoke parts too (World::rawBlock: part indexes the raw block). Part boxes are the tile's boxes (partBoxes: a slope its
 // staircase); cubes in world texels.
 std::optional<WorldHit> raycastWorld(const World& world, const ModelPlacements* models, const Vec3& origin,
                                      const Vec3& dir, double maxMetres = 400);
@@ -72,8 +72,10 @@ class ModelOccupancy {
   static std::vector<std::array<int, 3>> cellsOf(const std::vector<ModelCube>& cubes);
   // Whether a model's cubes are in the tile.
   bool tileHas(int x, int y, int z) const;
+  // The Grid cells of the tile cubes take (block.h cellAt).
+  GridCells tileCells(int x, int y, int z) const;
   // Whether cubes go where no other model's are (except the placed one
-  // numbered `except`) and into tiles of fewer than kMaxParts parts.
+  // numbered `except`) and no part fills (block.h partSolidCells).
   bool fits(const World& world, const std::vector<ModelCube>& cubes, int except = -1) const;
 
  private:

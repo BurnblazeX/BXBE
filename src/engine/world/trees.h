@@ -130,6 +130,9 @@ struct TreeBoxes {
 };
 inline constexpr int kLeafShell = 3;  // cells deep the drawn shell goes
 TreeBoxes treeBoxes(const GrownTree& tree);
+// The leaf cells drawn of a clump of leaf cells (treeBoxes' shell, faces
+// and heights): inWood says which cells hide a face (the wood, a block's solid).
+std::vector<ShownLeaf> leafShell(const std::vector<TreeCell>& cells, const std::function<bool(const TreeCell&)>& inWood);
 
 // The drawn leaf faces merged: neighbouring faces on one plane, looking the
 // same way, as one quad, up to maxSpan cells a side - a crown's faces were

@@ -447,11 +447,17 @@ void blendMain(uint3 id: SV_DispatchThreadID) {
     if (len > 1e-4) bentDir = bentSum / len;
   }
   // PBR (pbr.slang): the texel's surface (its slot's surface words; 0, none);
-  // the bent normal turned as the normal map turns the face's.
+  // the bent normal turned as the normal map turns the face's, and V by the
+  // way the open sky lies (the bent normal as its first moment's way,
+  // gicommon.slang giTilt): a bump turned toward the open side sees more of
+  // it, one turned toward the wall over it less, so bumps show in shade too.
   const uint surfAt = (params.mask + 1u) * 28u + slot * 4u;
   const uint surfBits = (params.flags & 32u) != 0u ? table[surfAt + 1u] : 0u;
   const Pbr pb = pbrFromBits(table[surfAt], surfBits, n, normalize(sky.camera.xyz - c));
-  if (pb.on) bentDir = normalize(bentDir + pb.n - n);
+  if (pb.on) {
+    if (skySum.z > 0.0) V *= giTilt(bentDir, n, pb.n);
+    bentDir = normalize(bentDir + pb.n - n);
+  }
   // The sky through the cloud spells' smoke over its hemisphere (smokecommon.slang
   // smokeSky): a frame's rays, turned each frame, into a mean kept in the slot
   // (unorm16, and the frame it was kept in: a texel not seen last frame starts again).
@@ -474,7 +480,7 @@ void blendMain(uint3 id: SV_DispatchThreadID) {
   if (giOn) {
     float aoE;
     float3 now = float3(0.0, 0.0, 0.0);
-    if (giBounceAt(c, n, now, aoE)) now *= min(ao / max(aoE, 0.05), 1.0);
+    if (giBounceAt(c, n, pb.n, now, aoE)) now *= min(ao / max(aoE, 0.05), 1.0);  // at the bumped normal
     const uint bw = params.data / 4u * 23u + slot;
     const uint kept = table[bw];
     bounce = kept != 0u ? lerp(rgbValue(kept), now, kGiTexelEase) : now;

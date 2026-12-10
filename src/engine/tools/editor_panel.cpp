@@ -95,7 +95,7 @@ constexpr const char* kKeys =
     "Left click places, right click removes\n"
     "Drag: a row (R turns its plane); Shift + drag: a box\n"
     "X: the eraser; middle click picks up what's there\n"
-    "Q / E turn the selection, F its next state\n"
+    "Q / E turn the selection, R rotates it (a segment: x, z, upright), F its next state\n"
     "Shift + F: the next state of the model under the cursor\n"
     "Right drag looks; W A S D, Space, C fly (Shift faster, the wheel the speed)\n"
     "Ctrl + Z / Ctrl + Y undo and redo, Ctrl + S saves";
@@ -109,7 +109,7 @@ std::string Editor::hoverText() const {
     const auto& placed = models_.placements().placed;
     return h.model < static_cast<int>(placed.size()) ? placed[h.model].name : "a model";
   }
-  const Block* b = world_.block(h.block.x, h.block.y, h.block.z);
+  const Block* b = world_.rawBlock(h.block.x, h.block.y, h.block.z);
   if (!b || b->count == 0) return "nothing";
   const Part& p = b->parts[std::clamp(h.part, 0, b->count - 1)];
   const std::string_view facing = facingName(partFacing(p));

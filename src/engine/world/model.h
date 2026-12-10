@@ -24,6 +24,7 @@
 //   to half of it, coloured by the cube's own pixels; it's drawn unlit.
 //   bounding_box elements are what bodies collide with (world.h GridSolids).
 // What breaks them goes in warnings, with the cube's name.
+// A character/ (or characters/) folder holds rigs (world/rig.h), not these.
 //
 // The texture: the file its relative_path names when it's there (the art
 // as the user saved it), else the copy embedded in the model.
@@ -84,7 +85,10 @@ struct ModelLeaf {
   std::array<int, 3> centre{};
   int faces = 0;
   float height = 0;
+  bool operator==(const ModelLeaf&) const = default;
 };
+// A species' leaves' mean albedo (linear RGB8 | render/field.h kKnownAlbedo; 0 none): GI's.
+uint32_t leafAlbedo(int species);
 
 struct Model {
   std::string name;
@@ -120,6 +124,20 @@ struct Model {
 std::optional<Model> parseBBModel(std::string_view text, const std::string& name, const std::filesystem::path& dir,
                                   std::string* error);
 std::optional<Model> loadBBModel(const std::filesystem::path& file, const std::string& name, std::string* error);
+
+// A parsed .bbmodel's albedo texture (the first not named _n, _s or _e: its
+// file, else the copy embedded) and its LabPBR _n / _s (the texture of that
+// name in the model, else the file beside the albedo's; its size, or empty).
+// White 1 x 1 when it can't be read. albedo points into json. Shared with
+// world/rig.h.
+struct JsonValue;
+struct BBTextures {
+  std::vector<uint8_t> rgba, normals, specular;
+  int width = 0, height = 0;
+  const JsonValue* albedo = nullptr;
+  int albedoIndex = -1;
+};
+BBTextures readBBTextures(const JsonValue& json, const std::filesystem::path& dir, std::vector<std::string>& warnings);
 
 // --- Moving a cube: a signed axis permutation and a shift ---
 // Target coordinate axisOf[a][0] = p[that] + axisOf[a][1] x source coordinate a.
@@ -229,5 +247,18 @@ struct ModelPlacements {
   std::vector<ModelBox> boxes_;
   std::vector<ModelBox> makeBoxes() const;
 };
+
+// --- Leaves placed as blocks (materials.h kLeavesMaterial) ---
+// Each Grid cell a leaves part fills is a leaf cell as a tree's: drawn by the
+// leaves' pass (the cells a clump shows, its height in the clump, oak's
+// colours), in the field and box light from the block itself. Centres in
+// world texels, as PlacedModel's leaves.
+inline constexpr int kBlockLeafSpecies = 0;  // treeSpecies(): the oak
+struct BlockLeaves {
+  std::vector<ModelLeaf> shown;
+  size_t cells = 0;
+  bool operator==(const BlockLeaves&) const = default;
+};
+BlockLeaves blockLeaves(const World& world);
 
 }  // namespace bxbe

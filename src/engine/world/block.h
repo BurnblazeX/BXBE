@@ -17,9 +17,13 @@
 //          inscribed under it, so the plane never shadows itself.
 //   steps  three: three treads a Grid cell each. two: the lower two, the
 //          first third open. flipped: three, upside down.
+//   cube   one Grid cell; at sets which. A tile holds up to kMaxParts.
+//   segment  a row of Grid cells across the tile, one cell thick: flat, along
+//          x (E, W) or z (N, S), turned by axis only as a pane is; or
+//          upright, the tile's height (no facing). at sets the row.
 //
 // facing (N, E, S, W) is uphill, for steps too. Glass takes only the one-box
-// shapes (full, slab, pane): a glass slope or steps is whole.
+// shapes (full, slab, pane, cube, segment): a glass slope or steps is whole.
 //
 // Every box is axis-aligned on the tile's 36ths - the Grid's thirds and a low
 // slope's twelve steps both land on them - so boxes here are whole numbers,
@@ -39,13 +43,14 @@
 namespace bxbe {
 
 inline constexpr int kTile36 = 36;   // a tile in 36ths
-inline constexpr int kMaxParts = 3;  // parts in a tile
+inline constexpr int kMaxParts = 27;  // parts in a tile: a Grid of 3's cells as cubes
 inline constexpr int kMaxGridCells = 6 * 6 * 6;  // a tile's Grid cells at the finest Grid (world/scale.h)
 // A Grid cell of the tile, in 36ths.
 inline int gridCell36() { return kTile36 / kGrid; }
 
-enum class Shape : uint8_t { Full, Slab, Pane, Slope, Steps };
-inline constexpr int kShapeCount = 5;
+enum class Shape : uint8_t { Full, Slab, Pane, Slope, Steps, Cube, Segment };
+inline constexpr int kShapeCount = 7;
+inline constexpr int kSegmentUpright = 1;  // the segment's upright state
 // None is a facing left out of the file; it acts as E.
 enum class Facing : uint8_t { None, N, E, S, W };
 
@@ -96,8 +101,10 @@ std::optional<Facing> parseFacing(std::string_view name);
 inline std::array<int, 3> atCell(int at) { return {at % kGrid, (at / kGrid) % kGrid, at / (kGrid * kGrid)}; }
 inline int cellAt(int x, int y, int z) { return x + kGrid * y + kGrid * kGrid * z; }
 
-// A shape that turns with its facing: panes, slopes, steps.
+// A shape that turns with its facing: panes, slopes, steps, segments.
 bool hasFacing(Shape s);
+// Whether this part turns: its shape does, and it isn't an upright segment.
+bool partTurns(const Part& p);
 // A part's shape, state and facing made valid: glass takes only the one-box
 // shapes, a state the shape lacks is its default, no facing is E.
 Shape partShape(const Part& p);
@@ -135,6 +142,10 @@ std::array<int, 6> partGridBox(const Part& p);
 // The Grid cells a part takes, as bits cellAt(x, y, z): those its box covers.
 using GridCells = std::bitset<kMaxGridCells>;
 GridCells partCells(const Part& p);
+// The Grid cells a part's volume reaches into (its boxes', a slope's texel
+// steps, so a cell over its low side is free). Two parts whose taken cells don't meet don't clip:
+// what packing tiles checks (world/edit.h withPart).
+GridCells partTakenCells(const Part& p);
 // The Grid cells a part fills: those whose centre is inside one of its
 // boxes (steps by the step, a slope under its plane). What the voxel AO reads.
 GridCells partSolidCells(const Part& p);

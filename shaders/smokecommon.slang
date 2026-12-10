@@ -1,6 +1,7 @@
 // --- The cloud spells' smoke as the shaders see it (set 1; render/terrain.h, world/smoke.h) ---
 //
-// Up to eight clouds, each in a slot of the atlas: its 64^3 box of BoxGrid
+// Up to kSmokeSlots clouds (the spells' eight, then the smoke placed as
+// blocks, world/smoke.h SmokeClouds), each in a slot of the atlas: its 64^3 box of BoxGrid
 // cells, a byte each - 0 no smoke, else 1 + 254 x how far the smoke went to
 // get there (a share of the cloud's farthest). A cloud rolls out by that
 // share over its grow time, each cell growing in over kGrowIn, worked out
@@ -18,7 +19,7 @@ struct SmokeSlot {
 };
 struct SmokeClouds {
   float4 head;    // x the smoke's clock (seconds), y how many slots are live
-  SmokeSlot slot[8];
+  SmokeSlot slot[16];  // kSmokeSlots
 };
 [[vk::binding(0, 1)]] StructuredBuffer<uint> smokeAtlas;
 [[vk::binding(1, 1)]] ConstantBuffer<SmokeClouds> clouds;
@@ -27,6 +28,7 @@ struct SmokeClouds {
 [[vk::binding(2, 1)]] StructuredBuffer<float4> smokeCubes;
 
 static const int kSmokeBox = 64;
+static const int kSmokeSlots = 16;  // world/smoke.h SmokeClouds::kSlots
 static const float kGrowIn = 0.3;
 static const float kEnclosedDelay = 0.25;  // a cube stays seen this long after it's enclosed, rolling out
 static const float kSunBoxes = 8.0;        // cubes of smoke that block the sun whole
@@ -78,7 +80,7 @@ float2 smokeAlong(float3 p, float3 dir, float reach, bool soft = false) {
   if (clouds.head.y < 0.5) return sum;
   const float3 inv = 1.0 / select(abs(dir) > 1e-6, dir, float3(1e-6, 1e-6, 1e-6));
   const float step = kGridMetres * (soft ? 0.5 : 0.25), widen = soft ? kGridMetres * 0.5 : 0.0;
-  for (int k = 0; k < 8; ++k) {
+  for (int k = 0; k < kSmokeSlots; ++k) {
     if (clouds.slot[k].box.w < 0.5) continue;
     const float3 a = (clouds.slot[k].lo.xyz - widen - p) * inv, b = (clouds.slot[k].hi.xyz + widen - p) * inv;
     const float3 near = min(a, b), far = max(a, b);
@@ -113,7 +115,7 @@ float smokeTau(float3 p, float3 dir, float reach, out float albedo, bool soft = 
   albedo = 1.0;
   const float3 inv = 1.0 / select(abs(dir) > 1e-6, dir, float3(1e-6, 1e-6, 1e-6));
   const float step = kGridMetres, widen = soft ? kGridMetres * 0.5 : 0.0;
-  for (int k = 0; k < 8; ++k) {
+  for (int k = 0; k < kSmokeSlots; ++k) {
     if (clouds.slot[k].box.w < 0.5) continue;
     const float3 a = (clouds.slot[k].lo.xyz - widen - p) * inv, b = (clouds.slot[k].hi.xyz + widen - p) * inv;
     const float3 near = min(a, b), far = max(a, b);
@@ -151,7 +153,7 @@ static const float kSmokeSkyReach = 16.0;
 float smokeSky(float3 p, float3 n = float3(0.0, 1.0, 0.0), uint rays = 8u, uint salt = 0u, bool even = false, bool turned = true, bool soft = false) {
   if (clouds.head.y < 0.5) return 1.0;
   bool near = false;
-  for (int k = 0; k < 8; ++k) {
+  for (int k = 0; k < kSmokeSlots; ++k) {
     if (clouds.slot[k].box.w < 0.5) continue;
     const float3 o = max(max(clouds.slot[k].lo.xyz - p, p - clouds.slot[k].hi.xyz), float3(0.0, 0.0, 0.0));
     near = near || dot(o, o) < kSmokeSkyReach * kSmokeSkyReach;

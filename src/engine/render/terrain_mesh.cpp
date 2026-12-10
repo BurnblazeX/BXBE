@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cmath>
 #include <numeric>
+#include <tuple>
 #include <unordered_map>
 
 #include "engine/render/textures.h"
@@ -39,8 +40,14 @@ class Builder {
   Builder(const World& world, TerrainMesh& out, const TerrainArt* art) : world_(world), out_(out), art_(art) {}
 
   void block(int x, int y, int z, const Block& b) {
+    // A tile's exposed box faces, by material, face and plane: packed parts'
+    // faces in one plane merge into as few rectangles as cover them (27 cubes
+    // draw as a block does). The art and the AO are the tile face's, so it
+    // looks the same.
+    faces_.clear();
     for (const Part& part : b.view()) {
-      material_ = part.material;
+      if (isLeavesMaterial(part.material)) continue;  // the leaves' pass draws them (world/model.h BlockLeaves)
+      material_ = part.material;  // sameAt_ reads it
       if (isSlope(part)) {
         slope(x, y, z, part);
         continue;
@@ -51,9 +58,31 @@ class Builder {
       for (const Box36& box : partBoxes(part)) {
         const int mask = exposedFaceMask(x, y, z, box, false, blend ? sameAt_ : boxesAt_);
         for (int d = 0; d < 6; ++d) {
-          if (mask & (1 << d)) boxFace(x, y, z, box, d);
+          if (!(mask & (1 << d))) continue;
+          const int a = d / 2, u = a == 0 ? 1 : 0, v = a == 2 ? 1 : 2;
+          faces_.push_back({part.material, d, box[2 * a + (kFaceSteps[d][a] > 0 ? 1 : 0)], box[2 * u], box[2 * u + 1],
+                            box[2 * v], box[2 * v + 1]});
         }
       }
+    }
+    if (faces_.size() > 1) {
+      std::sort(faces_.begin(), faces_.end(), [](const Face& p, const Face& q) {
+        return std::tie(p.material, p.d, p.plane) < std::tie(q.material, q.d, q.plane);
+      });
+    }
+    for (size_t i = 0; i < faces_.size();) {
+      size_t j = i + 1;
+      while (j < faces_.size() && faces_[j].material == faces_[i].material && faces_[j].d == faces_[i].d &&
+             faces_[j].plane == faces_[i].plane) {
+        ++j;
+      }
+      material_ = faces_[i].material;
+      if (j - i == 1) {
+        face(x, y, z, faces_[i]);
+      } else {
+        merge(x, y, z, i, j);
+      }
+      i = j;
     }
   }
 
@@ -66,21 +95,73 @@ class Builder {
     return it->second;
   }
 
-  // One face of a box: d as faces.h numbers them.
-  void boxFace(int x, int y, int z, const Box36& b, int d) {
-    const int a = d / 2, s = kFaceSteps[d][a];
+  // A face in a tile: d as faces.h numbers them, its rectangle in 36ths
+  // along the face's u and v axes (x or y, then y or z).
+  struct Face {
+    MaterialId material;
+    int d, plane, u0, u1, v0, v1;
+  };
+  void face(int x, int y, int z, const Face& f) {
+    const int a = f.d / 2;
     const int u = a == 0 ? 1 : 0, v = a == 2 ? 1 : 2;
-    const int plane = b[2 * a + (s > 0 ? 1 : 0)];
     P36 c[4];
-    const int us[4] = {b[2 * u], b[2 * u + 1], b[2 * u + 1], b[2 * u]};
-    const int vs[4] = {b[2 * v], b[2 * v], b[2 * v + 1], b[2 * v + 1]};
+    const int us[4] = {f.u0, f.u1, f.u1, f.u0};
+    const int vs[4] = {f.v0, f.v0, f.v1, f.v1};
     for (int i = 0; i < 4; ++i) {
-      c[i][a] = plane;
+      c[i][a] = f.plane;
       c[i][u] = us[i];
       c[i][v] = vs[i];
     }
-    const std::array<int, 3> n = {kFaceSteps[d][0], kFaceSteps[d][1], kFaceSteps[d][2]};
+    const std::array<int, 3> n = {kFaceSteps[f.d][0], kFaceSteps[f.d][1], kFaceSteps[f.d][2]};
     polygon(x, y, z, c, 4, {static_cast<float>(n[0]), static_cast<float>(n[1]), static_cast<float>(n[2])}, n);
+  }
+
+  // faces_[i, j), one plane's: the area they cover, on the grid of their
+  // edges, cut greedily into rectangles (along u, then as far along v as
+  // the run stays covered).
+  void merge(int x, int y, int z, size_t i, size_t j) {
+    us_.clear();
+    vs_.clear();
+    for (size_t k = i; k < j; ++k) {
+      us_.insert(us_.end(), {faces_[k].u0, faces_[k].u1});
+      vs_.insert(vs_.end(), {faces_[k].v0, faces_[k].v1});
+    }
+    for (auto* e : {&us_, &vs_}) {
+      std::sort(e->begin(), e->end());
+      e->erase(std::unique(e->begin(), e->end()), e->end());
+    }
+    const auto at = [](const std::vector<int>& e, int c) {
+      return static_cast<int>(std::lower_bound(e.begin(), e.end(), c) - e.begin());
+    };
+    const int nu = static_cast<int>(us_.size()) - 1, nv = static_cast<int>(vs_.size()) - 1;
+    cover_.assign(static_cast<size_t>(nu * nv), 0);
+    for (size_t k = i; k < j; ++k) {
+      const Face& f = faces_[k];
+      for (int b = at(vs_, f.v0); b < at(vs_, f.v1); ++b) {
+        for (int a = at(us_, f.u0); a < at(us_, f.u1); ++a) cover_[static_cast<size_t>(b * nu + a)] = 1;
+      }
+    }
+    const auto on = [&](int a, int b) { return cover_[static_cast<size_t>(b * nu + a)] == 1; };
+    for (int b = 0; b < nv; ++b) {
+      for (int a = 0; a < nu; ++a) {
+        if (!on(a, b)) continue;
+        int a1 = a + 1;
+        while (a1 < nu && on(a1, b)) ++a1;
+        int b1 = b + 1;
+        for (; b1 < nv; ++b1) {
+          bool row = true;
+          for (int k = a; k < a1 && row; ++k) row = on(k, b1);
+          if (!row) break;
+        }
+        for (int q = b; q < b1; ++q) {
+          for (int k = a; k < a1; ++k) cover_[static_cast<size_t>(q * nu + k)] = 2;
+        }
+        Face f = faces_[i];
+        f.u0 = us_[static_cast<size_t>(a)], f.u1 = us_[static_cast<size_t>(a1)];
+        f.v0 = vs_[static_cast<size_t>(b)], f.v1 = vs_[static_cast<size_t>(b1)];
+        face(x, y, z, f);
+      }
+    }
   }
 
   // A slope: its plane over its span, the uphill side, the two side
@@ -224,6 +305,9 @@ class Builder {
   TerrainMesh& out_;
   const TerrainArt* art_;
   MaterialId material_ = kNoMaterial;
+  std::vector<Face> faces_;  // block()'s, reused
+  std::vector<int> us_, vs_;
+  std::vector<uint8_t> cover_;
   std::unordered_map<MaterialId, std::unordered_map<int64_t, std::vector<Box36>>> same_;
   BoxesAt sameAt_ = [this](int x, int y, int z) -> const std::vector<Box36>& { return sameMaterialAt(x, y, z); };
   std::unordered_map<int64_t, std::vector<Box36>> hiding_;
@@ -276,7 +360,9 @@ FaceAO faceGridAO(const World& world, int x, int y, int z, const std::array<int,
       const auto fill = [&] {
         GridCells c;
         if (const Block* b = world.block(t[0], t[1], t[2])) {
-          for (const Part& p : b->view()) c |= partSolidCells(p);
+          for (const Part& p : b->view()) {
+            if (!isLeavesMaterial(p.material)) c |= partSolidCells(p);
+          }
         }
         return c;
       };
@@ -323,7 +409,10 @@ void meshChunk(const World& world, int cx, int cz, TerrainMesh& out, const Terra
   Builder b(world, out, art);
   const int s = world.blocks().shape().size;
   world.blocks().forEachBlockIn(cx * s, cx * s + s - 1, cz * s, cz * s + s - 1,
-                                [&](int x, int y, int z, const Block& block) { b.block(x, y, z, block); });
+                                [&](int x, int y, int z, const Block&) {
+                                  // Smoke left out; leaves are drawn by the leaves' pass (Builder::block skips them).
+                                  if (const Block* solid = world.block(x, y, z)) b.block(x, y, z, *solid);
+                                });
 }
 
 TerrainMesh meshWorld(const World& world, const TerrainArt* art) {

@@ -36,6 +36,9 @@
 #include <vector>
 
 #include <tracy/Tracy.hpp>
+#ifdef TRACY_ENABLE
+#include <tracy/client/TracyProfiler.hpp>
+#endif
 
 #include "engine/caps.h"
 #include "engine/console.h"
@@ -775,7 +778,14 @@ int run(const Args& args, const Store& store) {
         std::error_code ec;
         std::filesystem::create_directories(file.parent_path(), ec);
         const std::string tool = BXBE_TRACY_CAPTURE, path = file.string(), secs = std::to_string(seconds);
-        const char* argv[] = {tool.c_str(), "-o", path.c_str(), "-a", "127.0.0.1", "-s", secs.c_str(), "-f", nullptr};
+        // This process's own port: a second one running listens on the next, and 8086 would be the first's.
+#ifdef TRACY_ENABLE
+        const uint32_t bound = tracy::GetProfiler().GetPort();
+#else
+        const uint32_t bound = 0;
+#endif
+        const std::string port = std::to_string(bound ? bound : 8086);
+        const char* argv[] = {tool.c_str(), "-o", path.c_str(), "-a", "127.0.0.1", "-p", port.c_str(), "-s", secs.c_str(), "-f", nullptr};
         SDL_PropertiesID props = SDL_CreateProperties();
         SDL_SetPointerProperty(props, SDL_PROP_PROCESS_CREATE_ARGS_POINTER, argv);
         SDL_SetNumberProperty(props, SDL_PROP_PROCESS_CREATE_STDOUT_NUMBER, SDL_PROCESS_STDIO_NULL);

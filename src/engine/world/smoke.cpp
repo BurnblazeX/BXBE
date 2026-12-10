@@ -1,10 +1,12 @@
 #include "engine/world/smoke.h"
 
 #include <algorithm>
+#include <climits>
 #include <cmath>
 #include <format>
 #include <queue>
 
+#include "engine/world/grid.h"
 #include "engine/world/ground.h"
 #include "engine/world/materials.h"
 
@@ -184,7 +186,7 @@ SmokeCloud createSmokeCloud(const World& world, const Cell& tile, const CloudSpe
       const Vec3 p = cellCentre(c, i, j, k);
       if (isSolidAt(world, p.x, p.y, p.z)) {
         const Part* part = partAt(world, p.x, p.y, p.z);
-        w = part && isGlassMaterial(part->material) ? 3 : 1;
+        w = part && (isGlassMaterial(part->material) || isLeavesMaterial(part->material)) ? 3 : 1;  // seen through: its face drawn
       } else {
         const int64_t key = smokeKey(over[0] + i, over[1] + j, over[2] + k);
         const auto grid = [](double m) { return static_cast<int>(std::floor((m + kBlockMetres / 2) / kBoxMetres)); };
@@ -283,6 +285,65 @@ SmokeCloud createSmokeCloud(const World& world, const Cell& tile, const CloudSpe
   c.cubeAt_.assign(kN, -1);
   c.castEnd_ = std::min(c.volume, c.candidates);
   reshapeSmokeCloud(c, blocked, {}, std::nullopt, true);
+  return c;
+}
+
+SmokeCloud placedSmokeCloud(const World& world, const std::vector<std::array<int, 3>>& cells, const CloudSpell& spell) {
+  SmokeCloud c;
+  c.spell = &spell;
+  c.level = spell.level;
+  if (cells.empty()) return c;
+  std::array<int, 3> lo = cells[0];
+  for (const auto& b : cells) {
+    for (int a = 0; a < 3; ++a) lo[a] = std::min(lo[a], b[a]);
+  }
+  c.box = lo;
+  // The emitter: the box's middle cell (cube (0, 0, 0)), its centre's floor.
+  const std::array<int, 3> over{lo[0] - kSmokeBoxFrom, lo[1] - kSmokeBoxFrom, lo[2] - kSmokeBoxFrom};
+  c.centre = {boxCentre(over[0]), boxCentre(over[1]) - kBoxMetres / 2, boxCentre(over[2])};
+  c.tile = {blockOfBox(over[0]), blockOfBox(over[1]), blockOfBox(over[2])};
+  c.wall_.assign(kN, -1);
+  const auto wall = [&](int i, int j, int k) -> int {
+    if (!inBox(i, j, k)) return 1;
+    int8_t& w = c.wall_[boxAt(i, j, k)];
+    if (w < 0) {
+      const Vec3 p = cellCentre(c, i, j, k);
+      if (isSolidAt(world, p.x, p.y, p.z)) {
+        const Part* part = partAt(world, p.x, p.y, p.z);
+        w = part && (isGlassMaterial(part->material) || isLeavesMaterial(part->material)) ? 3 : 1;
+      } else {
+        w = world.solids.has(boxIndex(p.x), boxIndex(p.y), boxIndex(p.z)) ? 2 : 0;
+      }
+    }
+    return w;
+  };
+  c.g_.assign(kN, std::numeric_limits<float>::infinity());
+  for (const auto& b : cells) {
+    const int i = b[0] - over[0], j = b[1] - over[1], k = b[2] - over[2];
+    if (!inBox(i, j, k) || c.g_[boxAt(i, j, k)] == 0) continue;
+    c.g_[boxAt(i, j, k)] = 0;
+    c.order_.push_back({i, j, k, 0});
+  }
+  c.volume = c.candidates = c.castEnd_ = static_cast<int>(c.order_.size());
+  c.gMax = 0;
+  // Not 0: the shaders keep a cube open to air seen while the clock is under
+  // its share (1e9) times this (smoke.slang), which 0 would never be.
+  c.growSeconds = 1e-3;
+  c.idx_.resize(c.order_.size());
+  c.ord_.assign(kN, -1);
+  for (size_t n = 0; n < c.order_.size(); ++n) {
+    c.idx_[n] = boxAt(c.order_[n].i, c.order_[n].j, c.order_[n].k);
+    c.ord_[c.idx_[n]] = static_cast<int>(n);
+  }
+  for (int m : c.idx_) {
+    const auto [i, j, k] = boxCell(m);
+    for (const auto& f : kFaces) wall(i + f[0], j + f[1], k + f[2]);
+  }
+  c.mark_.assign(kN, 0);
+  c.next_.assign(kN, 0);
+  c.cells_.assign(kN, 0);
+  c.cubeAt_.assign(kN, -1);
+  reshapeSmokeCloud(c, nullptr, {}, std::nullopt, true);
   return c;
 }
 
@@ -471,18 +532,101 @@ std::string SmokeClouds::cast(const World& world, const Cell& tile, const CloudS
   slots_[k].compact = false;
   ++slots_[k].revision;
   ++revision_;
-  next_ = (next_ + 1) % kSlots;
+  next_ = (next_ + 1) % kCastSlots;
   return what;
 }
 
 void SmokeClouds::clear() {
-  for (Slot& s : slots_) {
+  for (int k = 0; k < kCastSlots; ++k) {
+    Slot& s = slots_[k];
     if (s.cloud) ++s.revision;
     s.cloud.reset();
     s.compact = false;
   }
   next_ = 0;
   ++revision_;
+}
+
+int SmokeClouds::placedSlots() const {
+  int n = 0;
+  for (int k = kCastSlots; k < kSlots; ++k) n += slots_[k].cloud ? 1 : 0;
+  return n;
+}
+
+int SmokeClouds::placeFrom(const World& world) {
+  if (&world == placedWorld_ && world.loads() == placedLoads_ && world.blocks().revision() == placedRevision_) {
+    return placedLeft_;
+  }
+  placedWorld_ = &world;
+  placedLoads_ = world.loads();
+  placedRevision_ = world.blocks().revision();
+  // Every Grid cell a smoke part fills, as BoxGrid cells; only the chunks whose palette has smoke walked.
+  std::vector<int64_t> cells;
+  const ChunkShape& shape = world.blocks().shape();
+  world.blocks().forEachChunk([&](int cx, int cz, std::span<const uint16_t> types, std::span<const Block> palette) {
+    std::vector<uint8_t> smoky(palette.size(), 0);
+    bool any = false;
+    for (size_t t = 1; t < palette.size(); ++t) {
+      for (const Part& p : palette[t].view()) smoky[t] |= isSmokeMaterial(p.material) ? 1 : 0;
+      any = any || smoky[t];
+    }
+    if (!any) return;
+    for (size_t i = 0; i < types.size(); ++i) {
+      if (!smoky[types[i]]) continue;
+      const int x = cx * shape.size + static_cast<int>(i % shape.size);
+      const int z = cz * shape.size + static_cast<int>(i / shape.size % shape.size);
+      const int y = static_cast<int>(i / (shape.size * shape.size)) + shape.yMin;
+      for (const Part& p : palette[types[i]].view()) {
+        if (!isSmokeMaterial(p.material)) continue;
+        const GridCells in = partSolidCells(p);
+        for (int b = 0; b < kGrid * kGrid * kGrid; ++b) {
+          if (!in.test(static_cast<size_t>(b))) continue;
+          const auto [gi, gj, gk] = atCell(b);
+          const auto at = [&](int tile, int g) { return boxIndex((tile - 0.5 + (g + 0.5) / kGrid) * kBlockMetres); };
+          cells.push_back(smokeKey(at(x, gi), at(y, gj), at(z, gk)));
+        }
+      }
+    }
+  });
+  std::sort(cells.begin(), cells.end());
+  cells.erase(std::unique(cells.begin(), cells.end()), cells.end());
+  // Made again on any change while there's placed smoke: the blocks round it are its walls.
+  if (cells.empty() && placed_.empty()) return 0;
+  placed_ = cells;
+  // Into boxes: from the least x left, the cells within a box of it along x,
+  // then of those the least y's box, then the least z's; again with the rest.
+  std::vector<std::array<int, 3>> rest;
+  for (const int64_t k : cells) rest.push_back(smokeKeyCell(k));
+  int k = kCastSlots;
+  while (!rest.empty() && k < kSlots) {
+    std::array<int, 3> lo{INT_MAX, INT_MAX, INT_MAX};
+    for (const auto& c : rest) lo[0] = std::min(lo[0], c[0]);
+    for (const auto& c : rest) {
+      if (c[0] < lo[0] + kSmokeBox) lo[1] = std::min(lo[1], c[1]);
+    }
+    for (const auto& c : rest) {
+      if (c[0] < lo[0] + kSmokeBox && c[1] >= lo[1] && c[1] < lo[1] + kSmokeBox) lo[2] = std::min(lo[2], c[2]);
+    }
+    std::vector<std::array<int, 3>> in, out;
+    for (const auto& c : rest) {
+      bool inside = true;
+      for (int a = 0; a < 3; ++a) inside = inside && c[a] >= lo[a] && c[a] < lo[a] + kSmokeBox;
+      (inside ? in : out).push_back(c);
+    }
+    Slot& s = slots_[k++];
+    s.cloud = placedSmokeCloud(world, in, kPlacedSmoke);
+    s.castAt = kSmokeCastBorn;
+    s.compact = true;
+    ++s.revision;
+    rest = std::move(out);
+  }
+  for (; k < kSlots; ++k) {
+    if (slots_[k].cloud) ++slots_[k].revision;
+    slots_[k].cloud.reset();
+  }
+  ++revision_;
+  placedLeft_ = static_cast<int>(rest.size());
+  return placedLeft_;
 }
 
 SmokeCells SmokeClouds::heldNow(const SmokeCells& bodies, double now) {
@@ -500,7 +644,8 @@ SmokeCells SmokeClouds::heldNow(const SmokeCells& bodies, double now) {
 }
 
 void SmokeClouds::reshapeEvery(double now, bool settle) {
-  for (int k = 0; k < kSlots; ++k) {
+  // The spells' clouds only: placed smoke is walked through and stays put.
+  for (int k = 0; k < kCastSlots; ++k) {
     Slot& s = slots_[k];
     if (s.cloud && reshapeSmokeCloud(*s.cloud, &blocked_, othersThan(k), now, settle)) {
       ++s.revision;

@@ -107,9 +107,11 @@ class TileBuilder {
 
   // Tile (local) from its boxes; whole: a part fills it. glass: its glass
   // cells; image: its glass's images' word (Field::glassSlot); albedo, its
-  // block's (Field::albedoSlot), its models' and its leaves' (ModelBox::albedo).
+  // block's (Field::albedoSlot), its models' and its leaves' (ModelBox::albedo);
+  // cells, its Grid cells' surfaces (Field::cellMap; 0, the block's for all).
   void build(int lx, int ly, int lz, std::span<const VoxBox> boxes, bool whole, std::span<const uint32_t> leaves,
-             std::span<const uint32_t> glass, uint32_t image, uint32_t albedo, uint32_t modelAlbedo, uint32_t leafAlbedo) {
+             std::span<const uint32_t> glass, uint32_t image, uint32_t albedo, uint32_t modelAlbedo, uint32_t leafAlbedo,
+             uint32_t cells) {
     const int n = L_.bricks, nb = L_.tileBricks(), b = L_.brick, W = L_.words;
     uint32_t* entry = &f_.tiles[static_cast<size_t>(f_.region.block(lx, ly, lz)) * L_.stride()];
     // What it had: its stored bricks, given back (reused if the new ones fit).
@@ -127,6 +129,7 @@ class TileBuilder {
     entry[L_.albedoAt()] = albedo;
     entry[L_.albedoAt() + 1] = modelAlbedo;
     entry[L_.albedoAt() + 2] = leafAlbedo;
+    entry[L_.cellsAt()] = cells;
     std::vector<uint32_t> keep;
     if (whole) {
       setBits(full, 0, nb);
@@ -225,8 +228,21 @@ void buildTile(TileBuilder& tb, const Field& f, const World& world, int x, int y
   bool anyGlass = false;
   const Block* block = world.block(x, y, z);
   uint32_t albedo = 0;  // the first opaque part's material's
+  std::array<uint16_t, 216> cellSlot{};  // each Grid cell's part's material's slot (kGrid at most 6)
+  bool mixed = false;  // parts of more than one material: the cells keep their own
+  uint32_t leaves[8] = {};
+  uint32_t leafAlbedo = 0;   // the first leaf cell's (its species' leaves')
   if (block) {
     for (const Part& p : block->view()) {
+      if (isLeavesMaterial(p.material)) {
+        // Leaves as a tree's: the Grid cells it fills (world/model.h BlockLeaves).
+        const GridCells cells = partSolidCells(p);
+        for (int c = 0; c < G * G * G; ++c) {
+          if (cells.test(static_cast<size_t>(c))) setBit(leaves, c);
+        }
+        if (!leafAlbedo) leafAlbedo = bxbe::leafAlbedo(kBlockLeafSpecies);
+        continue;
+      }
       if (isGlassMaterial(p.material) || isTranslucentMaterial(p.material)) {
         // Light passes, tinted: the Grid cells whose centres it holds.
         for (const Box36& b : partBoxes(p)) {
@@ -244,10 +260,25 @@ void buildTile(TileBuilder& tb, const Field& f, const World& world, int x, int y
         }
         continue;
       }
-      if (!albedo) albedo = tb.field().albedoSlot(p.material, art);
+      const uint32_t slot = tb.field().albedoSlot(p.material, art);
+      if (!albedo) albedo = slot;
+      mixed = mixed || slot != albedo;
       for (const Box36& b : partBoxes(p)) {
         if (b[0] <= 0 && b[2] <= 0 && b[4] <= 0 && b[1] >= kTile36 && b[3] >= kTile36 && b[5] >= kTile36) whole = true;
         boxes.push_back(partVoxels(b, F));
+        // The Grid cells it reaches into (a slope's steps too).
+        for (int k = 0; k < G; ++k) {
+          for (int j = 0; j < G; ++j) {
+            for (int i = 0; i < G; ++i) {
+              if (b[0] >= (i + 1) * c36 || b[1] <= i * c36 || b[2] >= (j + 1) * c36 || b[3] <= j * c36 ||
+                  b[4] >= (k + 1) * c36 || b[5] <= k * c36) {
+                continue;
+              }
+              uint16_t& c = cellSlot[static_cast<size_t>(cellAt(i, j, k))];
+              if (!c) c = static_cast<uint16_t>(std::min<uint32_t>(slot, 0xFFFF));
+            }
+          }
+        }
       }
     }
   }
@@ -260,9 +291,7 @@ void buildTile(TileBuilder& tb, const Field& f, const World& world, int x, int y
       }
     }
   }
-  uint32_t leaves[8] = {};
   uint32_t modelAlbedo = 0;  // the first solid cube's model's
-  uint32_t leafAlbedo = 0;   // the first leaf cell's (its species' leaves')
   if (cubes) {
     const int g = kModelUnits / kGrid;  // a Grid cell's texels
     for (const ModelBox* m : *cubes) {
@@ -285,8 +314,11 @@ void buildTile(TileBuilder& tb, const Field& f, const World& world, int x, int y
     }
   }
   const auto words = static_cast<size_t>(f.layout.leafWords);
+  // A tile of one material and no cubes: its block's slot for every cell; else a map (a reflection tells parts from cubes by it).
+  const uint32_t cells = mixed || modelAlbedo ? tb.field().cellMap(std::span<const uint16_t>(cellSlot.data(), static_cast<size_t>(G * G * G))) : 0;
   tb.build(x - f.region.lo[0], y - f.region.lo[1], z - f.region.lo[2], boxes, whole,
-           std::span<const uint32_t>(leaves, words), std::span<const uint32_t>(glass, words), image, albedo, modelAlbedo, leafAlbedo);
+           std::span<const uint32_t>(leaves, words), std::span<const uint32_t>(glass, words), image, albedo, modelAlbedo, leafAlbedo,
+           cells);
 }
 
 bool inside(const BoxRegion& r, int x, int y, int z) {
@@ -423,6 +455,7 @@ uint32_t Field::albedoSlot(MaterialId m, const TerrainArt* art) {
     const double c = v / 255.0;
     return c <= 0.04045 ? c / 12.92 : std::pow((c + 0.055) / 1.055, 2.4);
   };
+  const auto at = static_cast<uint32_t>(albedos.size());
   const int K = kTextureTexels;
   // The PBR art's (textures.h shaded) where it has it; a metal texel bounces
   // its F0 (its albedo is that), nothing diffusely (WebBXB lpv.js specularAlbedo).
@@ -449,7 +482,22 @@ uint32_t Field::albedoSlot(MaterialId m, const TerrainArt* art) {
     }
     albedos.push_back(w);
   }
-  return albedoSlots[m] = static_cast<uint32_t>(albedos.size() / 6);
+  // Its faces' art layers (a reflection reads the texel it hit, texelgi.slang reflectMain).
+  for (int face = 0; face < 6; face += 2) {
+    albedos.push_back(static_cast<uint32_t>(art->layerFor(m, face)) | (static_cast<uint32_t>(art->layerFor(m, face + 1)) << 16));
+  }
+  return albedoSlots[m] = at + 1;
+}
+
+uint32_t Field::cellMap(std::span<const uint16_t> cells) {
+  std::string key(reinterpret_cast<const char*>(cells.data()), cells.size() * sizeof(uint16_t));
+  if (const auto it = cellMaps.find(key); it != cellMaps.end()) return it->second;
+  const auto at = static_cast<uint32_t>(albedos.size());
+  for (size_t i = 0; i < cells.size(); i += 2) {
+    albedos.push_back(cells[i] | (i + 1 < cells.size() ? static_cast<uint32_t>(cells[i + 1]) << 16 : 0u));
+  }
+  cellMaps.emplace(std::move(key), at + 1);
+  return at + 1;
 }
 
 bool Field::glassy(int x, int y, int z) const {

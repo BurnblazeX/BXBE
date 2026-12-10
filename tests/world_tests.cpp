@@ -186,3 +186,32 @@ TEST_CASE("the world lists who holds which cell") {
   CHECK(held[0].second == 5u);
   CHECK(held[1].first == Cell{-4, 0, 9});
 }
+
+TEST_CASE("smoke parts are left out of what's solid, kept in what's saved") {
+  World w;
+  const MaterialId smoke = materialId(kSmokeMaterial), marble = materialId("marble");
+  CHECK(isSmokeMaterial(smoke));
+  CHECK(isLeavesMaterial(materialId(kLeavesMaterial)));
+  const Part low{smoke, Shape::Slab};
+  const Part high{marble, Shape::Slab, 0, Facing::None, static_cast<uint8_t>(cellAt(0, 2, 0))};
+  w.setBlock(0, 0, 0, makeBlock(std::vector<Part>{low, high}));
+  w.setBlock(1, 0, 0, Block(low));
+  REQUIRE(w.rawBlock(0, 0, 0));
+  CHECK(w.rawBlock(0, 0, 0)->count == 2);
+  REQUIRE(w.block(0, 0, 0));
+  CHECK(w.block(0, 0, 0)->count == 1);
+  CHECK(w.block(0, 0, 0)->first().material == marble);
+  CHECK(w.block(1, 0, 0) == nullptr);  // smoke alone: air to what's solid
+  CHECK(w.rawBlock(1, 0, 0) != nullptr);
+  // A copy of the chunks keeps the twins.
+  World copy;
+  REQUIRE(copy.blocks().copyChunks(w.blocks(), -1, 2, -1, 1));
+  CHECK(copy.block(1, 0, 0) == nullptr);
+  CHECK(copy.rawBlock(1, 0, 0) != nullptr);
+  // Saved and loaded whole.
+  World back;
+  back.load(w.save());
+  REQUIRE(back.rawBlock(0, 0, 0));
+  CHECK(*back.rawBlock(0, 0, 0) == *w.rawBlock(0, 0, 0));
+  CHECK(back.block(1, 0, 0) == nullptr);
+}

@@ -29,7 +29,6 @@ static const float kPbrMinAlpha = 0.03;
 static const float kPbrMaxSpec = 4.0 / kPbrPi;  // a highlight's BRDF x N.L: 4 x a white Lambert face's head on
 static const float kReflectRoughStart = 0.2;    // alpha: from here the ray gives way to the ambient ...
 static const float kReflectRoughEnd = 0.45;     // ... all of it here (no ray past it)
-static const float kReflectReach = 24.0;        // metres
 
 // LabPBR's metals 230-237 (render/pbr.h kLabMetals): F0 from their n, k.
 static const float3 kLabMetalF0[8] = {

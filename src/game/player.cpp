@@ -46,7 +46,7 @@ Player::Player(World& world, const GameArt& art, TickClock& ticks, Console& cons
   console.addCommand("char", "char", "the player: where it stands, its facing and animation",
                      [this](const CommandArgs&, CommandOutput& out) {
                        const SpriteSet& sprites = art_.sprites();
-                       if (!present) return out.fail(sprites.empty() ? "no sprites for a player" : "no zone loaded");
+                       if (!present) return out.fail(sprites.empty() && !art_.rig() ? "no sprites or rig for a player" : "no zone loaded");
                        const Walker& w = character.walker;
                        const char* doing = character.running ? "running" : character.moving ? "walking" : "standing";
                        out.print(std::format("{} at {:.2f} {:.2f} {:.2f} on cell {} {} {}, facing {}, {} ({:.2f} s), "
@@ -106,7 +106,7 @@ Player::Player(World& world, const GameArt& art, TickClock& ticks, Console& cons
 }
 
 void Player::spawn(const Cell& at) {
-  present = !art_.sprites().empty();
+  present = !art_.sprites().empty() || art_.rig();
   if (!present) return;
   spawnCharacter(world_, character, at, kId);
   // Where clicks can reach, flooded now behind the zone's load rather than on the first click.

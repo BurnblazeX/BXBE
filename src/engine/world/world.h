@@ -103,7 +103,11 @@ class World {
   // it. (blocks() changes cells without that, for loading and tools.)
   bool setBlock(int x, int y, int z, const Block& block) { return blocks_.set(x, y, z, block); }
   bool eraseBlock(int x, int y, int z);
-  const Block* block(int x, int y, int z) const { return blocks_.get(x, y, z); }
+  // The block there as what's solid sees it: its smoke parts left out
+  // (materials.h), nullptr for air or smoke alone. rawBlock: every part (the
+  // editor, saving, the placed smoke).
+  const Block* block(int x, int y, int z) const { return blocks_.getSolid(x, y, z); }
+  const Block* rawBlock(int x, int y, int z) const { return blocks_.get(x, y, z); }
 
   // --- Who stands where: a few entries, by cell ---
   EntityId occupant(int x, int y, int z) const;

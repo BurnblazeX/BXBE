@@ -9,10 +9,12 @@
 #include <cstring>
 #include <map>
 #include <set>
+#include <unordered_map>
 #include <vector>
 
 #include "engine/gpu.h"
 #include "engine/log.h"
+#include "engine/hitch.h"
 #include "engine/render/terrain.h"
 #include "engine/render/terrain_mesh.h"
 #include "engine/render/textures.h"
@@ -186,6 +188,7 @@ void TerrainPass::recordLiftUpload(VkCommandBuffer cmd) {
 }
 
 void TerrainPass::buildRevealed() {
+  HITCH_SCOPE("terrain: revealed faces");
   revealedFor_ = interior_.liftableRevision;
   // The old mesh may be in a frame in flight: freed a few frames on (no wait).
   for (auto [buffer, memory] : {std::pair{&revealedVertices_, &revealedVertexMemory_},
@@ -200,10 +203,13 @@ void TerrainPass::buildRevealed() {
   // they share with it, where that block buries them: what shows when it
   // lifts. The block's own texture; corners open (no AO); it shrinks with its
   // own block if that lifts too (a side wall, a pillar).
-  std::set<std::array<int, 3>> lifts(interior_.liftable->begin(), interior_.liftable->end());
-  std::map<std::array<int, 3>, std::vector<Box36>> opaque;
+  const std::vector<std::array<int, 3>>& lifts = *interior_.liftable;  // sorted, each once
+  std::unordered_map<int64_t, std::vector<Box36>> opaque;
+  opaque.reserve(lifts.size() * 8);
   const BoxesAt boxesAt = [&](int x, int y, int z) -> const std::vector<Box36>& {
-    auto [it, fresh] = opaque.try_emplace({x, y, z});
+    const int64_t key = (static_cast<int64_t>(x + (1 << 20)) << 42) | (static_cast<int64_t>(z + (1 << 20)) << 21) |
+                        static_cast<int64_t>(y + (1 << 20));
+    auto [it, fresh] = opaque.try_emplace(key);
     if (fresh) it->second = opaqueBoxes(world_->block(x, y, z));
     return it->second;
   };

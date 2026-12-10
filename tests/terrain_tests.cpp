@@ -124,6 +124,26 @@ TEST_CASE("a lone block is six outward faces; neighbours bury theirs") {
   CHECK(woundOutward(m));
 }
 
+TEST_CASE("packed parts' faces in one plane merge") {
+  // 27 cubes in a tile draw as the block does: six faces.
+  World w;
+  std::string rows = "[";
+  for (int i = 0; i < 27; ++i) rows += std::format("{}[\"marble\",\"cube\",null,null,{}]", i ? "," : "", i);
+  w.setBlock(0, 0, 0, blockOf((rows + "]").c_str()));
+  REQUIRE(w.rawBlock(0, 0, 0)->count == 27);
+  TerrainMesh m = meshAll(w);
+  CHECK(m.indices.size() == 36);
+  CHECK(woundOutward(m));
+  // An L of three cubes on the floor: its top is two rectangles, not three.
+  World l;
+  l.setBlock(0, 0, 0, blockOf(R"([["marble","cube",null,null,0],["marble","cube",null,null,1],["marble","cube",null,null,9]])"));
+  m = meshAll(l);
+  size_t tops = 0;
+  for (size_t i = 0; i < m.indices.size(); i += 3) tops += vertexNormal(m.vertices[m.indices[i]].packed)[1] > 0.5f;
+  CHECK(tops == 2 * 2);
+  CHECK(woundOutward(m));
+}
+
 TEST_CASE("a slope is drawn as its plane, leaning back from uphill") {
   for (const char* facing : {"N", "E", "S", "W"}) {
     CAPTURE(facing);
@@ -259,6 +279,55 @@ TEST_CASE("the camera orbits its pivot, and Q/E turn it a quarter") {
   CHECK(rig.pivot.x == doctest::Approx(focus.x));
 }
 
+TEST_CASE("the explore camera zooms along an arc to close behind the player, looking past them") {
+  CameraRig rig;
+  rig.pivot = {10, 1, 5};
+  rig.zoom = 1;
+  rig.settle();
+  CHECK(rig.fov == doctest::Approx(rig.close.fovDegrees));
+  CHECK(rig.pitch * 180 / std::numbers::pi == doctest::Approx(rig.close.pitchDegrees));
+  // It looks at a point ahead (north, heading 0) and above the player, from close.
+  const Vec3 aim = rig.aim();
+  CHECK(aim.z == doctest::Approx(rig.pivot.z - rig.close.ahead));
+  CHECK(aim.y == doctest::Approx(rig.pivot.y + rig.close.up));
+  CHECK(rig.eye().distanceTo(aim) == doctest::Approx(rig.close.distance));
+  // The player's feet low in the picture (clip y down), in it.
+  const auto c = rig.viewProjection(16.0 / 9).apply(rig.pivot.x, rig.pivot.y, rig.pivot.z);
+  CHECK(c[1] / c[3] > 0.4);
+  CHECK(c[1] / c[3] < 0.9);
+  // Half way: the distance between the two ends geometrically, the angles between.
+  rig.zoom = 0.5;
+  rig.settle();
+  CHECK(rig.distance == doctest::Approx(std::sqrt(kExploreFraming.distance * rig.close.distance)));
+  CHECK(rig.pitch < kExploreFraming.pitch);
+  CHECK(rig.pitch > rig.close.pitchDegrees * std::numbers::pi / 180);
+  // A pinch: the fingers' span doubling halves the distance; held at the ends.
+  rig.zoom = 0;
+  rig.pinch(2);
+  rig.settle();
+  CHECK(rig.distance == doctest::Approx(kExploreFraming.distance / 2));
+  rig.pinch(100);
+  CHECK(rig.zoom == 1);
+  rig.pinch(0.001);
+  CHECK(rig.zoom == 0);
+  // Zoomed in, it follows the player quicker: the lag the same share of the picture.
+  {
+    CameraRig wide = rig, near = rig;
+    wide.zoom = 0, near.zoom = 1;
+    wide.settle(), near.settle();
+    const Vec3 focus = rig.pivot + Vec3{1, 0, 0};
+    wide.update(1.0 / 60, {}, &focus);
+    near.update(1.0 / 60, {}, &focus);
+    CHECK(wide.pivot.x - rig.pivot.x == doctest::Approx(0.1));
+    CHECK(near.pivot.x - rig.pivot.x == doctest::Approx(1 - std::pow(0.9, kExploreFraming.distance / near.close.distance)));
+  }
+  // Battle ignores it.
+  rig.mode = CameraMode::Battle;
+  rig.settle();
+  CHECK(rig.distance == doctest::Approx(kBattleFraming.distance));
+  CHECK(rig.aim().distanceTo(rig.pivot) == doctest::Approx(0));
+}
+
 TEST_CASE("the sun rises in the east and is gone at night") {
   const Vec3 dawn = sunForHour(6), noon = sunForHour(12), dusk = sunForHour(18);
   CHECK(dawn.x == doctest::Approx(1));
@@ -274,7 +343,7 @@ TEST_CASE("the camera's ray through the picture's middle meets the pivot") {
   rig.turn(1);
   rig.settle();
   const Vec3 mid = rig.rayThrough(0, 0, 16.0 / 9);
-  const Vec3 to = (rig.pivot - rig.eye()).normalized();
+  const Vec3 to = (rig.aim() - rig.eye()).normalized();
   CHECK(mid.x == doctest::Approx(to.x));
   CHECK(mid.y == doctest::Approx(to.y));
   CHECK(mid.z == doctest::Approx(to.z));

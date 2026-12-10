@@ -127,3 +127,45 @@ TEST_CASE("a sprite displaces smoke by its turned silhouette") {
   CHECK(cells.contains(smokeKey(1, 3, 0)));       // the crown reaches a cell over
   CHECK_FALSE(cells.contains(smokeKey(2, 0, 2)));  // nothing far out at the feet
 }
+
+TEST_CASE("smoke placed as blocks is a cloud that stays") {
+  World w;
+  const MaterialId marble = materialId("marble"), smoke = materialId(kSmokeMaterial);
+  for (int x = -3; x <= 3; ++x) {
+    for (int z = -3; z <= 3; ++z) w.setBlock(x, 0, z, Block(Part{marble}));
+  }
+  w.setBlock(0, 1, 0, Block(Part{smoke, Shape::Slab}));
+  SmokeClouds clouds;
+  CHECK(clouds.placeFrom(w) == 0);
+  CHECK(clouds.placedCells() == 9);
+  CHECK(clouds.placedSlots() == 1);
+  const auto& slot = clouds.slots()[SmokeClouds::kCastSlots];
+  REQUIRE(slot.cloud);
+  CHECK(slot.cloud->cubes.size() == 9);
+  for (const SmokeCube& q : slot.cloud->cubes) {
+    CHECK(q.air);  // open above
+    CHECK(q.centre.y == doctest::Approx(1.0));
+  }
+  CHECK(clouds.at(0, 1, 0) == doctest::Approx(9.0 / 27));
+  // A body standing in it doesn't push it out: it's walked through, as it was placed.
+  {
+    const SmokeCells before = slot.cloud->cells();
+    const uint64_t revision = clouds.revision();
+    SmokeCells body(before.begin(), before.end());
+    for (double t = 0; t < 1; t += 0.05) clouds.update(body, t);
+    CHECK(slot.cloud->cells() == before);
+    CHECK(clouds.revision() == revision);
+    clouds.update({}, 2);
+  }
+  // Cleared with the spells, it stays; a spell cast beside it goes round it.
+  clouds.clear();
+  CHECK(clouds.placedSlots() == 1);
+  clouds.cast(w, Cell{2, 0, 2}, kCloudSpells[0], 1, 0);
+  REQUIRE(clouds.slots()[0].cloud);
+  for (const int64_t k : slot.cloud->cells()) CHECK_FALSE(clouds.slots()[0].cloud->cells().contains(k));
+  // Taken out of the blocks, it's gone.
+  w.eraseBlock(0, 1, 0);
+  clouds.placeFrom(w);
+  CHECK(clouds.placedSlots() == 0);
+  CHECK(clouds.placedCells() == 0);
+}

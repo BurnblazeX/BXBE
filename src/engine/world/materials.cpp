@@ -11,6 +11,7 @@ struct Material {
   std::string name;
   bool glass = false;
   bool nature = false;
+  bool leaves = false, smoke = false;
   bool seeThrough = false;    // from its art
   bool translucent = false;
 };
@@ -21,9 +22,11 @@ struct Table {
   std::unordered_map<std::string, MaterialId> byName;
 
   Table() {
-    // WebBXB's built-in list, in its order: append, never reorder.
+    // WebBXB's built-in list, in its order, then BXBE's: append, never reorder.
     for (const Material& m : {Material{"grass", false, true}, Material{"marble"}, Material{"ironPlate"},
-                              Material{"glass", true}, Material{"stainedGlass", true}, Material{"frostedGlass", true}}) {
+                              Material{"glass", true}, Material{"stainedGlass", true}, Material{"frostedGlass", true},
+                              Material{std::string(kLeavesMaterial), false, false, true},
+                              Material{std::string(kSmokeMaterial), false, false, false, true}}) {
       byName.emplace(m.name, static_cast<MaterialId>(list.size()));
       list.push_back(m);
     }
@@ -74,6 +77,16 @@ bool isGlassMaterial(MaterialId id) {
 bool isNatureMaterial(MaterialId id) {
   const Material* m = find(id);
   return m && m->nature;
+}
+
+bool isLeavesMaterial(MaterialId id) {
+  const Material* m = find(id);
+  return m && m->leaves;
+}
+
+bool isSmokeMaterial(MaterialId id) {
+  const Material* m = find(id);
+  return m && m->smoke;
 }
 
 void setMaterialSeeThrough(MaterialId id, bool seeThrough, bool translucent) {

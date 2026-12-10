@@ -9,13 +9,15 @@ namespace bxbe {
 
 // --- Parts on the Grid ---
 
-std::optional<Block> withPart(const Block* block, const Part& part, bool modelInTile) {
+std::optional<Block> withPart(const Block* block, const Part& part, const GridCells& modelCells) {
   if (!partFits(part)) return std::nullopt;
+  if ((partSolidCells(part) & modelCells).any()) return std::nullopt;
   if (!block || block->count == 0) return makeBlock(std::span<const Part>(&part, 1));
-  if (block->count >= kMaxParts - (modelInTile ? 1 : 0)) return std::nullopt;
+  if (block->count >= kMaxParts) return std::nullopt;
+  // Packed: any parts whose volumes don't meet (block.h partTakenCells).
   GridCells taken;
-  for (const Part& p : block->view()) taken |= partCells(p);
-  if ((taken & partCells(part)).any()) return std::nullopt;
+  for (const Part& p : block->view()) taken |= partTakenCells(p);
+  if ((taken & partTakenCells(part)).any()) return std::nullopt;
   std::vector<Part> parts(block->view().begin(), block->view().end());
   parts.push_back(part);
   return makeBlock(parts);
@@ -119,7 +121,7 @@ std::optional<WorldHit> raycastWorld(const World& world, const ModelPlacements* 
   double tEnter = 0;
   while (tEnter <= maxMetres) {
     if ((c[1] < kYMin && d[1] <= 0) || (c[1] > kYMax && d[1] >= 0)) break;
-    if (const Block* b = world.block(c[0], c[1], c[2])) {
+    if (const Block* b = world.rawBlock(c[0], c[1], c[2])) {  // smoke too: the editor removes it
       const double base[3] = {(c[0] - 0.5) * kBlockMetres, (c[1] - 0.5) * kBlockMetres, (c[2] - 0.5) * kBlockMetres};
       for (int i = 0; i < b->count; ++i) {
         for (const Box36& box : partBoxes(b->parts[i])) {
@@ -208,12 +210,27 @@ void ModelOccupancy::build(const ModelPlacements& placements) {
 
 bool ModelOccupancy::tileHas(int x, int y, int z) const { return tiles_.contains(key(x, y, z)); }
 
+GridCells ModelOccupancy::tileCells(int x, int y, int z) const {
+  GridCells out;
+  if (!tileHas(x, y, z)) return out;
+  for (int c = 0; c < kGrid * kGrid * kGrid; ++c) {
+    const auto [i, j, k] = atCell(c);
+    if (cells_.contains(key(x * kGrid + i, y * kGrid + j, z * kGrid + k))) out.set(static_cast<size_t>(c));
+  }
+  return out;
+}
+
 bool ModelOccupancy::fits(const World& world, const std::vector<ModelCube>& cubes, int except) const {
   for (const auto& g : cellsOf(cubes)) {
     const auto it = cells_.find(key(g[0], g[1], g[2]));
     if (it != cells_.end() && it->second != except) return false;
-    const Block* b = world.block(tileOf(g[0]), tileOf(g[1]), tileOf(g[2]));
-    if (b && b->count >= kMaxParts) return false;
+    const int t[3] = {tileOf(g[0]), tileOf(g[1]), tileOf(g[2])};
+    if (const Block* b = world.rawBlock(t[0], t[1], t[2])) {
+      const int at = cellAt(g[0] - t[0] * kGrid, g[1] - t[1] * kGrid, g[2] - t[2] * kGrid);
+      for (const Part& p : b->view()) {
+        if (partSolidCells(p).test(static_cast<size_t>(at))) return false;
+      }
+    }
   }
   return true;
 }
@@ -234,7 +251,7 @@ void EditHistory::apply(World& world, const Cell& at, const std::optional<Block>
 }
 
 bool EditHistory::set(World& world, int x, int y, int z, const std::optional<Block>& block) {
-  const Block* now = world.block(x, y, z);
+  const Block* now = world.rawBlock(x, y, z);
   const std::optional<Block> before = now ? std::optional<Block>(*now) : std::nullopt;
   if (before == block) return false;
   if (open_) {

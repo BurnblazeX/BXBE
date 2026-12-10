@@ -1,5 +1,6 @@
 #include "engine/hitch.h"
 #include "engine/framegraph.h"
+#include "engine/gpu_zone.h"
 
 #include <SDL3/SDL.h>
 #include <tracy/TracyVulkan.hpp>
@@ -11,6 +12,12 @@
 #include "engine/module.h"
 
 namespace bxbe {
+
+namespace {
+tracy::VkCtx* g_gpuTracy = nullptr;  // the graph's, for GPU_ZONE inside its passes
+}
+
+tracy::VkCtx* gpuTracy() { return g_gpuTracy; }
 namespace {
 
 struct AccessInfo {
@@ -90,6 +97,7 @@ bool FrameGraph::createGpu(Gpu& gpu, uint32_t framesInFlight) {
       tracy_ = TracyVkContext(gpu.physical, gpu.device, gpu.queue, cmd);
       const char name[] = "BXBE";
       TracyVkContextName(tracy_, name, sizeof(name) - 1);
+      g_gpuTracy = tracy_;
     }
     vkDestroyCommandPool(gpu.device, pool, nullptr);
   }
@@ -150,6 +158,7 @@ void FrameGraph::freeImages() {
 void FrameGraph::destroyGpu() {
   if (!gpu_) return;
   if (tracy_) TracyVkDestroy(tracy_);
+  if (g_gpuTracy == tracy_) g_gpuTracy = nullptr;
   tracy_ = nullptr;
   for (FrameQueries& q : queries_) {
     if (q.pool) vkDestroyQueryPool(gpu_->device, q.pool, nullptr);

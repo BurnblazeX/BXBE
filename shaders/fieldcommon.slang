@@ -35,13 +35,14 @@ static const int kFieldBand = 15;  // render/field.h
 // u32s of a tile's entry (render/field.h FieldLayout::stride).
 int fieldStride() {
   const int G = kGridCells;
-  return 6 + 3 * kFieldWords + 2 * ((G * G * G + 31) / 32);
+  return 7 + 3 * kFieldWords + 2 * ((G * G * G + 31) / 32);
 }
 
 // The albedo GI's surface cache lights a face of local voxel v's tile with
 // (render/field.h): its block's material's mean on that face (header word
-// 14: where the albedo pool starts in fieldBricks), else its models' texture's
-// mean, else a mid grey. face: +x -x +y -y +z -z.
+// 14: where the surface pool starts in fieldBricks; a material's record,
+// kFieldSurfaceWords, at its slot - 1), else its models' texture's mean, else
+// a mid grey. face: +x -x +y -y +z -z.
 float3 fieldAlbedo(int3 v, uint face) {
   const int3 tiles = int3(int(fieldTiles[4]), int(fieldTiles[5]), int(fieldTiles[6]));
   const int3 tile = clamp(v / kFieldVoxels, int3(0, 0, 0), tiles - 1);
@@ -49,10 +50,39 @@ float3 fieldAlbedo(int3 v, uint face) {
   const uint e = kFieldHeader + uint(((tile.z * tiles.y + tile.y) * tiles.x + tile.x) * fieldStride()) +
                  uint(3 + 3 * kFieldWords + 2 * ((G * G * G + 31) / 32));
   const uint slot = fieldTiles[e];
-  uint w = slot != 0u ? fieldBricks[fieldTiles[14] + (slot - 1u) * 6u + face] : fieldTiles[e + 1u];
+  uint w = slot != 0u ? fieldBricks[fieldTiles[14] + (slot - 1u) + face] : fieldTiles[e + 1u];
   if (w == 0u) w = fieldTiles[e + 1u];
   if (w == 0u) return float3(0.35, 0.35, 0.35);
   return float3(float(w & 255u), float((w >> 8) & 255u), float((w >> 16) & 255u)) / 255.0;
+}
+
+static const uint kFieldSurfaceWords = 9;  // render/field.h kSurfaceWords
+
+// What's at local voxel v (render/field.h's cells word): the slot of its Grid
+// cell's part's material (its record's word + 1 in the surface pool), 0 for
+// none there; models: whether the tile has model cubes (a cell with no part
+// is then one of theirs).
+uint fieldSurfaceAt(int3 v, out bool models) {
+  models = false;
+  const int3 tiles = int3(int(fieldTiles[4]), int(fieldTiles[5]), int(fieldTiles[6]));
+  if (any(v < 0) || any(v >= tiles * kFieldVoxels)) return 0u;
+  const int3 tile = v / kFieldVoxels;
+  const int G = kGridCells, gs = kFieldVoxels / kGridCells;
+  const uint e = kFieldHeader + uint(((tile.z * tiles.y + tile.y) * tiles.x + tile.x) * fieldStride()) +
+                 uint(3 + 3 * kFieldWords + 2 * ((G * G * G + 31) / 32));
+  models = fieldTiles[e + 1u] != 0u;
+  const uint map = fieldTiles[e + 3u];
+  if (map == 0u) return fieldTiles[e];
+  // Per component: a vector of spec constants would be an invalid OpConstantComposite.
+  const int3 g3 = max((v - tile * kFieldVoxels) / gs, int3(0, 0, 0));
+  const int3 gc = int3(min(g3.x, G - 1), min(g3.y, G - 1), min(g3.z, G - 1));
+  const uint c = uint(gc.x + G * (gc.y + G * gc.z));
+  return (fieldBricks[fieldTiles[14] + map - 1u + (c >> 1)] >> ((c & 1u) * 16u)) & 0xFFFFu;
+}
+
+// A material's art layer on face f (+x -x +y -y +z -z), from its record (fieldSurfaceAt's slot).
+uint fieldSurfaceLayer(uint slot, uint f) {
+  return (fieldBricks[fieldTiles[14] + slot - 1u + 6u + (f >> 1)] >> ((f & 1u) * 16u)) & 0xFFFFu;
 }
 
 // The leaves' albedo in local voxel v's tile (its species' mean: world/model.cpp

@@ -311,7 +311,7 @@ float4 shade(VertexOut in) {
   // GI's bounce for a texel the cache has no slot for (misc.w its gain, 0 with no GI): the entries round it, read.
   float3 gE;
   float gAO;
-  if (kFieldSun && !gDeferSun && params.misc.w > 0.0 && giBounceAt(texelCentre(in.world, n), n, gE, gAO)) {
+  if (kFieldSun && !gDeferSun && params.misc.w > 0.0 && giBounceAt(texelCentre(in.world, n), n, pb.n, gE, gAO)) {
     ambient += gE * (ao * pb.ao * kAmbientDiffuse * params.misc.w);
   }
   // PBR's specular: the reflection's ambient part (the uncached draw's all; the texel cache's blend has its own) and the highlights.
@@ -319,7 +319,7 @@ float4 shade(VertexOut in) {
   if (pb.on && !gDeferSun) {
     const float3 r = pbrReflect(pb, n);
     float3 env = skyIrradiance(r) * lerp(params.light.y, 1.0, lit.sky);
-    if (kFieldSun && params.misc.w > 0.0 && giBounceAt(texelCentre(in.world, n), n, gE, gAO)) env += gE * params.misc.w;
+    if (kFieldSun && params.misc.w > 0.0 && giBounceAt(texelCentre(in.world, n), n, n, gE, gAO)) env += gE * params.misc.w;
     spec = pb.F * env * (ao / kPi);
   }
   float3 sun = skyLight(params.sun.w) * lit.sun * max(dot(n, params.sun.xyz), 0.0);

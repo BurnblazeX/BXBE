@@ -45,6 +45,9 @@ class ChunkWorld {
   // The block at a cell, or nullptr for air (or a y outside the world).
   const Block* get(int x, int y, int z) const;
   bool has(int x, int y, int z) const { return get(x, y, z) != nullptr; }
+  // The block with its smoke parts left out (materials.h), nullptr when
+  // that leaves none: what's solid, drawn as blocks and walked on.
+  const Block* getSolid(int x, int y, int z) const;
   // false, and nothing set, for a y outside yMin..yMax.
   bool set(int x, int y, int z, const Block& block);
   // true if there was a block.
@@ -106,6 +109,7 @@ class ChunkWorld {
   std::vector<std::unique_ptr<Chunk>> chunks_;  // in the order they were made
   std::unordered_map<int64_t, Chunk*> byKey_;
   std::vector<Block> palette_;  // [0] unused: type 0 is empty
+  std::vector<uint16_t> solid_;  // each type's twin with no smoke parts (0 none left)
   std::unordered_map<Block, uint16_t, BlockHash> types_;
   size_t count_ = 0;
   uint64_t revision_ = 0;

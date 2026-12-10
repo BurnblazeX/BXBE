@@ -159,12 +159,12 @@ float4 shadeModel(VertexOut in) {
   // GI's bounce for a texel the cache has no slot for (misc.w its gain, 0 with no GI; terrain.slang has the same).
   float3 gE;
   float gAO;
-  if (kFieldSun && !gDeferSun && params.misc.w > 0.0 && giBounceAt(at, n, gE, gAO)) ambient += gE * (pb.ao * kAmbientDiffuse * params.misc.w);
+  if (kFieldSun && !gDeferSun && params.misc.w > 0.0 && giBounceAt(at, n, pb.n, gE, gAO)) ambient += gE * (pb.ao * kAmbientDiffuse * params.misc.w);
   // PBR's specular (terrain.slang has the same): the reflection's ambient part, uncached; the highlights.
   float3 spec = float3(0.0, 0.0, 0.0);
   if (pb.on && !gDeferSun) {
     float3 env = skyIrradiance(pbrReflect(pb, n)) * lerp(params.light.y, 1.0, lit.sky);
-    if (params.misc.w > 0.0 && giBounceAt(at, n, gE, gAO)) env += gE * params.misc.w;
+    if (params.misc.w > 0.0 && giBounceAt(at, n, n, gE, gAO)) env += gE * params.misc.w;
     spec = pb.F * env / kPi;
   }
   float3 sun = skyLight(params.sun.w) * lit.sun * max(dot(n, params.sun.xyz), 0.0);

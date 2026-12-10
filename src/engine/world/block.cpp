@@ -23,6 +23,8 @@ const std::array<ShapeDef, kShapeCount>& shapeDefs() {
       {"pane", {"pane"}, true, true, true},
       {"slope", {"low", "medium", "high"}, true, false, false},
       {"steps", {"three", "two", "flipped"}, true, false, false},
+      {"cube", {"cube"}, false, false, true},
+      {"segment", {"flat", "upright"}, true, true, true},
   }};
   return defs;
 }
@@ -44,6 +46,8 @@ std::vector<Box36> baseBoxes(Shape shape, int state) {
     case Shape::Full: return {box(0, T, 0, T, 0, T)};
     case Shape::Slab: return {box(0, T, 0, G, 0, T)};
     case Shape::Pane: return {box(0, G, 0, T, 0, T)};
+    case Shape::Cube: return {box(0, G, 0, G, 0, G)};
+    case Shape::Segment: return {state == kSegmentUpright ? box(0, G, 0, T, 0, G) : box(0, T, 0, G, 0, G)};
     case Shape::Slope: {
       // Twelve steps a texel (3/36) wide; step k's top is the plane's height
       // at its downhill edge, so the first, of no height, is left out.
@@ -133,6 +137,7 @@ size_t BlockHash::operator()(const Block& b) const {
 
 std::string_view shapeName(Shape s) { return def(s).name; }
 std::optional<Shape> parseShape(std::string_view name) {
+  if (name == "line") return Shape::Segment;  // its name until 2026-12-08 (zones saved then)
   for (int s = 0; s < kShapeCount; ++s) {
     if (shapeDefs()[s].name == name) return static_cast<Shape>(s);
   }
@@ -168,6 +173,10 @@ std::optional<Facing> parseFacing(std::string_view name) {
 }
 
 bool hasFacing(Shape s) { return def(s).turns; }
+bool partTurns(const Part& p) {
+  const Shape s = partShape(p);
+  return hasFacing(s) && !(s == Shape::Segment && partState(p) == kSegmentUpright);
+}
 
 Shape partShape(const Part& p) {
   return isGlassMaterial(p.material) && !def(p.shape).glass ? Shape::Full : p.shape;
@@ -181,7 +190,7 @@ bool isSlope(const Part& p) { return partShape(p) == Shape::Slope; }
 
 std::span<const Box36> partBoxes(const Part& p) {
   const Shape shape = partShape(p);
-  Facing facing = hasFacing(shape) ? partFacing(p) : Facing::E;
+  Facing facing = partTurns(p) ? partFacing(p) : Facing::E;
   if (def(shape).axis) facing = facing == Facing::W ? Facing::E : facing == Facing::N ? Facing::S : facing;
   const int at = p.at < kGrid * kGrid * kGrid ? p.at : 0;
   return boxTable().boxes[static_cast<int>(shape)][partState(p)][static_cast<int>(facing) - 1][at];
@@ -272,6 +281,26 @@ GridCells partCells(const Part& p) {
   return cells;
 }
 
+GridCells partTakenCells(const Part& p) {
+  // Every cell a box's inside reaches: exact, since a slope's boxes are its
+  // texel steps (a cell over its low side is free).
+  const int g = gridCell36();
+  GridCells cells;
+  for (const Box36& b : partBoxes(p)) {
+    int lo[3], hi[3];
+    for (int a = 0; a < 3; ++a) {
+      lo[a] = std::max(0, b[2 * a] / g);
+      hi[a] = std::min(kGrid, (b[2 * a + 1] + g - 1) / g);
+    }
+    for (int z = lo[2]; z < hi[2]; ++z) {
+      for (int y = lo[1]; y < hi[1]; ++y) {
+        for (int x = lo[0]; x < hi[0]; ++x) cells.set(static_cast<size_t>(cellAt(x, y, z)));
+      }
+    }
+  }
+  return cells;
+}
+
 GridCells partSolidCells(const Part& p) {
   const int g = gridCell36();
   GridCells cells;
@@ -319,13 +348,13 @@ namespace {
 // WebBXB's cleanPart: the default shape and state left off, a facing only
 // on a shape that turns, a pane's facing its axis.
 Part canonical(Part p) {
-  if (!hasFacing(p.shape)) {
+  if (p.state >= stateCount(p.shape)) p.state = 0;
+  if (!hasFacing(p.shape) || (p.shape == Shape::Segment && p.state == kSegmentUpright)) {
     p.facing = Facing::None;
   } else if (def(p.shape).axis) {
     if (p.facing == Facing::W) p.facing = Facing::E;
     if (p.facing == Facing::N) p.facing = Facing::S;
   }
-  if (p.state >= stateCount(p.shape)) p.state = 0;
   return p;
 }
 

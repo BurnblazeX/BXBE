@@ -8,6 +8,7 @@
 #include "engine/renderer.h"
 #include "engine/world/ground.h"
 #include "engine/world/lights.h"
+#include "engine/world/rig.h"
 #include "engine/world/trees.h"
 
 namespace bxbe {
@@ -37,6 +38,41 @@ ModelSet::ModelSet(const std::filesystem::path& assetsDir, World& world, Lights&
         for (const auto& n : placements_.missing) missing += (missing.empty() ? "" : ", ") + n;
         out.print(std::format("{} placed ({} faces drawn){}", placements_.placed.size(), renderer.modelFaces(),
                               missing.empty() ? "" : "; not drawn yet: " + missing));
+      });
+  console.addCommand(
+      "rig", "rig <file>", "reads a jointed .bbmodel (a character: assets/objects/<file>.bbmodel or a path) and prints its "
+      "bones, pivots, cubes, points, animations and warnings",
+      [this](const CommandArgs& a, CommandOutput& out) {
+        if (a.size() != 2) return out.fail("usage: rig <file>");
+        std::filesystem::path file = std::filesystem::path(std::u8string(a[1].begin(), a[1].end()));
+        if (!file.has_extension()) file += ".bbmodel";
+        if (file.is_relative() && !std::filesystem::exists(file)) file = objectsDir_ / file;
+        std::string error;
+        const std::optional<Rig> rig = loadRig(file, a[1], &error);
+        if (!rig) return out.fail(std::format("{}: {}", a[1], error));
+        out.print(std::format("{}: {} bones, {} cubes, {} points, {} animations, {} x {} texture at {} pixels a unit",
+                              a[1], rig->bones.size(), rig->cubes.size(), rig->points.size(), rig->animations.size(),
+                              rig->width, rig->height, rig->pixelsPerUnit));
+        for (size_t i = 0; i < rig->bones.size(); ++i) {
+          const RigBone& b = rig->bones[i];
+          int depth = 0, cubes = 0;
+          for (int p = b.parent; p >= 0; p = rig->bones[p].parent) ++depth;
+          for (const RigCube& c : rig->cubes) cubes += c.bone == static_cast<int>(i);
+          out.print(std::format("{:{}}{}: pivot {} {} {}, rest {} {} {}, {} cubes", "", 2 + depth * 2, b.name, b.pivot.x,
+                                b.pivot.y, b.pivot.z, b.rotation.x, b.rotation.y, b.rotation.z, cubes));
+        }
+        for (const RigPoint& p : rig->points) {
+          out.print(std::format("  point {} on {}: {} {} {}", p.name, p.bone >= 0 ? rig->bones[p.bone].name : "the model",
+                                p.at.x, p.at.y, p.at.z));
+        }
+        for (const RigAnimation& an : rig->animations) {
+          size_t keys = 0;
+          for (const RigTrack& t : an.tracks) keys += t.keys[0].size() + t.keys[1].size() + t.keys[2].size();
+          out.print(std::format("  animation {}: {:.2f} s, {}, {} bones keyed, {} keys", an.name, an.length,
+                                an.loop == RigLoop::Loop ? "loop" : an.loop == RigLoop::Hold ? "hold" : "once",
+                                an.tracks.size(), keys));
+        }
+        for (const auto& w : rig->warnings) out.print("  " + w);
       });
   console.addCommand(
       "model", "model place <name> <x> <z> [yaw] | model at <px> <py> <name> [yaw] | model remove <x> <y> <z>",

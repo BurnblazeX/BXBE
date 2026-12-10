@@ -20,18 +20,22 @@
 // until there's one; a zone that loads puts its pivot on the zone's start.
 #include <SDL3/SDL.h>
 
+#include <array>
 #include <cstdint>
 #include <filesystem>
+#include <fstream>
 #include <functional>
 #include <optional>
 #include <string>
 #include <utility>
+#include <vector>
 
 #include "engine/render/camera.h"
 #include "engine/render/skylight.h"
 #include "engine/sim/clock.h"
 #include "engine/world/world.h"
 #include "game/art.h"
+#include "game/body.h"
 #include "engine/common.h"
 #include "engine/tools/editor.h"
 #include "engine/host.h"
@@ -87,6 +91,20 @@ class Game {
   CameraRig rig_;
   uint64_t rigLoads_ = 0;
   bool touchPointer_ = false;  // the pointer's last move was a finger's
+  // `bodytrace`: each drawn frame's joints (world metres) to a CSV, for so many frames.
+  std::ofstream bodyTrace_;
+  int bodyTraceFrames_ = 0;
+  double lastDt_ = 0;
+  void traceBody(const RigDraw& d);
+  // Pinch zoom: the fingers down (window pixels), off the touch buttons and panel.
+  struct Finger {
+    SDL_FingerID id;
+    float x, y;
+  };
+  std::vector<Finger> fingers_;
+  double pinchSpan_ = 0;   // the first two fingers' distance at the last move, 0 with fewer
+  bool pinching_ = false;  // two fingers went down: no taps until all are up
+  void fingerEvent(const SDL_Event& e);
   std::string exitSpawn_ = "start";  // where the next zone's player stands (an exit's spawn)
   const Exit* exitHere() const;
   void use();
@@ -114,12 +132,16 @@ class Game {
   Cvar& skyOcclusion_;
   Cvar& skyView_;
   Cvar& touchButtons_;
+  // The explore camera's close end (CameraClose, in its order) and the wheel's step.
+  std::array<Cvar*, 5> camClose_{};
+  Cvar* zoomStep_ = nullptr;
   TilePicker pick_;
   GameArt art_;
   InteriorLift lift_;
   Torches torches_;
   SmokeSpells smoke_;
   Player player_;
+  Body body_;  // the player's rig, posed (game/body.h)
   ModelSet models_;
   Interactions interactions_;
   Editor editor_;

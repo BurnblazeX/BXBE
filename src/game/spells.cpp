@@ -4,6 +4,7 @@
 #include <format>
 
 #include "engine/console.h"
+#include "engine/log.h"
 #include "engine/renderer.h"
 #include "engine/sim/clock.h"
 #include "engine/world/ground.h"
@@ -24,8 +25,11 @@ SmokeSpells::SmokeSpells(World& world, Renderer& renderer, Console& console, con
       [this, &pick](const CommandArgs& a, CommandOutput& out) {
         if (a.size() == 1) {
           out.print(std::format("F casts {} at level {}", spell_->name, std::max(level_, spell_->level)));
+          if (clouds_.placedCells()) {
+            out.print(std::format("  placed smoke: {} cells in {} boxes", clouds_.placedCells(), clouds_.placedSlots()));
+          }
           for (const auto& s : clouds_.slots()) {
-            if (!s.cloud) continue;
+            if (!s.cloud || s.cloud->spell == &kPlacedSmoke) continue;
             const SmokeCloud& c = *s.cloud;
             out.print(std::format("  {} (level {}) on block {} {} {}: {} cubes, cast at {:.2f} s", c.spell->name, c.level,
                                   c.tile.x, c.tile.y, c.tile.z, c.cubes.size(), s.castAt));
@@ -97,6 +101,11 @@ void SmokeSpells::tapCast(double seconds) {
 }
 
 void SmokeSpells::update(const SmokeCells& bodies) {
+  if (const int left = clouds_.placeFrom(world_); left != placedLeft_) {
+    placedLeft_ = left;
+    if (left) log::warn("smoke: {} placed smoke cells past the {} boxes it may take (each {} cells a side)", left,
+                        SmokeClouds::kSlots - SmokeClouds::kCastSlots, kSmokeBox);
+  }
   clouds_.update(bodies, now());
   renderer_.setSmoke(&clouds_, now());
 }

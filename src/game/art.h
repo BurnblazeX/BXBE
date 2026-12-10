@@ -7,13 +7,17 @@
 // (render/sprites.h). Each load hands the renderer the new art. The player's
 // idle frame facing the camera is also its body in smoke (world/smoke.h),
 // turned about its upright axis. `textures [reload]` lists or reloads them.
+// The player's rig (world/rig.h), drawn in the sprite's place: the
+// player_rig setting's .bbmodel under assets/objects ("" for the sprite).
 #include <cstdint>
 #include <filesystem>
+#include <optional>
 #include <string>
 
 #include "engine/render/sprites.h"
 #include "engine/render/textures.h"
 #include "engine/world/character.h"
+#include "engine/world/rig.h"
 #include "engine/world/smoke.h"
 
 namespace bxbe {
@@ -31,15 +35,18 @@ class GameArt {
 
   void loadTerrain();
   void loadSprites();
+  void loadRig();
   // Whether the files changed since they were loaded (asset_watch).
   bool terrainChanged() const;
   bool spritesChanged() const;
+  bool rigChanged() const;  // the setting names another, or (asset_watch) its file changed
   bool watching() const;  // asset_watch
 
   const TerrainArt& terrain() const { return terrain_; }
   uint64_t terrainGeneration() const { return terrainGeneration_; }  // changes with every load
   const SpriteSet& sprites() const { return sprites_; }
   const SpriteProfile& profile() const { return profile_; }
+  const Rig* rig() const { return rig_ ? &*rig_ : nullptr; }
   // The character's animation: animName's, else walk, else the first there is.
   const SpriteAnim* anim(const Character& c) const;
   // An animation's rate: animations.json's, else the built-in's, else sprite_fps.
@@ -49,14 +56,18 @@ class GameArt {
   std::filesystem::path playerDir() const;
 
   Renderer& renderer_;
-  std::filesystem::path terrainDir_, charactersDir_;
+  std::filesystem::path terrainDir_, charactersDir_, objectsDir_;
   TerrainArt terrain_;
   SpriteSet sprites_;
   SpriteProfile profile_;
-  uint64_t terrainGeneration_ = 0, spriteGeneration_ = 0;
+  uint64_t terrainGeneration_ = 0, spriteGeneration_ = 0, rigGeneration_ = 0;
   std::string terrainStamp_, spriteStamp_;
+  std::optional<Rig> rig_;
+  std::string rigName_, rigStamp_;  // what's loaded: the setting's name, its file's stamp
+  std::string rigFileStamp() const;
   Cvar& assetWatch_;
   Cvar& spriteFps_;
+  Cvar& playerRig_;
 };
 
 }  // namespace bxbe

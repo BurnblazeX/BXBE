@@ -5,6 +5,7 @@
 #include <format>
 
 #include "engine/gpu.h"
+#include "engine/gpu_zone.h"
 #include "engine/log.h"
 #include "engine/pipecache.h"
 #include "engine/render/scale_spec.h"
@@ -35,7 +36,7 @@ struct SunPush {
   uint32_t boxes[kSunEditBoxes][2];  // the edits' tiles, packed (texelsun.slang editBox)
 };
 static_assert(sizeof(SunPush) <= 128);
-constexpr VkDeviceSize kGiWords = 13;  // a surface cache slot's (gicommon.slang)
+constexpr VkDeviceSize kGiWords = 14;  // a surface cache slot's (gicommon.slang)
 constexpr VkDeviceSize kGiCards = 8;   // the sprites' cards' light after the slots, two words each (gicommon.slang)
 // 4 key words (check, claim, seen, the sun's rays), 4 data words, 4 of the
 // lights' shadows (fieldlamp.slang), 4 of the sky (texelsun.slang skyMain),
@@ -45,7 +46,7 @@ constexpr VkDeviceSize kGiCards = 8;   // the sprites' cards' light after the sl
 // shadows (lanes 4-7: 32 bits a lane, its colour through glass), 4 of PBR's
 // surface (pbr.slang) (texelcache.slang)
 constexpr VkDeviceSize kSlotBytes = 128;
-constexpr uint32_t kKeepFrames = 30;     // a slot unseen this long is emptied (its rays forgotten)
+constexpr uint32_t kKeepFrames = 600;    // a slot unseen this long is emptied (its rays forgotten); 30 until 2026-12-08
 // A sun this far from last frame's is a jump (a time set, a zone): every texel's rays fired again.
 const double kSunJumpCos = std::cos(3.0 * 3.14159265358979 / 180);
 // The sun store's epoch moves on when the sun turns this far (radians; the sun map's redraw too).
@@ -163,8 +164,9 @@ bool TerrainPass::createCachePass() {
   // sky's (19, terrain_sky.cpp) for the sky's share; the lamp kernel's
   // lights (24), cards (25) and the sheets' distances (26: writeLampSet);
   // GI's surface cache (27, gicommon.slang); the sheets (28: GI's rays that hit a card, writeLampSet);
-  // the leaf quads (13: GI's leaf asks, writeLeaves); the sky's view (20: PBR's reflections that get out, texelgi.slang reflectMain).
-  VkDescriptorSetLayoutBinding sb[14] = {};
+  // the leaf quads (13: GI's leaf asks, writeLeaves); the sky's view (20: PBR's reflections that get out, texelgi.slang reflectMain);
+  // what a reflection hits (writeReflectSet): the model faces (29) and their index (30), the art (31), its maps (32), the model atlas (33), its maps (34).
+  VkDescriptorSetLayoutBinding sb[20] = {};
   for (uint32_t i = 0; i < 6; ++i) {
     sb[i] = {i < 4 ? i : 17 + i, i == 4 ? VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER : VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1,
              VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
@@ -177,7 +179,11 @@ bool TerrainPass::createCachePass() {
   sb[11] = {28, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
   sb[12] = {13, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
   sb[13] = {20, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
-  dsl.bindingCount = 14;
+  for (uint32_t i = 0; i < 6; ++i) {
+    sb[14 + i] = {29 + i, i < 2 ? VK_DESCRIPTOR_TYPE_STORAGE_BUFFER : VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT,
+                  nullptr};
+  }
+  dsl.bindingCount = 20;
   dsl.pBindings = sb;
   if (vkCreateDescriptorSetLayout(dev, &dsl, nullptr, &sunSetLayout_) != VK_SUCCESS) return false;
   const VkPushConstantRange sunPush{VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(SunPush)};
@@ -188,8 +194,8 @@ bool TerrainPass::createCachePass() {
   pl.pPushConstantRanges = &sunPush;
   if (vkCreatePipelineLayout(dev, &pl, nullptr, &sunLayout_) != VK_SUCCESS) return false;
   constexpr uint32_t kAllCopies = 1 + kSetCopies;  // each set and its frames' copies
-  const VkDescriptorPoolSize sizes[] = {{VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 3 * kAllCopies},
-                                        {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 11 * kAllCopies},
+  const VkDescriptorPoolSize sizes[] = {{VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 7 * kAllCopies},
+                                        {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 13 * kAllCopies},
                                         {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 2 * kAllCopies},
                                         {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1 * kAllCopies}};
   VkDescriptorPoolCreateInfo dp{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
@@ -206,7 +212,7 @@ bool TerrainPass::createCachePass() {
   }
   da.pSetLayouts = &sunSetLayout_;
   return vkAllocateDescriptorSets(dev, &da, &sunSet_) == VK_SUCCESS && addSetCopies(insertPool_, insertSetLayout_, insertSet_, b, 3) &&
-         addSetCopies(insertPool_, sunSetLayout_, sunSet_, sb, 14);
+         addSetCopies(insertPool_, sunSetLayout_, sunSet_, sb, 20);
 }
 
 bool TerrainPass::buildInsertPipeline(const ShaderLibrary& shaders, const PipelineCache& cache) {
@@ -377,6 +383,7 @@ bool TerrainPass::makeCacheTarget(VkExtent2D extent) {
   writeField();  // the sun kernel's field
   writeSunMap();  // and the sun map
   writeLampSet();  // and the lamp kernel's lights and cards
+  writeReflectSet();  // and the reflections' art and model faces
   return makeKeyFramebuffer();
 }
 
@@ -437,7 +444,7 @@ void TerrainPass::destroyCache() {
   VkDevice dev = gpu_->device;
   if (stepQueries_) vkDestroyQueryPool(dev, stepQueries_, nullptr);
   stepQueries_ = VK_NULL_HANDLE;
-  stepsWritten_ = false;
+  stepsWritten_ = 0;
   for (VkRenderPass* r : {&keyRenderPass_, &shadeRenderPass_, &loadRenderPass_}) {
     if (*r) vkDestroyRenderPass(dev, *r, nullptr);
     *r = VK_NULL_HANDLE;
@@ -491,19 +498,26 @@ void TerrainPass::recordCache(VkCommandBuffer cmd, VkExtent2D extent, const void
     vkCmdSetViewport(cmd, 0, 1, &viewport);
     vkCmdSetScissor(cmd, 0, 1, &scissor);
     vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, layout_, 0, 2, sets, 0, nullptr);
-    vkCmdBindVertexBuffers(cmd, 0, 1, &vertices_, &zero);
+    const VkBuffer bound0 = anyVertices();
+    vkCmdBindVertexBuffers(cmd, 0, 1, &bound0, &zero);
     if (indexCount_) {
-      vkCmdBindIndexBuffer(cmd, indices_, 0, VK_INDEX_TYPE_UINT32);
-      if (opaqueCount_) {
-        vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, terrain);
-        vkCmdPushConstants(cmd, layout_, pushStages, 0, pushSize, push);
-        vkCmdDrawIndexed(cmd, opaqueCount_, 1, 0, 0, 0);
+      vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, terrain);
+      vkCmdPushConstants(cmd, layout_, pushStages, 0, pushSize, push);
+      for (const auto& [key, g] : meshGroups_) {
+        if (!g.opaqueCount) continue;
+        vkCmdBindVertexBuffers(cmd, 0, 1, &g.vertices, &zero);
+        vkCmdBindIndexBuffer(cmd, g.indices, 0, VK_INDEX_TYPE_UINT32);
+        vkCmdDrawIndexed(cmd, g.opaqueCount, 1, 0, 0, 0);
       }
-      if (indexCount_ > opaqueCount_) {
-        vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, cut);
-        vkCmdPushConstants(cmd, layout_, pushStages, 0, pushSize, push);
-        vkCmdDrawIndexed(cmd, indexCount_ - opaqueCount_, 1, opaqueCount_, 0, 0);
+      vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, cut);
+      vkCmdPushConstants(cmd, layout_, pushStages, 0, pushSize, push);
+      for (const auto& [key, g] : meshGroups_) {
+        if (g.indexCount <= g.opaqueCount) continue;
+        vkCmdBindVertexBuffers(cmd, 0, 1, &g.vertices, &zero);
+        vkCmdBindIndexBuffer(cmd, g.indices, 0, VK_INDEX_TYPE_UINT32);
+        vkCmdDrawIndexed(cmd, g.indexCount - g.opaqueCount, 1, g.opaqueCount, 0, 0);
       }
+      vkCmdBindVertexBuffers(cmd, 0, 1, &bound0, &zero);
     }
     if (modelSolidCount_) {
       vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, model);
@@ -512,7 +526,7 @@ void TerrainPass::recordCache(VkCommandBuffer cmd, VkExtent2D extent, const void
     }
   };
   // Timestamps a step (texelcache prints the last ones read; beginSteps): profiling.
-  vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, stepQueries_, 0);
+  vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, stepQueries_, stepBase_ + 0);
   // 1. The keys and depth.
   VkClearValue clears[3]{};
   clears[2].depthStencil = {0.0f, 0};  // reversed Z
@@ -522,10 +536,13 @@ void TerrainPass::recordCache(VkCommandBuffer cmd, VkExtent2D extent, const void
   rb.renderArea = {{0, 0}, extent};
   rb.clearValueCount = 3;
   rb.pClearValues = clears;
-  vkCmdBeginRenderPass(cmd, &rb, VK_SUBPASS_CONTENTS_INLINE);
-  if ((skip_ & 512u) == 0) drawFaces(keyPipeline_, keyCutPipeline_, keyModelPipeline_);  // terrain_skip 512: no keys
-  vkCmdEndRenderPass(cmd);
-  vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, stepQueries_, 1);
+  {
+    GPU_ZONE("texel: keys");
+    vkCmdBeginRenderPass(cmd, &rb, VK_SUBPASS_CONTENTS_INLINE);
+    if ((skip_ & 512u) == 0) drawFaces(keyPipeline_, keyCutPipeline_, keyModelPipeline_);  // terrain_skip 512: no keys
+    vkCmdEndRenderPass(cmd);
+  }
+  vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, stepQueries_, stepBase_ + 1);
   // 2. The table's claims emptied (after last frame's read), and slots long
   // unseen; the pixels put in it. The sun's rays restart when it jumps.
   const Vec3 &s = frame_.sunDir, &l = lastSun_;
@@ -568,32 +585,48 @@ void TerrainPass::recordCache(VkCommandBuffer cmd, VkExtent2D extent, const void
                        VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_VERTEX_SHADER_BIT |
                            VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
                        0, 1, &mb, 0, nullptr, 0, nullptr);
-  const InsertPush ip{extent.width, extent.height, slots_ - 1, cacheFrame_, kKeepFrames, sunJumped ? 1u : 0u, {8 * slots_, 24 * slots_}};
+  // A slot out of view is kept kKeepFrames (a turn back, a roof put back, finds it lit), but
+  // not past a change to the world: what it kept may have changed there, and only the texels
+  // in view hear of it (the sun's edit boxes, the sky's cut).
+  const std::array<uint64_t, 3> worldNow{fieldChanges_, world_ ? world_->blocks().revision() : 0,
+                                         models_ ? models_->revision : 0};
+  const uint32_t keep = worldNow == keptWorld_ ? kKeepFrames : 1u;
+  keptWorld_ = worldNow;
+  const InsertPush ip{extent.width, extent.height, slots_ - 1, cacheFrame_, keep, sunJumped ? 1u : 0u, {8 * slots_, 24 * slots_}};
   const VkDescriptorSet insertSet = bound(insertSet_);
   vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, insertLayout_, 0, 1, &insertSet, 0, nullptr);
   vkCmdPushConstants(cmd, insertLayout_, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof ip, &ip);
   vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, evictPipeline_);
-  vkCmdDispatch(cmd, (slots_ + 255) / 256, 1, 1);
+  {
+    GPU_ZONE("texel: claims cleared");
+    vkCmdDispatch(cmd, (slots_ + 255) / 256, 1, 1);
+  }
   mb.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
   mb.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
   vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &mb, 0, nullptr,
                        0, nullptr);
   vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, insertPipeline_);
-  if ((skip_ & 1024u) == 0) vkCmdDispatch(cmd, (extent.width + 15) / 16, (extent.height + 15) / 16, 1);  // a thread a 2 x 2 block; terrain_skip 1024: none
+  if ((skip_ & 1024u) == 0) {
+    GPU_ZONE("texel: insert");
+    vkCmdDispatch(cmd, (extent.width + 15) / 16, (extent.height + 15) / 16, 1);
+  }  // a thread a 2 x 2 block; terrain_skip 1024: none
   mb.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
   mb.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
   vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, 0, 1, &mb, 0,
                        nullptr, 0, nullptr);
-  vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, stepQueries_, 2);
+  vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, stepQueries_, stepBase_ + 2);
   // 3. Each texel shaded by the pixel that claimed it.
   rb.renderPass = shadeRenderPass_;
   rb.framebuffer = shadeFramebuffer_;
   rb.clearValueCount = 0;
   rb.pClearValues = nullptr;
-  vkCmdBeginRenderPass(cmd, &rb, VK_SUBPASS_CONTENTS_INLINE);
-  if ((skip_ & 2048u) == 0) drawFaces(shadePipeline_, shadePipeline_, shadeModelPipeline_);  // terrain_skip 2048: no shading
-  vkCmdEndRenderPass(cmd);
-  vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, stepQueries_, 3);
+  {
+    GPU_ZONE("texel: shade");
+    vkCmdBeginRenderPass(cmd, &rb, VK_SUBPASS_CONTENTS_INLINE);
+    if ((skip_ & 2048u) == 0) drawFaces(shadePipeline_, shadePipeline_, shadeModelPipeline_);  // terrain_skip 2048: no shading
+    vkCmdEndRenderPass(cmd);
+  }
+  vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, stepQueries_, stepBase_ + 3);
   // 4. The field's sun, a thread a listed texel (Tier B's field sun only).
   VkPipelineStageFlags readers = VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT;
   if (fieldSun_ && argsPipeline_ && texelPickPipeline_ && workArgsPipeline_ && texelSunPipeline_ && texelBlendPipeline_ &&
@@ -664,33 +697,43 @@ void TerrainPass::recordCache(VkCommandBuffer cmd, VkExtent2D extent, const void
     const VkDescriptorSet sunSets[2] = {bound(sunSet_), bound(smokeSet_)};
     vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, sunLayout_, 0, 2, sunSets, 0, nullptr);
     vkCmdPushConstants(cmd, sunLayout_, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof sp, &sp);
-    vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, argsPipeline_);
-    vkCmdDispatch(cmd, 1, 1, 1);
-    mb.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
-    mb.dstAccessMask = VK_ACCESS_INDIRECT_COMMAND_READ_BIT | VK_ACCESS_SHADER_READ_BIT;
-    vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-                         VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &mb, 0, nullptr,
-                         0, nullptr);
-    // The texels with sun or sky work onto their lists, then those marched
-    // (the sun's and the sky's: other words of the slots, no barrier between them).
-    vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, texelPickPipeline_);
-    vkCmdDispatchIndirect(cmd, list_, 16);
-    mb.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
-    mb.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
-    vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &mb, 0,
-                         nullptr, 0, nullptr);
-    vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, workArgsPipeline_);
-    vkCmdDispatch(cmd, 1, 1, 1);
+    {
+      GPU_ZONE("texel: lists");
+      vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, argsPipeline_);
+      vkCmdDispatch(cmd, 1, 1, 1);
+      mb.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+      mb.dstAccessMask = VK_ACCESS_INDIRECT_COMMAND_READ_BIT | VK_ACCESS_SHADER_READ_BIT;
+      vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                           VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &mb, 0, nullptr,
+                           0, nullptr);
+      // The texels with sun or sky work onto their lists, then those marched
+      // (the sun's and the sky's: other words of the slots, no barrier between them).
+      vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, texelPickPipeline_);
+      vkCmdDispatchIndirect(cmd, list_, 16);
+      mb.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+      mb.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
+      vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &mb, 0,
+                           nullptr, 0, nullptr);
+      vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, workArgsPipeline_);
+      vkCmdDispatch(cmd, 1, 1, 1);
+    }
     mb.dstAccessMask = VK_ACCESS_INDIRECT_COMMAND_READ_BIT | VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
     vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
                          VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &mb, 0, nullptr,
                          0, nullptr);
-    vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, texelSunPipeline_);
-    vkCmdDispatchIndirect(cmd, list_, (VkDeviceSize{workAt()} + 4) * 4);
-    vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, texelSkyPipeline_);
-    vkCmdDispatchIndirect(cmd, list_, (VkDeviceSize{workAt()} + 8 + slots_ + 4) * 4);
+    {
+      GPU_ZONE("texel: sun rays");
+      vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, texelSunPipeline_);
+      vkCmdDispatchIndirect(cmd, list_, (VkDeviceSize{workAt()} + 4) * 4);
+    }
+    {
+      GPU_ZONE("texel: sky rays");
+      vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, texelSkyPipeline_);
+      vkCmdDispatchIndirect(cmd, list_, (VkDeviceSize{workAt()} + 8 + slots_ + 4) * 4);
+    }
     // The lights (texellamp.slang), every listed texel, while there are any.
     if (!fieldLamps_.empty() && texelLampPipeline_) {
+      GPU_ZONE("texel: lamps");
       vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, texelLampPipeline_);
       vkCmdDispatchIndirect(cmd, list_, 16);
     }
@@ -699,27 +742,31 @@ void TerrainPass::recordCache(VkCommandBuffer cmd, VkExtent2D extent, const void
     mb.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
     vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &mb, 0,
                          nullptr, 0, nullptr);
-    vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, texelBlendPipeline_);
-    vkCmdDispatchIndirect(cmd, list_, 16);
+    {
+      GPU_ZONE("texel: blend");
+      vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, texelBlendPipeline_);
+      vkCmdDispatchIndirect(cmd, list_, 16);
+    }
     // PBR's reflection rays (texelgi.slang reflectMain): after the blend wrote
     // the texels' light, which they read where they hit; terrain_skip 16384: none.
     if (pbr && texelReflectPipeline_ && (skip_ & 16384u) == 0) {
+      GPU_ZONE("texel: reflections");
       vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &mb, 0,
                            nullptr, 0, nullptr);
       vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, texelReflectPipeline_);
       vkCmdDispatchIndirect(cmd, list_, 16);
     }
     readers = VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT;
-    vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, stepQueries_, 8);
+    vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, stepQueries_, stepBase_ + 8);
     giRan_ = gi;
   } else {
-    vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, stepQueries_, 8);
+    vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, stepQueries_, stepBase_ + 8);
     giRan_ = false;
   }
   mb.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
   mb.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
   vkCmdPipelineBarrier(cmd, readers, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, 0, 1, &mb, 0, nullptr, 0, nullptr);
-  vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, stepQueries_, 4);
+  vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, stepQueries_, stepBase_ + 4);
   // GI's surface cache (texelgi.slang): the entries due listed, then lit,
   // after the blend asked for them and wrote the texels' light. After the
   // barrier above, so the main pass doesn't wait for it: a few of its
@@ -727,6 +774,7 @@ void TerrainPass::recordCache(VkCommandBuffer cmd, VkExtent2D extent, const void
   // main pass, and the next frame's blend reads it. (Its time can't be
   // stamped apart: texelcache's GI is ~0, the frame's total says.)
   if (giRan_) {
+    GPU_ZONE("gi");
     mb.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
     mb.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
     vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &mb, 0,
@@ -751,23 +799,28 @@ void TerrainPass::recordCache(VkCommandBuffer cmd, VkExtent2D extent, const void
     vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, giPipeline_);
     vkCmdDispatchIndirect(cmd, gi_, 16);
   }
-  vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, stepQueries_, 5);
+  vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, stepQueries_, stepBase_ + 5);
 }
 
 // Profiling the terrain's steps: the last frame's times read, the queries
 // reset, the frame's start stamped (6; the cache's steps 0-5, the main
 // pass's end 7, the blend's end 8). texelcache prints them.
 void TerrainPass::beginSteps(VkCommandBuffer cmd) {
+  // A set of queries for each of the last kRetireFrames frames: the set
+  // written that many frames ago is done with, so read before it's reused.
   if (!stepQueries_) {
     VkQueryPoolCreateInfo qi{VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO};
     qi.queryType = VK_QUERY_TYPE_TIMESTAMP;
-    qi.queryCount = 9;
+    qi.queryCount = 9 * kRetireFrames;
     if (vkCreateQueryPool(gpu_->device, &qi, nullptr, &stepQueries_) != VK_SUCCESS) return;
-  } else if (stepsWritten_) {
+    stepsWritten_ = 0;
+  }
+  stepBase_ = static_cast<uint32_t>(9 * (stepFrame_++ % kRetireFrames));
+  if (stepsWritten_ & (1u << (stepBase_ / 9))) {
     uint64_t t[18] = {};  // each with its availability
-    vkGetQueryPoolResults(gpu_->device, stepQueries_, 0, 9, sizeof t, t, 2 * sizeof(uint64_t),
+    vkGetQueryPoolResults(gpu_->device, stepQueries_, stepBase_, 9, sizeof t, t, 2 * sizeof(uint64_t),
                           VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WITH_AVAILABILITY_BIT);
-    bool ready = true;  // a frame still in flight keeps the last times
+    bool ready = true;  // a step not run that frame (no cache) keeps the last times
     for (int i = 0; i < 9; ++i) ready = ready && t[2 * i + 1] != 0;
     auto ms = [&](int a, int b) { return static_cast<double>(t[2 * b] - t[2 * a]) * gpu_->caps.timestampPeriod / 1e6; };
     if (ready) {
@@ -777,13 +830,13 @@ void TerrainPass::beginSteps(VkCommandBuffer cmd) {
       stepMs_[5] = ms(4, 7);
     }
   }
-  vkCmdResetQueryPool(cmd, stepQueries_, 0, 9);
-  vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, stepQueries_, 6);
-  stepsWritten_ = true;
+  vkCmdResetQueryPool(cmd, stepQueries_, stepBase_, 9);
+  vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, stepQueries_, stepBase_ + 6);
+  stepsWritten_ |= 1u << (stepBase_ / 9);
 }
 
 void TerrainPass::endSteps(VkCommandBuffer cmd) {
-  if (stepQueries_) vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, stepQueries_, 7);
+  if (stepQueries_) vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, stepQueries_, stepBase_ + 7);
 }
 
 std::string TerrainPass::cacheSummary() const {

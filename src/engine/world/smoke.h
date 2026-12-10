@@ -28,7 +28,8 @@
 //
 // Smoke takes up space, and so does everything else:
 //   - clouds are exclusive: one is cast round the others' cells;
-//   - bodies displace it: the cells a character covers hold no smoke, and
+//   - bodies displace a spell's cloud (placed smoke stays put, walked through):
+//     the cells a character covers hold no smoke, and
 //     what they push out goes to the rim, so the cloud keeps its volume.
 //     The cast fills on past its volume into spare cells, in the same
 //     travel order; the cloud is always the first `volume` of them that
@@ -73,6 +74,8 @@ inline constexpr std::array<CloudSpell, 5> kCloudSpells = {{
     {"incendiaryCloud", "Incendiary Cloud", 8, {kSmokeRadius}, {0.32, 0.28, 0.26}, 2.4},
 }};
 const CloudSpell* cloudSpell(std::string_view key);
+// The smoke placed as blocks (materials.h kSmokeMaterial): Fog Cloud's look, never cast.
+inline constexpr CloudSpell kPlacedSmoke{"smoke", "Smoke", 1, {}, {0.82, 0.82, 0.84}, 1.6};
 // Its radius in cubes cast at `level` (its own if lower, 9th at most).
 double smokeRadius(const CloudSpell& spell, int level);
 
@@ -185,6 +188,12 @@ struct SmokeCloud {
 SmokeCloud createSmokeCloud(const World& world, const Cell& tile, const CloudSpell& spell, int level,
                             const std::vector<const SmokeCells*>& taken = {}, const SmokeCells* blocked = nullptr);
 
+// A cloud of exactly these BoxGrid cells (smokeKeyCell), all inside one
+// kSmokeBox box from the least: smoke placed as blocks, there in full from
+// the start (no travel, no roll-out), giving way to bodies as a cast's does
+// but with no spare to go to.
+SmokeCloud placedSmokeCloud(const World& world, const std::vector<std::array<int, 3>>& cells, const CloudSpell& spell);
+
 // Its cells again, round the bodies (blocked) and other clouds (taken): the
 // first `volume` of its cells in travel order that none holds (settle), or
 // while bodies move, only the cells they take given up and its cast shape's
@@ -214,7 +223,10 @@ inline constexpr double kSmokeEnclosedDelay = 0.25;
 
 class SmokeClouds {
  public:
-  static constexpr int kSlots = 8;
+  // The first kCastSlots are the spells', the rest the smoke placed as
+  // blocks (placeFrom), a slot a kSmokeBox box of it. shaders/smokecommon.slang kSmokeSlots.
+  static constexpr int kSlots = 16;
+  static constexpr int kCastSlots = 8;
   struct Slot {
     std::optional<SmokeCloud> cloud;
     double castAt = 0;
@@ -225,7 +237,15 @@ class SmokeClouds {
   // The spell on block `tile` at `level`, round the other clouds and the
   // bodies' cells (update's last). Returns what was cast, or why not.
   std::string cast(const World& world, const Cell& tile, const CloudSpell& spell, int level, double now);
+  // Clears the spells' clouds (the placed smoke stays).
   void clear();
+  // The placed smoke made again when the world's blocks have changed and
+  // their smoke with them. Returns how many cells there were past what the
+  // placed slots hold (0: all of it).
+  int placeFrom(const World& world);
+  // The placed smoke's cells, and how many slots it takes.
+  size_t placedCells() const { return placed_.size(); }
+  int placedSlots() const;
   // Each frame: the cells bodies hold, and the smoke's clock.
   void update(const SmokeCells& bodies, double now);
 
@@ -245,6 +265,11 @@ class SmokeClouds {
 
   std::array<Slot, kSlots> slots_;
   int next_ = 0;
+  // What placeFrom last saw: the world, its loads and blocks' revision, and the cells.
+  const World* placedWorld_ = nullptr;
+  uint64_t placedLoads_ = UINT64_MAX, placedRevision_ = UINT64_MAX;
+  std::vector<int64_t> placed_;
+  int placedLeft_ = 0;
   uint64_t revision_ = 1;
   // The cells the bodies hold, and the last second each was held.
   std::unordered_map<int64_t, double> heldAt_;

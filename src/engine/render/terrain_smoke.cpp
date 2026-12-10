@@ -1,6 +1,6 @@
 // --- The terrain pass's smoke: the cloud spells' cells and cubes, up to the GPU ---
 //
-// render/terrain.h has the why. The atlas (eight slots of 64^3 bytes) and
+// render/terrain.h has the why. The atlas (sixteen slots of 64^3 bytes) and
 // the clouds' uniforms live as long as the pass; the cube list and its light
 // grow to fit. Everything goes up inline with vkCmdUpdateBuffer, so it's
 // ordered with the frames that read it: a slot's cells when its cloud
@@ -21,6 +21,7 @@ namespace {
 
 constexpr uint32_t kSlotBytes = kSmokeBox * kSmokeBox * kSmokeBox;
 constexpr uint32_t kSlots = SmokeClouds::kSlots;
+static_assert(kSlots == 16, "shaders/smokecommon.slang kSmokeSlots and terrain.h's smoke arrays");
 constexpr uint32_t kCubeFloats = 12;  // three float4 a cube
 constexpr uint32_t kLightFloats = 16; // its light: four float4 (smoke.slang)
 constexpr uint32_t kUpdateMost = 65536;  // vkCmdUpdateBuffer's limit

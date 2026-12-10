@@ -8,6 +8,7 @@
 #include "engine/console.h"
 #include "engine/cvar.h"
 #include "engine/devui.h"
+#include "engine/hitch.h"
 #include "engine/log.h"
 #include "engine/render/sky.h"
 #include "engine/renderer.h"
@@ -45,6 +46,7 @@ Game::Game(Host& host)
       torches_(world_, host.console, pick_),
       smoke_(world_, host.renderer, host.console, ticks_, pick_),
       player_(world_, art_, ticks_, host.console, pick_),
+      body_(world_, host.cvars),
       models_(host.assetsDir, world_, torches_.lights, host.renderer, host.console, pick_),
       interactions_(world_, models_, host.cvars, host.console, pick_),
       editor_(host, world_, models_, rig_),
@@ -53,6 +55,15 @@ Game::Game(Host& host)
       views_(host.cvars, world_, models_.placements()),
       sky_(host.cvars, host.console) {
   Console& console = host.console;
+  {
+    const CameraClose c;
+    camClose_ = {&host.cvars.addFloat("cam_close_fov", c.fovDegrees, 20, 100, "the camera zoomed all the way in: its field of view"),
+                 &host.cvars.addFloat("cam_close_distance", c.distance, 1, 22, "zoomed in: metres from the point it looks at"),
+                 &host.cvars.addFloat("cam_close_pitch", c.pitchDegrees, 5, 60, "zoomed in: degrees above the horizon"),
+                 &host.cvars.addFloat("cam_close_ahead", c.ahead, 0, 10, "zoomed in: metres it looks past the player"),
+                 &host.cvars.addFloat("cam_close_up", c.up, 0, 5, "zoomed in: metres it looks above the player's feet")};
+    zoomStep_ = &host.cvars.addFloat("cam_zoom_step", 0.125, 0.02, 1, "how far a notch of the wheel zooms (of the whole way)");
+  }
   addDebugSections();
   // In the window a zone's field builds behind the loading screen; headless (and tests) wait for it.
   host.renderer.setAsyncZoneLoads(host.windowed && !host.hidden);
@@ -80,30 +91,54 @@ Game::Game(Host& host)
                        if (!exitHere() && !interactions_.target()) return out.fail("no exit here and nothing in reach");
                        use();
                      });
+  console.addCommand("bodytrace", "bodytrace <frames> <file.csv>",
+                     "writes the player's rig's joints each drawn frame (world metres), its speed and gait, for so many "
+                     "frames (tests: finding snaps in the animation)",
+                     [this](const CommandArgs& a, CommandOutput& out) {
+                       int frames = 0;
+                       if (a.size() != 3 || !parseInt(a[1], &frames) || frames <= 0) {
+                         return out.fail("usage: bodytrace <frames> <file.csv>");
+                       }
+                       bodyTrace_ = std::ofstream(a[2], std::ios::trunc);
+                       if (!bodyTrace_) return out.fail("can't write " + a[2]);
+                       bodyTrace_ << "frame,dt,speed,weight,phase,yaw,downR,downL,settled";
+                       for (const char* j : {"root", "Torso", "Chest", "Head", "Hand_R", "Hand_L", "LowerLeg_R",
+                                             "LowerLeg_L", "Foot_R", "Foot_L"}) {
+                         bodyTrace_ << std::format(",{0}_x,{0}_y,{0}_z", j);
+                       }
+                       bodyTrace_ << "\n";
+                       bodyTraceFrames_ = frames;
+                       out.print(std::format("tracing {} frames to {}", frames, a[2]));
+                     });
   console.addCommand("interior", "interior", "the room the player is in: its roof, walls and inside (world/interior.h)",
                      [this](const CommandArgs&, CommandOutput& out) { out.print(lift_.describe()); });
-  console.addCommand("cam", "cam [turn <quarters> | at <x> <z> [y] | fov <degrees>]",
+  console.addCommand("cam", "cam [turn <quarters> | at <x> <z> [y] | fov <degrees> | pitch <degrees> | zoom <0-1>]",
                      "the camera: where it looks, or turn it (Q/E) or stand its pivot (and the player) on a column, settled at "
-                     "once; fov sets its field of view (tests: a close look; 0 the framing's again)",
+                     "once; fov sets its field of view, pitch its angle above the ground (tests: a close or side-on look; 0 the "
+                     "framing's again); zoom from the explore framing (0) to close behind the player (1), as the wheel does",
                      [this](const CommandArgs& a, CommandOutput& out) {
                        int v[3] = {};
                        double fov = 0;
                        if (a.size() == 3 && a[1] == "fov" && parseNumber(a[2], &fov) && fov >= 0 && fov <= 120) {
                          rig_.fovOverride = fov;
                          rig_.settle();
+                       } else if (a.size() == 3 && a[1] == "pitch" && parseNumber(a[2], &fov) && fov >= 0 && fov <= 89) {
+                         rig_.pitchOverride = fov;
+                       } else if (a.size() == 3 && a[1] == "zoom" && parseNumber(a[2], &fov) && fov >= 0 && fov <= 1) {
+                         rig_.zoom = fov;
                        } else if (a.size() == 3 && a[1] == "turn" && parseInt(a[2], &v[0])) {
                          rig_.rotationStep = v[0];
                        } else if ((a.size() == 4 || a.size() == 5) && a[1] == "at" && parseInt(a[2], &v[0]) &&
                                   parseInt(a[3], &v[1])) {
                          standRig(v[0], v[1], a.size() == 5 && parseInt(a[4], &v[2]) ? std::optional<int>(v[2]) : std::nullopt);
                        } else if (a.size() != 1) {
-                         return out.fail("usage: cam [turn <quarters> | at <x> <z> [y] | fov <degrees>]");
+                         return out.fail("usage: cam [turn <quarters> | at <x> <z> [y] | fov <degrees> | pitch <degrees> | zoom <0-1>]");
                        }
                        if (a.size() > 1) rig_.settle();
-                       out.print(std::format("pivot {:.2f} {:.2f} {:.2f}, turn {} (heading {:.1f} deg), {:.1f} m at {:.1f} deg, fov {:.0f}",
+                       out.print(std::format("pivot {:.2f} {:.2f} {:.2f}, turn {} (heading {:.1f} deg), {:.1f} m at {:.1f} deg, fov {:.0f}, zoom {:.2f}",
                                              rig_.pivot.x, rig_.pivot.y, rig_.pivot.z, rig_.rotationStep,
                                              rig_.heading * 180 / std::numbers::pi, rig_.distance,
-                                             rig_.pitch * 180 / std::numbers::pi, rig_.fov));
+                                             rig_.pitch * 180 / std::numbers::pi, rig_.fov, rig_.zoom));
                      });
 }
 
@@ -186,6 +221,69 @@ std::optional<std::pair<double, double>> Game::mousePoint() const {
   return std::pair<double, double>{mx / ww, my / wh};
 }
 
+void Game::traceBody(const RigDraw& d) {
+  static int frame = 0;
+  const Rig& rig = *d.rig;
+  const std::vector<Mat4> bones = boneMatrices(rig, d.pose);
+  const GaitState& g = body_.gait();
+  bodyTrace_ << std::format("{},{:.5f},{:.4f},{:.4f},{:.4f},{:.4f},{:d},{:d},{:d}", frame++, lastDt_, g.speed, g.weight, g.phase,
+                            body_.yaw(), g.feet[0].down, g.feet[1].down, g.settled);
+  const auto put = [&](const Vec3& p) {
+    const auto w = d.place.apply(p.x, p.y, p.z);
+    bodyTrace_ << std::format(",{:.5f},{:.5f},{:.5f}", w[0], w[1], w[2]);
+  };
+  put({0, 0, 0});
+  for (const char* j : {"Torso", "Chest", "Head", "Hand_R", "Hand_L", "LowerLeg_R", "LowerLeg_L", "Foot_R", "Foot_L"}) {
+    const int b = rig.bone(j);
+    put(b >= 0 ? posedPoint(rig, b, rig.bones[b].pivot, bones) : Vec3{});
+  }
+  bodyTrace_ << "\n";
+  if (--bodyTraceFrames_ == 0) bodyTrace_.close();
+}
+
+// Two fingers pinch the explore camera's zoom (the wheel's on phones). SDL
+// already made the first finger a tap, which set off a walk: a second stops
+// it, and nothing taps until both are up.
+void Game::fingerEvent(const SDL_Event& e) {
+  int ww = 0, wh = 0;
+  SDL_GetWindowSize(host_.window, &ww, &wh);
+  const float px = e.tfinger.x * ww, py = e.tfinger.y * wh;
+  const auto it = std::find_if(fingers_.begin(), fingers_.end(), [&](const Finger& f) { return f.id == e.tfinger.fingerID; });
+  const auto span = [this] { return std::hypot(fingers_[0].x - fingers_[1].x, fingers_[0].y - fingers_[1].y); };
+  switch (e.type) {
+    case SDL_EVENT_FINGER_DOWN:
+      if (it != fingers_.end() || host_.devui.consoleOpen() ||
+          (touchButtons_.getBool() && (host_.devui.overTouchButtons(px, py) || panel_.covers(px, py)))) {
+        break;
+      }
+      fingers_.push_back({e.tfinger.fingerID, px, py});
+      if (fingers_.size() == 2) {
+        pinching_ = true;
+        pinchSpan_ = span();
+        player_.mouseHeld = false;
+        player_.pop = 0;
+        std::deque<GridSpot>& path = player_.character.path;
+        if (path.size() > 1) path.resize(1);  // the step it's on finished, then still
+      }
+      break;
+    case SDL_EVENT_FINGER_MOTION:
+      if (it == fingers_.end()) break;
+      it->x = px, it->y = py;
+      if (fingers_.size() >= 2 && it - fingers_.begin() < 2) {
+        const double now = span();
+        if (pinchSpan_ > 1 && now > 1) rig_.pinch(now / pinchSpan_);
+        pinchSpan_ = now;
+      }
+      break;
+    default:  // up or cancelled
+      if (it == fingers_.end()) break;
+      fingers_.erase(it);
+      pinchSpan_ = fingers_.size() >= 2 ? span() : 0;
+      if (fingers_.empty()) pinching_ = false;
+      break;
+  }
+}
+
 void Game::handleEvent(const SDL_Event& e) {
   DevUi& devui = host_.devui;
   SDL_Window* window = host_.window;
@@ -197,7 +295,14 @@ void Game::handleEvent(const SDL_Event& e) {
     return;
   }
   switch (e.type) {
+    case SDL_EVENT_FINGER_DOWN:
+    case SDL_EVENT_FINGER_MOTION:
+    case SDL_EVENT_FINGER_UP:
+    case SDL_EVENT_FINGER_CANCELED:
+      fingerEvent(e);
+      break;
     case SDL_EVENT_MOUSE_BUTTON_DOWN: {
+      if (e.button.which == SDL_TOUCH_MOUSEID && pinching_) break;  // a pinch's finger taps nothing
       // A finger leaves no hover, so ImGui's "wants the mouse" is still last tap's
       // (on a button): a touch is the UI's only on the buttons, or with the console open.
       if (e.button.button != SDL_BUTTON_LEFT ||
@@ -225,6 +330,9 @@ void Game::handleEvent(const SDL_Event& e) {
     }
     case SDL_EVENT_MOUSE_BUTTON_UP:
       if (e.button.button == SDL_BUTTON_LEFT) player_.mouseHeld = false;
+      break;
+    case SDL_EVENT_MOUSE_WHEEL:  // the explore camera's zoom: up closer
+      if (!devui.wantsMouse()) rig_.zoom = std::clamp(rig_.zoom + e.wheel.y * zoomStep_->getFloat(), 0.0, 1.0);
       break;
     case SDL_EVENT_MOUSE_MOTION:
       player_.hoverPoint.reset();
@@ -306,6 +414,7 @@ void Game::reload(long long frame) {
     if (art_.spritesChanged()) art_.loadSprites();
     icons_.checkFiles();
   }
+  if (frame % 30 == 0 && art_.rigChanged()) art_.loadRig();  // player_rig set, or its file saved
   if (world_.loads() != rigLoads_) {
     rigLoads_ = world_.loads();
     smoke_.clear();  // its cells were the last zone's
@@ -356,7 +465,11 @@ void Game::update(double frameSeconds) {
   player_.begin(keys, rig_.settledHeading(), follow && !editor_.on());  // the editor holds the player still
   ticks_.advance(frameSeconds * timeScale_.getFloat());
   player_.end(ticks_.alpha());
+  lastDt_ = dt * timeScale_.getFloat();
+  if (player_.present) body_.update(player_.character, lastDt_, art_.rig());
   // Following, the pivot eases after the player as WebBXB's does; free cam, WASD flies it.
+  rig_.close = {camClose_[0]->getFloat(), camClose_[1]->getFloat(), camClose_[2]->getFloat(), camClose_[3]->getFloat(),
+                camClose_[4]->getFloat()};
   rig_.update(dt, follow || editor_.on() ? CameraKeys{} : CameraKeys{keys.w, keys.a, keys.s, keys.d},
               follow ? &player_.character.walker.position : nullptr);
 }
@@ -369,7 +482,7 @@ void Game::scene(double frameSeconds) {
   const double aspect = h ? static_cast<double>(w) / h : 1.0;
   TerrainFrame view;
   view.viewProjection = rig_.viewProjection(aspect);
-  const double settled = rig_.settledHeading(), pitch = CameraRig::framing(rig_.mode).pitch;
+  const double settled = rig_.settledHeading(), pitch = rig_.target().pitch;
   view.forward = Vec3{-std::sin(settled) * std::cos(pitch), -std::sin(pitch), -std::cos(settled) * std::cos(pitch)};
   view.heading = rig_.heading;
   if (editor_.on()) {
@@ -490,17 +603,29 @@ void Game::scene(double frameSeconds) {
       s.row = anim->rows >= 4 ? lpcRow(bob.facing, rig_.rotationStep) : 0;
       s.shadowRow = anim->rows >= 4 ? lpcRow(bob.facing, sunTurn) : 0;
       s.facing = anim->rows >= 4 ? bob.facing : -1;
+      s.hidden = art_.rig() != nullptr;  // the rig stands there; the card still casts its shadow (for now)
       view.sprites.push_back(s);
     }
+    if (const Rig* rig = art_.rig()) {
+      view.rigs.push_back(body_.draw(*rig));
+      if (bodyTraceFrames_ > 0) traceBody(view.rigs.back());
+    }
   }
-  // The interior round the player: found again when it moves a cell or the world changes.
+  // The interior round the player: found again when it moves a Grid column or the world changes.
   const bool interiors = interiorsOn_.getBool() && player_.present && !player_.freeCam && !editor_.on();
   const std::optional<Cell> cell = interiors ? std::optional<Cell>(interiorCell(bob.walker.position)) : std::nullopt;
-  renderer.setInterior(lift_.update(world_, cell, rig_.heading, interiorDark_.getFloat(), dt));
+  {
+    HITCH_SCOPE("game: interior");
+    renderer.setInterior(
+        lift_.update(world_, cell, interiorSpot(bob.walker.position), rig_.heading, interiorDark_.getFloat(), dt));
+  }
   // The smoke round the bodies in it (the player's turned silhouette), on its clock.
   SmokeCells bodies;
   if (player_.present && !art_.profile().radii.empty()) profileCells(art_.profile(), bob.walker.position, bodies);
-  smoke_.update(bodies);
+  {
+    HITCH_SCOPE("game: smoke");
+    smoke_.update(bodies);
+  }
   torches_.lights.setCarried(player_.present && torches_.holding ? std::optional<Light>(torchHeld(bob.walker.position, bob.facing))
                                                                  : std::nullopt);
   if (models_.zoneChanged()) models_.place();

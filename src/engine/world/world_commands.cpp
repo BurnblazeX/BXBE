@@ -130,12 +130,13 @@ void addWorldCommands(Console& console, World& world, LevelPaths paths) {
     }
   });
   console.addCommand(
-      "fill", "fill <x0> <y0> <z0> <x1> <y1> <z1> <material|air> [shape]",
-      "sets a box of tiles to one part of a material (tests, any world scale), or empties them; no undo",
+      "fill", "fill <x0> <y0> <z0> <x1> <y1> <z1> <material|air> [shape [state [facing [cell]]]]",
+      "sets a box of tiles to one part of a material (tests, any world scale), or empties them; no undo. state "
+      "and facing as files spell them (- for the default), cell the Grid cell (block.h cellAt)",
       [&world](const CommandArgs& a, CommandOutput& out) {
-        const char* usage = "usage: fill <x0> <y0> <z0> <x1> <y1> <z1> <material|air> [shape]";
+        const char* usage = "usage: fill <x0> <y0> <z0> <x1> <y1> <z1> <material|air> [shape [state [facing [cell]]]]";
         int c[6] = {};
-        if (a.size() < 8 || a.size() > 9) return out.fail(usage);
+        if (a.size() < 8 || a.size() > 12) return out.fail(usage);
         for (int i = 0; i < 6; ++i) {
           if (!parseInt(a[1 + i], &c[i])) return out.fail(usage);
         }
@@ -146,14 +147,26 @@ void addWorldCommands(Console& console, World& world, LevelPaths paths) {
             if (materialName(static_cast<MaterialId>(i)) == a[7]) part.material = static_cast<MaterialId>(i);
           }
           if (part.material == kNoMaterial) return out.fail(std::format("no material {}", a[7]));
-          if (a.size() == 9) {
+          if (a.size() >= 9) {
             const auto shape = parseShape(a[8]);
             if (!shape) return out.fail(std::format("no shape {}", a[8]));
             part.shape = *shape;
           }
-          block = Block{};
-          block->parts[0] = part;
-          block->count = 1;
+          if (a.size() >= 10 && a[9] != "-") {
+            const int state = parseState(part.shape, a[9]);
+            if (state < 0) return out.fail(std::format("{} has no state {}", a[8], a[9]));
+            part.state = static_cast<uint8_t>(state);
+          }
+          if (a.size() >= 11 && a[10] != "-") {
+            const auto facing = parseFacing(a[10]);
+            if (!facing) return out.fail(std::format("no facing {} (N, E, S, W)", a[10]));
+            part.facing = *facing;
+          }
+          int cell = 0;
+          if (a.size() == 12 && (!parseInt(a[11], &cell) || cell < 0 || cell >= kGrid * kGrid * kGrid)) return out.fail(usage);
+          part.at = static_cast<uint8_t>(cell);
+          if (!partFits(part)) return out.fail("that part doesn't fit its tile at that cell");
+          block = makeBlock(std::span<const Part>(&part, 1));
         }
         const long long n = (std::abs(c[3] - c[0]) + 1LL) * (std::abs(c[4] - c[1]) + 1LL) * (std::abs(c[5] - c[2]) + 1LL);
         if (n > 1000000) return out.fail(std::format("{} tiles is over a million", n));

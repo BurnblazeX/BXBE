@@ -19,21 +19,42 @@ bool InteriorLift::liftedAt(int x, int y, int z) const {
 
 std::string InteriorLift::describe() const {
   if (!interior_) return at_ ? "interior: in the open" : "interior: none (interiors off, or no player)";
-  return std::format("interior: roof at y {} ({} cells), {} wall cells, {} inside columns, {} lifting; found in {:.2f} ms",
-                     interior_->roofY, interior_->roof.size(), interior_->walls.size(), interior_->inside.size(),
-                     lifting_.size(), buildMs_);
+  return std::format(
+      "interior: from cell {} {} {}, Grid column {} {}: roof at y {} ({} cells), {} wall cells, {} inside columns, {} lifting; "
+      "{} in {:.2f} ms",
+      at_->x, at_->y, at_->z, spot_[0], spot_[1], interior_->roofY, interior_->roof.size(), interior_->walls.size(),
+      interior_->inside.size(), lifting_.size(), moved_ ? "moved" : "found", buildMs_);
 }
 
-InteriorFrame InteriorLift::update(const World& world, const std::optional<Cell>& cell, double heading, double dark,
-                                   double dt) {
+InteriorFrame InteriorLift::update(const World& world, const std::optional<Cell>& cell, const std::array<int, 2>& spot,
+                                   double heading, double dark, double dt) {
   // The mask's bytes are relative to its origin: written again whenever it or the room moves.
   bool rewrite = false;
-  if (cell != at_ || world.blocks().revision() != worldRevision_) {
+  const bool sameWorld = world.blocks().revision() == worldRevision_;
+  // A step to another Grid column of the tile that would find this same room: nothing to find again.
+  if (cell && cell == at_ && sameWorld && spot != spot_ && interior_ &&
+      std::find(interior_->same.begin(), interior_->same.end(), spot) != interior_->same.end()) {
+    spot_ = spot;
+  }
+  // A step into another tile of the same room: what was found, its mask where it was; nothing else changes.
+  if (cell && cell != at_ && sameWorld && interior_) {
+    const auto t0 = std::chrono::steady_clock::now();
+    if (std::optional<Interior> moved = movedInterior(world, *interior_, *cell, spot)) {
+      interior_ = std::move(moved);
+      at_ = cell;
+      spot_ = spot;
+      moved_ = true;
+      buildMs_ = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    }
+  }
+  if (cell != at_ || (cell && spot != spot_) || !sameWorld) {
     rewrite = true;
     at_ = cell;
+    spot_ = spot;
     worldRevision_ = world.blocks().revision();
     const auto t0 = std::chrono::steady_clock::now();
-    interior_ = cell ? buildInterior(world, *cell) : std::nullopt;
+    moved_ = false;
+    interior_ = cell ? buildInterior(world, *cell, spot) : std::nullopt;
     buildMs_ = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
     if (cell && maskOrigin(*cell) != maskAt_) {
       const Cell next = maskOrigin(*cell);

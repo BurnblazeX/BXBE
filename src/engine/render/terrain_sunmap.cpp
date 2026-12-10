@@ -219,7 +219,7 @@ void TerrainPass::setSunMap(int side) {
 // again when stale, and its numbers updated.
 void TerrainPass::recordSunMap(VkCommandBuffer cmd) {
   if (!sunMapRenderPass_) return;
-  const bool want = fieldSun_ && sunMapSide_ >= 0 && sunMapPipeline_ && vertices_ && indexCount_ > 0;
+  const bool want = fieldSun_ && sunMapSide_ >= 0 && sunMapPipeline_ && indexCount_ > 0;
   const double texel = sunMapTexel(std::max(sunMapSide_, 0));
   // The frame: the sun's plane (right, up) and how far along it (s).
   const Vec3 L = unit(frame_.sunDir);
@@ -345,9 +345,12 @@ void TerrainPass::recordSunMap(VkCommandBuffer cmd) {
     vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, sunMapPipeline_);
     vkCmdPushConstants(cmd, layout_, kStages, 0, sizeof push, &push);
     const VkDeviceSize offset = 0;
-    vkCmdBindVertexBuffers(cmd, 0, 1, &vertices_, &offset);
-    vkCmdBindIndexBuffer(cmd, indices_, 0, VK_INDEX_TYPE_UINT32);
-    vkCmdDrawIndexed(cmd, indexCount_, 1, 0, 0, 0);
+    for (const auto& [key, g] : meshGroups_) {
+      if (!g.indexCount) continue;
+      vkCmdBindVertexBuffers(cmd, 0, 1, &g.vertices, &offset);
+      vkCmdBindIndexBuffer(cmd, g.indices, 0, VK_INDEX_TYPE_UINT32);
+      vkCmdDrawIndexed(cmd, g.indexCount, 1, 0, 0, 0);
+    }
     if (sunMapModelPipeline_ && modelSolidCount_) {
       vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, sunMapModelPipeline_);
       vkCmdPushConstants(cmd, layout_, kStages, 0, sizeof push, &push);
