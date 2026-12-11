@@ -2,7 +2,6 @@
 
 A native engine for Project BoxBlade: C++20, Vulkan, Slang. It replaces WebBXB, the JS/WebGPU engine in [Project-BoxBlade](https://github.com/BurnblazeX/Project-BoxBlade).
 
-The plan, decisions and phases are in `B:\Game Development\Boxblade\Engine\Docs\BoxBlade_BXBE_Plan.md`.
 
 ## Building (Windows)
 
