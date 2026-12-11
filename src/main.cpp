@@ -362,9 +362,9 @@ int run(const Args& args, const Store& store) {
   Cvar& renderScale = cvars.addFloat("render_scale", kTouch ? 0.5 : 1.0, 0.25, 1.0,
                                      "the scene's resolution, a fraction of the screen's a side (0.5: a texel 2 x 2 pixels)");
   renderScale.onChange([&](Cvar& c) { renderer.setRenderScale(c.getFloat()); });
-  Cvar& terrainSkip = cvars.addInt("terrain_skip", 0, 0, 65535,
+  Cvar& terrainSkip = cvars.addInt("terrain_skip", 0, 0, 131071,
                                    "profiling: leave out parts of the terrain's shading (1 sprite shadows, 2 glass tint, "
-                                   "4 box light, 8 textures, 16 the cards against lights only, 32 shadow edge smoothing, 64 the leaves' faces (none drawn), 128 the leaves' noise and cut-outs, 256 the trees' wood, 512/1024/2048 the texel cache's key, insert and shade passes, 4096 the art's far filtering, 8192 PBR's maps and highlights, 16384 its reflection rays, 32768 the glass's sun and lights a texel's once (each pixel works them out instead); add them), then read gpuprofile",
+                                   "4 box light, 8 textures, 16 the cards against lights only, 32 shadow edge smoothing, 64 the leaves' faces (none drawn), 128 the leaves' noise and cut-outs, 256 the trees' wood, 512/1024/2048 the texel cache's key, insert and shade passes, 4096 the art's far filtering, 8192 PBR's maps and highlights, 16384 its reflection rays, 32768 the glass's sun and lights a texel's once (each pixel works them out instead), 65536 the mirror light; add them), then read gpuprofile",
                                    CvarSession);
   terrainSkip.onChange([&](Cvar& c) { renderer.setTerrainSkip(static_cast<uint32_t>(c.getInt())); });
   Cvar& fieldView = cvars.addEnum("field_view", "off", {"off", "voxels", "overlay", "bricks", "steps"},
@@ -466,13 +466,13 @@ int run(const Args& args, const Store& store) {
   giHz.onChange(giChanged);
   giView.onChange(giChanged);
   giChanged(giView);
-  Cvar& pbrView = cvars.addEnum("pbr_view", "off", {"off", "normals", "specular", "reflect"},
+  Cvar& pbrView = cvars.addEnum("pbr_view", "off", {"off", "normals", "specular", "reflect", "mirror"},
                                 "debug view (Tier B's PBR): the bumped normals as colour, the specular (F0 red, roughness "
-                                "green, metal blue), or the highlights and reflections alone",
+                                "green, metal blue), the highlights and reflections alone, or the mirror light alone (on grey)",
                                 CvarSession);
   auto pbrViewChanged = [&](Cvar& c) {
     const std::string& v = c.getString();
-    renderer.setPbrView(v == "normals" ? 1 : v == "specular" ? 2 : v == "reflect" ? 3 : 0);
+    renderer.setPbrView(v == "normals" ? 1 : v == "specular" ? 2 : v == "reflect" ? 3 : v == "mirror" ? 4 : 0);
   };
   pbrView.onChange(pbrViewChanged);
   pbrViewChanged(pbrView);
@@ -647,6 +647,8 @@ int run(const Args& args, const Store& store) {
                        if (a.size() != 1) return out.fail("usage: boxlight_stats");
                        out.print(renderer.boxLightStats());
                      });
+  console.addCommand("mirrors", "mirrors", "Tier B's mirror light: the reflective rectangles, those packed this frame, their texels",
+                     [&](const CommandArgs&, CommandOutput& out) { out.print(renderer.mirrorStats()); });
   console.addCommand("sunmap", "sunmap", "Tier B's sun map: its size, texels, softening, reach and redraws",
                      [&](const CommandArgs&, CommandOutput& out) { out.print(renderer.sunMapSummary()); });
   console.addCommand("texelcache", "texelcache", "Tier B's texel cache: its visible-texel table",

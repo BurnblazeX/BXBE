@@ -185,7 +185,7 @@ float4 shadeModel(VertexOut in) {
     }
   }
   if (any(lit.lamp > 0.0) && anyCasters() && (uint(params.debug.x) & 1u) == 0) lit.lamp *= lampCards(at, n);
-  if (kFieldSun && fieldLampList[0].x > 0.5 && (uint(params.debug.x) & 4u) == 0) {
+  if (kFieldSun && (gDeferSun || fieldLampList[0].x > 0.5) && (uint(params.debug.x) & 4u) == 0) {
     // Tier B (fieldlamp.slang); the texel cache's after (texellamp.slang).
     const bool lampCards = anyCasters() && (uint(params.debug.x) & 1u) == 0;
     if (gDeferSun) {

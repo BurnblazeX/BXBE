@@ -45,6 +45,7 @@ static const uint kRigLightAt = 6u * 1024u;  // render/rigs.h kMaxRigFaces faces
 #include "texelkey.slang"
 #define GI_READ
 #include "gicommon.slang"
+#include "mirrorcommon.slang"  // the mirror light (bindings 37, 38: lightMain's only)
 
 static const float kPi = 3.14159265;
 static const float kAmbientDiffuse = 0.95;
@@ -164,7 +165,11 @@ void lightMain(uint3 group : SV_GroupID, uint3 lid : SV_GroupThreadID) {
   const uint at = kRigLightAt + uint(f5.w);
   for (uint k = lid.x; k < size.x * size.y; k += 64u) {
     const float2 st = (float2(float(k % size.x), float(k / size.x)) + 0.5) / float2(size);
-    rigFacesOut[at + k] = float4(rigLight(f0.xyz + f1.xyz * st.x + f2.xyz * st.y, f4.xyz, f5.xyz), 0.0);
+    const float3 p = f0.xyz + f1.xyz * st.x + f2.xyz * st.y;
+    float3 light = rigLight(p, f4.xyz, f5.xyz);
+    // Tier B: the glare the mirrors throw (render/mirrors.h), off the face as its sun is.
+    if (kFieldSun) light += mirrorLightAt(p + f4.xyz * 2e-3, f4.xyz, f4.xyz, anyCasters(), params.sun.xyz, params.sun.w);
+    rigFacesOut[at + k] = float4(light, 0.0);
   }
 }
 

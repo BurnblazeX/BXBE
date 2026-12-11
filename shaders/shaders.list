@@ -70,4 +70,5 @@ texel.gileaf texelgi.slang   leafAskMain compute
 texel.giargs texelgi.slang   argsMain compute
 texel.gi     texelgi.slang   updateMain compute
 texel.reflect texelgi.slang  reflectMain compute
+texel.mirror texelgi.slang  mirrorCacheMain compute
 exposure.meter exposure.slang meterMain compute

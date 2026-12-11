@@ -496,12 +496,15 @@ void blendMain(uint3 id: SV_DispatchThreadID) {
     }
   }
   const uint pbrView = (params.flags >> 6) & 3u;
-  if ((params.flags & 28u) != 0u || (params.giFlags & 6u) != 0u || pbrView == 1u || pbrView == 2u) {
+  const bool mirrorView = (params.flags & 256u) != 0u;
+  if ((params.flags & 28u) != 0u || (params.giFlags & 6u) != 0u || pbrView == 1u || pbrView == 2u || mirrorView) {
     // sky_view: V, the AO or the lit ground, grey; gi_view: the bounce on grey (albedo 0.5), the entries' light;
-    // pbr_view: the bumped normal, the specular (F0's luminance, alpha, metal).
+    // pbr_view: the bumped normal, the specular (F0's luminance, alpha, metal), the mirror light on grey
+    // (texellamp.slang lampMain left it in the highlights' word).
     float3 g = float3(1.0, 1.0, 1.0) * (((params.flags & 4u) != 0u ? V : (params.flags & 8u) != 0u ? ao : groundLit) * 0.3);  // tone mapped mid grey at 1
     if (pbrView == 1u) g = (pb.n * 0.5 + 0.5) * 0.3;
     if (pbrView == 2u) g = float3(dot(pb.f0, float3(0.2126, 0.7152, 0.0722)), pbrAlpha(pb), pb.metal ? 1.0 : 0.0) * 0.3;
+    if (mirrorView) g = rgbValue(table[texelRemap(surfAt + 3u, TEXEL_SLOTS)]);
     if ((params.giFlags & 2u) != 0u) g = bounce * (params.giStrength * 0.5 / kGiPi);
     if ((params.giFlags & 4u) != 0u) {
       const uint s = giFind(giCellOf(c - n * (giCellMetres() * 0.25)), giFaceOf(n));

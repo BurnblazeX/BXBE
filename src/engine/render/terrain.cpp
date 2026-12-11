@@ -279,7 +279,8 @@ bool TerrainPass::create(Gpu& gpu) {
   // what the walks read and write (masks, cells, sky, texture, bricks, the
   // tint texture and the glass's tints).
   constexpr VkShaderStageFlags kLightStages = VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT | VK_SHADER_STAGE_COMPUTE_BIT;
-  const VkDescriptorSetLayoutBinding drawBindings[32] = {
+  constexpr uint32_t kDrawBindings = 34;
+  const VkDescriptorSetLayoutBinding drawBindings[kDrawBindings] = {
       {0, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, kLightStages, nullptr},
       {1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, kLightStages, nullptr},
       {2, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1, kLightStages, nullptr},
@@ -311,9 +312,11 @@ bool TerrainPass::create(Gpu& gpu) {
       {28, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},  // the art's normals and specular (pbr.slang)
       {29, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},  // the model atlas's
       {30, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT | VK_SHADER_STAGE_COMPUTE_BIT, nullptr},  // the rigs' posed faces; Tier B their texels' light (rig.slang lightMain)
-      {31, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr}};  // their skins
+      {31, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},  // their skins
+      {37, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},  // the mirror light's list (rig.slang lightMain: mirrorcommon.slang)
+      {38, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr}};  // its mirror texels' cache
   VkDescriptorSetLayoutCreateInfo dsl{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
-  dsl.bindingCount = 32;
+  dsl.bindingCount = kDrawBindings;
   dsl.pBindings = drawBindings;
   if (vkCreateDescriptorSetLayout(dev, &dsl, nullptr, &drawSetLayout_) != VK_SUCCESS) return false;
   VkDescriptorSetLayoutBinding walkBindings[kWalkBindings] = {};
@@ -339,7 +342,7 @@ bool TerrainPass::create(Gpu& gpu) {
   // Each set and its frames' copies (addSetCopies).
   constexpr uint32_t kAllCopies = 1 + kSetCopies;
   const VkDescriptorPoolSize sizes[] = {{VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 6 * kAllCopies},
-                                        {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 34 * kAllCopies},
+                                        {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 36 * kAllCopies},
                                         {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 3 * kAllCopies},
                                         {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 3 * kAllCopies},
                                         {VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 11 * kAllCopies}};
@@ -368,7 +371,7 @@ bool TerrainPass::create(Gpu& gpu) {
   if (!createCachePass() || !makeCacheTarget({1, 1})) return false;
   walkSet_ = sets[1];
   smokeSet_ = sets[2];
-  if (!addSetCopies(pool_, drawSetLayout_, drawSet_, drawBindings, 32) ||
+  if (!addSetCopies(pool_, drawSetLayout_, drawSet_, drawBindings, kDrawBindings) ||
       !addSetCopies(pool_, walkSetLayout_, walkSet_, walkBindings, kWalkBindings) ||
       !addSetCopies(pool_, smokeSetLayout_, smokeSet_, smokeBindings, 5)) {
     return false;
@@ -3212,7 +3215,7 @@ void TerrainPass::record(VkCommandBuffer cmd, VkExtent2D extent) {
     push.light[1] = static_cast<float>(frame_.skyFloor);
     // bits: box light, voxel AO, PBR (pbr.slang; 8 / 16 / 24 its debug views)
     push.light[2] = (frame_.boxLight ? 1.0f : 0.0f) + (frame_.voxelAO ? 2.0f : 0.0f) + (frame_.pbr ? 4.0f : 0.0f) +
-                    static_cast<float>(8 * std::clamp(frame_.pbrView, 0, 3));
+                    static_cast<float>(8 * (frame_.pbrView <= 3 ? std::max(frame_.pbrView, 0) : 0));  // the mirror view: the texel cache's only
     push.light[3] = static_cast<float>(interior_.dark);
     push.debug[0] = static_cast<float>(skip_);
     push.misc[0] = static_cast<float>(smokeNow_);
@@ -3223,6 +3226,7 @@ void TerrainPass::record(VkCommandBuffer cmd, VkExtent2D extent) {
     GPU_ZONE("sky uploads");
     recordSkyUploads(cmd);  // outside the render pass
   }
+  recordMirrors(cmd, cached);  // after the lights' list (it names lights in it); none packed when the cache doesn't run (nothing writes their texels)
   if (cached) recordCache(cmd, extent, &push, sizeof(push), kPushStages);
   if (drawing) recordRigLight(cmd, &push, sizeof(push));
   VkRenderPassBeginInfo rb{VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO};
@@ -3440,6 +3444,8 @@ void TerrainPass::freeMesh() {
   }
   meshGroups_.clear();
   chunkMeshes_.clear();
+  chunkMirrors_.clear();
+  mirrorRects_.clear();
   meshWhole_ = false;
   retireBuffer(blendVertices_, blendVertexMemory_);
   retireBuffer(blendBuffer_, blendMemory_);
@@ -3496,6 +3502,7 @@ void TerrainPass::remesh() {
     groups.insert({floorDiv(c.first, kMeshGroup), floorDiv(c.second, kMeshGroup)});
   }
   meshWhole_ = world_ != nullptr;
+  refreshMirrors(partial ? &chunks : nullptr);
   for (const auto& g : groups) buildGroup(g);
   indexCount_ = 0;
   meshLo_ = {1e30, 1e30, 1e30}, meshHi_ = {-1e30, -1e30, -1e30};

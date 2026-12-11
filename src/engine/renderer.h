@@ -113,6 +113,7 @@ class Renderer {
   void setInterior(const InteriorFrame& interior) { terrain_.setInterior(interior); }
   uint32_t smokeCubes() const { return terrain_.smokeCubes(); }
   std::string boxLightStats() const { return terrain_.boxLightStats(); }
+  std::string mirrorStats() const { return terrain_.mirrorStats(); }
   void boxLightWalkEveryFrame(int which) { terrain_.setWalkEveryFrame(which); }
 
   void recordOffscreen(VkCommandBuffer cmd, uint32_t frame);

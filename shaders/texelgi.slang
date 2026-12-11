@@ -838,9 +838,9 @@ void reflectMain(uint3 id: SV_DispatchThreadID) {
   const uint sw = table[texelRemap(sa + 1u, TEXEL_SLOTS)];
   const float rough = float((sw >> 24) & 127u) / 127.0;
   if (sw == 0u || rough * rough >= kReflectRoughEnd) return;
-  // A debug view in the blend (sky_view, gi_view, pbr_view's normals or specular): left as it showed it.
+  // A debug view in the blend (sky_view, gi_view, pbr_view's normals, specular or mirror light): left as it showed it.
   const uint view = (params.flags >> 6) & 3u;
-  if ((params.flags & 28u) != 0u || (params.giFlags & 6u) != 0u || view == 1u || view == 2u) return;
+  if ((params.flags & (28u | 256u)) != 0u || (params.giFlags & 6u) != 0u || view == 1u || view == 2u) return;
   const float3 c = float3(asfloat(list[e + 1u]), asfloat(list[e + 2u]), asfloat(list[e + 3u]));
   const uint w = list[e + 4u];
   const float3 n = normalize(float3(snormOf(w), snormOf(w >> 8), snormOf(w >> 16)));
@@ -929,4 +929,77 @@ void reflectMain(uint3 id: SV_DispatchThreadID) {
   const float3 base = float3(halfValue(w0 & 0xFFFFu), halfValue(w0 >> 16), halfValue(w1 & 0xFFFFu)) + add;
   table[texelRemap(d, TEXEL_SLOTS)] = halfBits(base.r) | (halfBits(base.g) << 16);
   table[texelRemap(d + 1u, TEXEL_SLOTS)] = halfBits(base.b) | (w1 & 0xFFFF0000u);
+}
+
+// --- Mirror light (render/mirrors.h, mirrorcommon.slang): each mirror texel's own terms ---
+//
+// What a mirror texel sends doesn't hang on who receives it: its Fresnel at
+// the light's angle (its own _s: F0 or a metal's), its smoothness (its _s
+// red past 128, mirrorShare: a rough texel scatters, it doesn't mirror), where its bumped
+// normal sends the light and the shadow on its way to the light (the sun's
+// as the texel cache's sun, near and far, and the cards; a light's as Tier
+// B's lights', its cone to the flame, and the cards). A thread a packed
+// mirror texel works them out each frame, at its centre, before the texel
+// cache's texels gather them (texellamp.slang mirrorLightAt), so a receiver
+// marches only its own leg to the mirror. A texel that sends nothing keeps 0.
+#include "mirrorcommon.slang"
+
+[shader("compute")]
+[numthreads(64, 1, 1)]
+void mirrorCacheMain(uint3 id: SV_DispatchThreadID) {
+  const uint count = uint(mirrors[0].x);
+  if (id.x >= uint(mirrors[0].y)) return;
+  // Its rectangle: their first texels rise in the list's order.
+  uint r = 0u;
+  for (uint k = 1u; k < count; ++k) {
+    if (uint(mirrors[kMirrorHeader + 4u * k + 2u].w) <= id.x) r = k;
+  }
+  const MirrorRect m = mirrorRect(r);
+  const uint local = id.x - m.base;
+  const uint iv = local / m.nu, iu = local - iv * m.nu;
+  float3 h;
+  h[m.axis] = m.plane;
+  h[m.ua] = m.uv.x + (float(iu) + 0.5) * kTexelMetres;
+  h[m.va] = m.uv.y + (float(iv) + 0.5) * kTexelMetres;
+  uint words[kMirrorWords];
+  for (uint k = 0u; k < kMirrorWords; ++k) words[k] = 0u;
+  // The sun's terms in this texel's slice of the list's (render/terrain_mirrors.cpp: 1 all of them, the list
+  // changed or the field did); else kept as they were. The lights' every frame (they move).
+  const uint slices = max(uint(mirrors[0].z), 1u);
+  const bool sunNow = id.x % slices == params.frame % slices;
+  if (!sunNow) words[0] = mirrorCache[id.x * kMirrorWords], words[1] = mirrorCache[id.x * kMirrorWords + 1u];
+  const HitSurface s = hitSurface(h, m.n, int3(floor(fieldLocal(h - m.n * (0.5 * asfloat(fieldTiles[3]))))));
+  if (s.known) {
+    const Pbr p = pbrAt(m.n, s.T, s.B, s.nm, s.sm, s.albedo, m.n);
+    const float smooth = mirrorShare(p.rough);
+    const float alpha = pbrAlpha(p);
+    if (smooth > 0.0) {
+      const float3 L = params.sun.xyz;
+      const float lb = dot(L, p.n);
+      if (sunNow && (m.mask & kMirrorSunBit) != 0u && lb > 0.0 && dot(L, m.n) > 0.0) {
+        const float3 F = p.f0 + (1.0 - p.f0) * pow(1.0 - lb, 5.0);
+        const float R = asfloat(fieldTiles[9]);
+        float3 vis = fieldSun(h, m.n, L);
+        if (any(vis > 0.0) && anyCasters()) vis *= lightCards(h, h + L * 64.0, 64.0 * R);
+        words[0] = rgbBits(F * smooth * vis);
+        words[1] = mirrorLobeBits(p.n * (2.0 * lb) - L, max(alpha, max(2.0 * R, kPbrMinAlpha)));
+      }
+      for (uint j = 0u; j < kMirrorLights; ++j) {
+        const int li = mirrorLightRow(j);
+        if (li < 0 || (m.mask & (1u << j)) == 0u) continue;
+        const float4 a = fieldLampList[1 + 3 * li], b = fieldLampList[2 + 3 * li];
+        const float3 to = a.xyz - h;
+        const float d = max(length(to), 1e-4);
+        const float3 l = to / d;
+        const float ll = dot(l, p.n);
+        if (ll <= 0.0 || dot(l, m.n) <= 0.0 || d >= b.w) continue;
+        const float3 F = p.f0 + (1.0 - p.f0) * pow(1.0 - ll, 5.0);
+        float3 vis = fieldLampShadow(h, m.n, a.xyz, a.w);
+        if (any(vis > 0.0) && anyCasters()) vis *= lightCards(h, a.xyz, a.w);
+        words[2u + 2u * j] = rgbBits(F * smooth * vis);
+        words[3u + 2u * j] = mirrorLobeBits(p.n * (2.0 * ll) - l, max(alpha, max(a.w / d, kPbrMinAlpha)));
+      }
+    }
+  }
+  for (uint k = 0u; k < kMirrorWords; ++k) mirrorCache[id.x * kMirrorWords + k] = words[k];
 }

@@ -354,7 +354,7 @@ float4 shade(VertexOut in) {
   if (any(lit.lamp > 0.0) && anyCasters() && (skip & (kSkipSpriteShadow | kSkipLampCards)) == 0) {
     lit.lamp *= lampCards(texelCentre(in.world, n), n);
   }
-  if (kFieldSun && fieldLampList[0].x > 0.5 && (skip & kSkipBoxLight) == 0) {
+  if (kFieldSun && (gDeferSun || fieldLampList[0].x > 0.5) && (skip & kSkipBoxLight) == 0) {
     // Tier B's lights through the field (fieldlamp.slang), with the cards;
     // the texel cache's after (texellamp.slang).
     const bool lampCards = anyCasters() && (skip & (kSkipSpriteShadow | kSkipLampCards)) == 0;

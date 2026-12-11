@@ -30,6 +30,7 @@ SidePanel::SidePanel(Host& host, Editor& editor, const Cvar& phone) : host_(host
     cvarControl(cvars, "debug_occupancy", "occupancy");
     cvarControl(cvars, "field_view", "field (tier b)");
     cvarControl(cvars, "gi_view", "GI (tier b)");
+    cvarControl(cvars, "pbr_view", "PBR / mirror light (tier b)");
   });
   addDebugSection("View", [&cvars] {
     cvarControl(cvars, "tier");

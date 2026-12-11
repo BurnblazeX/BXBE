@@ -72,6 +72,7 @@
 #include "engine/render/boxlight.h"
 #include "engine/render/terrain_mesh.h"
 #include "engine/render/image_array.h"
+#include "engine/render/mirrors.h"
 #include "engine/render/rigs.h"
 #include "engine/render/skylight.h"
 #include "engine/vec.h"
@@ -171,7 +172,7 @@ struct TerrainFrame {
   int giView = 0;
   // Tier B's PBR (the `pbr` module: shaders/pbr.slang, LabPBR's _n, _s and _a):
   // on, and its debug view (1 the normals, 2 the specular: F0 red, alpha
-  // green, metal blue; 3 what the specular adds alone).
+  // green, metal blue; 3 what the specular adds alone; 4 the mirror light alone, the texel cache's).
   bool pbr = false;
   int pbrView = 0;
   bool boxLight = true;   // off: the sun unshadowed, the sky open
@@ -219,6 +220,9 @@ class TerrainPass {
   void setNoBoxLight(bool on) { noBoxLight_ = on; }
   // FieldPass::changes: the lights' shadows cached in the texel cache marched again when it moves.
   void setFieldChanges(uint64_t changes) { fieldChanges_ = changes; }
+  // The field's window, metres (min xyz, max xyz): the mirrors packed are those in it.
+  void setFieldBox(const std::array<double, 6>& box) { fieldBox_ = box; }
+  std::string mirrorStats() const;  // the mirror light: rectangles, packed, texels
   // What the field's edits redid (FieldPass::takeEdits), for the sun store: till the next frame's sun.
   void addFieldEdits(bool whole, const std::vector<std::array<int, 6>>& boxes) {
     fieldWhole_ = fieldWhole_ || whole;
@@ -575,6 +579,30 @@ class TerrainPass {
   VkPipeline giPickPipeline_ = VK_NULL_HANDLE, giArgsPipeline_ = VK_NULL_HANDLE, giPipeline_ = VK_NULL_HANDLE;
   VkPipeline giLeafPipeline_ = VK_NULL_HANDLE;  // the leaves ask for their entries (texelgi.slang leafAskMain)
   VkPipeline texelReflectPipeline_ = VK_NULL_HANDLE;  // PBR's reflection rays (texelgi.slang reflectMain)
+  VkPipeline texelMirrorPipeline_ = VK_NULL_HANDLE;   // the mirror texels' terms (texelgi.slang mirrorCacheMain)
+  // Mirror light (render/mirrors.h; Tier B with PBR; terrain_skip 65536 off): the
+  // reflective faces' quads by chunk (from chunkMeshes_), their rectangles,
+  // the frame's packed list (sun set 37) and the mirror texels' cache (38).
+  std::vector<uint8_t> mirrorLayers_;
+  uint64_t mirrorArtGeneration_ = UINT64_MAX;
+  std::map<std::pair<int, int>, std::vector<MirrorQuad>> chunkMirrors_;
+  std::vector<MirrorRect> mirrorRects_;
+  std::vector<float> mirrorPacked_;
+  uint32_t mirrorCount_ = 0, mirrorTexels_ = 0;
+  // The mirror texels' sun terms are kept and redone a kMirrorSlices'th a frame, all
+  // of them when the list's rectangles (mirrorKept_: what places their texels) or the field change.
+  static constexpr int kMirrorSlices = 4;
+  std::vector<float> mirrorKept_;
+  std::array<MirrorLane, kMirrorLights> mirrorLanes_{};  // the mirrored lights' lanes, fading (easeMirrorLanes)
+  std::set<std::string> mirrorSeen_;                     // the lights' keys last frame: one not in it was just lit
+  double mirrorLanesAt_ = -1;                             // the wall clock at the last frame, seconds
+  uint64_t mirrorFieldChanges_ = UINT64_MAX;
+  std::array<double, 6> fieldBox_{};
+  VkBuffer mirrorList_ = VK_NULL_HANDLE, mirrorCache_ = VK_NULL_HANDLE;
+  VmaAllocation mirrorListMemory_ = VK_NULL_HANDLE, mirrorCacheMemory_ = VK_NULL_HANDLE;
+  // The chunks' quads again (those given, or all) and the rectangles from them.
+  void refreshMirrors(const std::set<std::pair<int, int>>* chunks);
+  void recordMirrors(VkCommandBuffer cmd, bool cached);  // the frame's list up (after the lights' list; none unless cached: the texel cache runs)
   bool leafAskSet_ = false;                     // the sun set's 13 holds the leaf quads
   VkQueryPool stepQueries_ = VK_NULL_HANDLE;  // profiling: the cache's steps
   uint32_t stepsWritten_ = 0;  // a bit a set of queries (kRetireFrames of them)

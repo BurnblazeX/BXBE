@@ -100,7 +100,9 @@ add_library(bxbe_engine STATIC
   src/engine/render/terrain.cpp
   src/engine/render/terrain_smoke.cpp
   src/engine/render/terrain_rigs.cpp
+  src/engine/render/terrain_mirrors.cpp
   src/engine/render/rigs.cpp
+  src/engine/render/mirrors.cpp
   src/engine/render/terrain_interior.cpp
   src/engine/render/terrain_cache.cpp
   src/engine/render/terrain_sunmap.cpp
@@ -259,7 +261,7 @@ add_executable(bxbe_tests tests/main.cpp tests/tier_tests.cpp tests/store_tests.
                           tests/terrain_tests.cpp tests/boxlight_tests.cpp tests/art_tests.cpp
                           tests/perf_tests.cpp tests/smoke_tests.cpp tests/model_tests.cpp
                           tests/interior_tests.cpp tests/edit_tests.cpp tests/icon_tests.cpp
-                          tests/tree_tests.cpp tests/field_tests.cpp tests/sky_tests.cpp tests/rig_tests.cpp tests/gait_tests.cpp)
+                          tests/tree_tests.cpp tests/field_tests.cpp tests/sky_tests.cpp tests/rig_tests.cpp tests/gait_tests.cpp tests/mirror_tests.cpp)
 target_link_libraries(bxbe_tests PRIVATE bxbe_engine doctest::doctest)
 target_compile_definitions(bxbe_tests PRIVATE BXBE_SOURCE_DIR="${CMAKE_SOURCE_DIR}")
 add_test(NAME bxbe_tests COMMAND bxbe_tests)

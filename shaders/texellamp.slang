@@ -24,6 +24,8 @@
 #define FIELD_LAMP_PBR
 #include "fieldlamp.slang"
 #include "skycommon.slang"
+#include "mirrorcommon.slang"
+
 
 [shader("compute")]
 [numthreads(64, 1, 1)]
@@ -41,8 +43,17 @@ void lampMain(uint3 id: SV_DispatchThreadID) {
   const uint sa = (params.mask + 1u) * 28u + slot * 4u;
   if ((params.flags & 32u) != 0u) gLampPbr = pbrFromBits(table[texelRemap(sa, TEXEL_SLOTS)], table[texelRemap(sa + 1u, TEXEL_SLOTS)], n, normalize(sky.camera.xyz - c));
   // Every listed texel, lit or not: a lane out of its light's reach is emptied (fieldlamp.slang).
-  const float3 lamp = fieldLampsAt(c, n, (p1 >> 16) != 0u);
+  float3 lamp = fieldLampList[0].x > 0.5 ? fieldLampsAt(c, n, (p1 >> 16) != 0u) : float3(0.0, 0.0, 0.0);
   if (gLampPbr.on) table[texelRemap(sa + 3u, TEXEL_SLOTS)] = rgbBits(gLampSpec);  // the highlights (not the sprites' contact shade: the part has it folded in)
+  // The mirror light (mirrorcommon.slang); pbr_view mirror shows it alone, as the light on albedo 0.5 grey (texelsun.slang blendMain).
+  const float3 mirrored = any(part > 0.0) || (params.flags & kMirrorViewFlag) != 0u
+                              ? mirrorLightAt(c, n, gLampPbr.on ? gLampPbr.n : n, (p1 >> 16) != 0u, params.sun.xyz, params.sunLight)
+                              : float3(0.0, 0.0, 0.0);
+  if ((params.flags & kMirrorViewFlag) != 0u) {
+    table[texelRemap(sa + 3u, TEXEL_SLOTS)] = rgbBits(mirrored * (0.5 / kPbrPi));
+    return;
+  }
+  lamp += mirrored;
   if (!any(lamp > 0.0) || !any(part > 0.0)) return;
   const uint d = params.data + slot * 4u;
   const uint w0 = table[texelRemap(d, TEXEL_SLOTS)], w1 = table[texelRemap(d + 1u, TEXEL_SLOTS)];

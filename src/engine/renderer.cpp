@@ -605,6 +605,13 @@ void Renderer::update(bool watchShaders) {
   const bool fieldSun = modules_.active("fieldsun") && field_.tilesBuffer();
   terrain_.setField(fieldSun ? field_.tilesBuffer() : VK_NULL_HANDLE, fieldSun ? field_.bricksBuffer() : VK_NULL_HANDLE);
   terrain_.setFieldChanges(field_.changes());
+  if (fieldSun && field_.field()) {
+    const Field& f = *field_.field();
+    const Vec3 o = f.origin();
+    const auto d = f.dims();
+    const double v = f.layout.voxelMetres();
+    terrain_.setFieldBox({o.x, o.y, o.z, o.x + d[0] * v, o.y + d[1] * v, o.z + d[2] * v});
+  }
   const FieldPass::Edits edits = field_.takeEdits();
   terrain_.addFieldEdits(edits.whole, edits.boxes);
   if (watchShaders) shaders_.poll();

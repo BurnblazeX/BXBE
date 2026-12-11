@@ -175,8 +175,9 @@ bool TerrainPass::createCachePass() {
   // GI's surface cache (27, gicommon.slang); the sheets (28: GI's rays that hit a card, writeLampSet);
   // the leaf quads (13: GI's leaf asks, writeLeaves); the sky's view (20: PBR's reflections that get out, texelgi.slang reflectMain);
   // what a reflection hits (writeReflectSet): the model faces (29) and their index (30), the art (31), its maps (32), the model atlas (33), its maps (34);
-  // the rigs' faces and their texels' light (35) and skins (36): reflections and GI's rays that hit one (writeRigKernelSet).
-  VkDescriptorSetLayoutBinding sb[22] = {};
+  // the rigs' faces and their texels' light (35) and skins (36): reflections and GI's rays that hit one (writeRigKernelSet);
+  // the mirror light's list (37) and its mirror texels' cache (38: mirrorcommon.slang).
+  VkDescriptorSetLayoutBinding sb[24] = {};
   for (uint32_t i = 0; i < 6; ++i) {
     sb[i] = {i < 4 ? i : 17 + i, i == 4 ? VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER : VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1,
              VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
@@ -195,7 +196,9 @@ bool TerrainPass::createCachePass() {
   }
   sb[20] = {35, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
   sb[21] = {36, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
-  dsl.bindingCount = 22;
+  sb[22] = {37, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
+  sb[23] = {38, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
+  dsl.bindingCount = 24;
   dsl.pBindings = sb;
   if (vkCreateDescriptorSetLayout(dev, &dsl, nullptr, &sunSetLayout_) != VK_SUCCESS) return false;
   const VkPushConstantRange sunPush{VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(SunPush)};
@@ -207,7 +210,7 @@ bool TerrainPass::createCachePass() {
   if (vkCreatePipelineLayout(dev, &pl, nullptr, &sunLayout_) != VK_SUCCESS) return false;
   constexpr uint32_t kAllCopies = 1 + kSetCopies;  // each set and its frames' copies
   const VkDescriptorPoolSize sizes[] = {{VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 9 * kAllCopies},
-                                        {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 14 * kAllCopies},
+                                        {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 16 * kAllCopies},
                                         {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 2 * kAllCopies},
                                         {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1 * kAllCopies}};
   VkDescriptorPoolCreateInfo dp{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
@@ -224,7 +227,7 @@ bool TerrainPass::createCachePass() {
   }
   da.pSetLayouts = &sunSetLayout_;
   return vkAllocateDescriptorSets(dev, &da, &sunSet_) == VK_SUCCESS && addSetCopies(insertPool_, insertSetLayout_, insertSet_, b, 4) &&
-         addSetCopies(insertPool_, sunSetLayout_, sunSet_, sb, 22);
+         addSetCopies(insertPool_, sunSetLayout_, sunSet_, sb, 24);
 }
 
 bool TerrainPass::buildInsertPipeline(const ShaderLibrary& shaders, const PipelineCache& cache) {
@@ -256,6 +259,7 @@ bool TerrainPass::buildInsertPipeline(const ShaderLibrary& shaders, const Pipeli
                             std::pair{"texel.blend", &texelBlendPipeline_}, std::pair{"texel.sky", &texelSkyPipeline_},
                             std::pair{"texel.gipick", &giPickPipeline_}, std::pair{"texel.giargs", &giArgsPipeline_},
                             std::pair{"texel.gileaf", &giLeafPipeline_}, std::pair{"texel.reflect", &texelReflectPipeline_},
+                            std::pair{"texel.mirror", &texelMirrorPipeline_},
                             std::pair{"texel.gi", &giPipeline_}}) {
     cp.stage.module = shaders.module(name);
     cp.stage.pSpecializationInfo = scaleSpecialization();
@@ -340,6 +344,14 @@ bool TerrainPass::makeCacheTarget(VkExtent2D extent) {
     log::error("texel cache: no memory for GI's {} slots", giSlots_);
     return false;
   }
+  // The mirror light's list and its mirror texels' cache (render/mirrors.h).
+  if (!buffer(VkDeviceSize{4 * 4} * (kMirrorHeader + kMaxMirrors * kMirrorRectFloat4s), VK_BUFFER_USAGE_TRANSFER_DST_BIT, &mirrorList_,
+              &mirrorListMemory_) ||
+      !buffer(VkDeviceSize{4} * kMirrorTexels * kMirrorWords, 0, &mirrorCache_, &mirrorCacheMemory_)) {
+    log::error("texel cache: no memory for the mirror light");
+    return false;
+  }
+  mirrorPacked_.clear(), mirrorKept_.clear();  // the new list goes up, and every mirror texel is worked out
   {
     VkBufferCreateInfo bi{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
     bi.size = 64;
@@ -403,6 +415,18 @@ bool TerrainPass::makeCacheTarget(VkExtent2D extent) {
     gw[i].pBufferInfo = &giInfo;
   }
   vkUpdateDescriptorSets(dev, 2, gw, 0, nullptr);
+  // The mirror light's list and cache: the kernels' 37, 38, and the draws' (rig.slang lightMain).
+  const VkDescriptorBufferInfo mirrorInfos[2] = {{mirrorList_, 0, VK_WHOLE_SIZE}, {mirrorCache_, 0, VK_WHOLE_SIZE}};
+  VkWriteDescriptorSet mw[4] = {};
+  for (int i = 0; i < 4; ++i) {
+    mw[i].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+    mw[i].dstSet = i < 2 ? sunSet_ : drawSet_;
+    mw[i].dstBinding = 37 + static_cast<uint32_t>(i % 2);
+    mw[i].descriptorCount = 1;
+    mw[i].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+    mw[i].pBufferInfo = &mirrorInfos[i % 2];
+  }
+  vkUpdateDescriptorSets(dev, 4, mw, 0, nullptr);
   writeField();  // the sun kernel's field
   writeSunMap();  // and the sun map
   writeLampSet();  // and the lamp kernel's lights and cards
@@ -466,6 +490,10 @@ void TerrainPass::freeCacheTarget() {
   if (gi_) vmaDestroyBuffer(gpu_->allocator, gi_, giMemory_);
   if (giRead_) vmaDestroyBuffer(gpu_->allocator, giRead_, giReadMemory_);
   gi_ = giRead_ = VK_NULL_HANDLE, giMemory_ = giReadMemory_ = VK_NULL_HANDLE;
+  if (mirrorList_) vmaDestroyBuffer(gpu_->allocator, mirrorList_, mirrorListMemory_);
+  if (mirrorCache_) vmaDestroyBuffer(gpu_->allocator, mirrorCache_, mirrorCacheMemory_);
+  mirrorList_ = mirrorCache_ = VK_NULL_HANDLE, mirrorListMemory_ = mirrorCacheMemory_ = VK_NULL_HANDLE;
+  mirrorCount_ = mirrorTexels_ = 0;
   giReadMapped_ = nullptr;
   giSlots_ = 0;
   table_ = pixelSlots_ = VK_NULL_HANDLE;
@@ -486,7 +514,7 @@ void TerrainPass::destroyCache() {
   if (insertPipeline_) vkDestroyPipeline(dev, insertPipeline_, nullptr);
   for (VkPipeline* p : {&evictPipeline_, &argsPipeline_, &texelPickPipeline_, &workArgsPipeline_, &texelSunPipeline_,
                         &texelBlendPipeline_, &texelSkyPipeline_, &texelLampPipeline_, &texelGlassLampPipeline_, &giPickPipeline_, &giArgsPipeline_,
-                        &giPipeline_, &giLeafPipeline_, &texelReflectPipeline_}) {
+                        &giPipeline_, &giLeafPipeline_, &texelReflectPipeline_, &texelMirrorPipeline_}) {
     if (*p) vkDestroyPipeline(dev, *p, nullptr);
     *p = VK_NULL_HANDLE;
   }
@@ -760,11 +788,20 @@ void TerrainPass::recordCache(VkCommandBuffer cmd, VkExtent2D extent, const void
     const bool pbr = frame_.pbr && (skip_ & 8192u) == 0;  // terrain_skip 8192: PBR's maps and highlights
     sp.flags = (frame_.skyOcclusion ? 1u : 0u) | (fieldChanges_ != skyChanges_ ? 2u : 0u) |
                (frame_.skyView == 1 ? 4u : frame_.skyView == 2 ? 8u : frame_.skyView == 3 ? 16u : 0u) |
-               (pbr ? 32u | (static_cast<uint32_t>(std::clamp(frame_.pbrView, 0, 3)) << 6) : 0u);
+               (pbr ? 32u | (static_cast<uint32_t>(frame_.pbrView <= 3 ? std::max(frame_.pbrView, 0) : 0) << 6) : 0u) |
+               (pbr && frame_.pbrView == 4 ? 256u : 0u);  // pbr_view mirror (mirrorcommon.slang kMirrorViewFlag)
     skyChanges_ = fieldChanges_;
     const VkDescriptorSet sunSets[2] = {bound(sunSet_), bound(smokeSet_)};
     vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, sunLayout_, 0, 2, sunSets, 0, nullptr);
     vkCmdPushConstants(cmd, sunLayout_, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof sp, &sp);
+    // The mirror texels' own terms (texelgi.slang mirrorCacheMain), before the lamp pass gathers them;
+    // the barriers after the lists order them.
+    const bool mirrors = pbr && mirrorTexels_ > 0 && texelMirrorPipeline_;
+    if (mirrors) {
+      GPU_ZONE("texel: mirrors");
+      vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, texelMirrorPipeline_);
+      vkCmdDispatch(cmd, (mirrorTexels_ + 63) / 64, 1, 1);
+    }
     {
       GPU_ZONE("texel: lists");
       vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, argsPipeline_);
@@ -799,8 +836,8 @@ void TerrainPass::recordCache(VkCommandBuffer cmd, VkExtent2D extent, const void
       vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, texelSkyPipeline_);
       vkCmdDispatchIndirect(cmd, list_, (VkDeviceSize{workAt()} + 8 + slots_ + 4) * 4);
     }
-    // The lights (texellamp.slang), every listed texel, while there are any.
-    if (!fieldLamps_.empty() && texelLampPipeline_) {
+    // The lights (texellamp.slang), every listed texel, while there are any, and the mirror light (or its view).
+    if ((!fieldLamps_.empty() || mirrors || (sp.flags & 256u) != 0u) && texelLampPipeline_) {
       GPU_ZONE("texel: lamps");
       vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, texelLampPipeline_);
       vkCmdDispatchIndirect(cmd, list_, 16);
