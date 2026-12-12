@@ -69,7 +69,7 @@ TEST_CASE("terrain art: sides, tops and bottoms in one array, white first") {
   CHECK(!art.missingArt);
 }
 
-TEST_CASE("terrain art: each face's _n, _s and _a in its layer; a metal keeps its own colour") {
+TEST_CASE("terrain art: each face's _n, _s and _a in its layer; a metal takes its _a too") {
   const auto dir = scratch("pbr");
   writeSolid(dir / "artTestPlate.png", 24, 24, 255);  // grey 200
   std::vector<uint8_t> n(24 * 24 * 4), s(24 * 24 * 4), a(24 * 24 * 4, 90);
@@ -93,7 +93,7 @@ TEST_CASE("terrain art: each face's _n, _s and _a in its layer; a metal keeps it
   const size_t top = static_cast<size_t>(art.layerFor(plate, 2)) * 24 * 24 * 4;
   CHECK(art.normals[side] == 255);
   CHECK(art.specular[side + 1] == 230);
-  CHECK(art.shaded[side] == 200);      // iron: its albedo is its F0, so the main art stays
+  CHECK(art.shaded[side] == 90);       // iron: the _a too (its tint)
   CHECK(art.shaded[side + 4] == 90);   // stone: the _a
   CHECK(art.shaded[side + 7] == 255);  // the main art's alpha
   CHECK(art.normals[top] == 128);      // the top has no maps: flat, rough
@@ -103,7 +103,7 @@ TEST_CASE("terrain art: each face's _n, _s and _a in its layer; a metal keeps it
   CHECK(art.problems.size() == 1);  // the ghost's map
 }
 
-TEST_CASE("LabPBR's specular decodes as WebBXB's materials.js") {
+TEST_CASE("LabPBR's specular decodes as WebBXB's materials.js, the preset metals tinted by their albedo") {
   const uint8_t stone[4] = {48, 10, 0, 255}, iron[4] = {196, 230, 0, 255}, mirror[4] = {255, 10, 0, 255},
                 gold[4] = {255, 240, 0, 255};
   const LabSpecular st = decodeSpecular(stone);
@@ -114,6 +114,8 @@ TEST_CASE("LabPBR's specular decodes as WebBXB's materials.js") {
   CHECK(ir.metal);
   CHECK(ir.f0[0] == doctest::Approx(0.5312).epsilon(0.001));
   CHECK(ir.f0[2] == doctest::Approx(0.4958).epsilon(0.001));
+  const LabSpecular cast = decodeSpecular(iron, {0.03, 0.03, 0.04});  // cast iron: dark art, dark metal
+  CHECK(cast.f0[0] == doctest::Approx(0.5312 * 0.03).epsilon(0.001));
   CHECK(decodeSpecular(mirror).alpha == 0);
   const LabSpecular au = decodeSpecular(gold, {0.9, 0.6, 0.2});
   CHECK(au.metal);

@@ -24,8 +24,10 @@
 //   23 GI's bounce   1            19
 //   8  lanes 0-3     4            20
 //   24 lanes 4-7     4            24
-// slots is a power of two; the table is 32 words a slot either way.
-static const uint kTexelBlock = 28u;
+//   32 the lobe      4            28   (texelgi.slang reflectMain / reflectResolveMain)
+// slots is a power of two; the table is 36 words a slot either way (a block of
+// 32, 128 bytes: a slot's words share a cache line or two).
+static const uint kTexelBlock = 32u;
 
 uint texelRemap(uint a, uint slots) {
   if (a < 4u * slots) return a;
@@ -35,7 +37,7 @@ uint texelRemap(uint a, uint slots) {
   if (run < 16u || run >= 24u) {
     start = run & ~3u;
     wordsShift = 2u;
-    at = start == 4u ? 0u : start == 8u ? 20u : start == 12u ? 13u : start == 24u ? 24u : 4u;
+    at = start == 4u ? 0u : start == 8u ? 20u : start == 12u ? 13u : start == 24u ? 24u : start == 32u ? 28u : 4u;
   } else if (run == 17u || run == 18u) {
     start = 17u;
     wordsShift = 1u;

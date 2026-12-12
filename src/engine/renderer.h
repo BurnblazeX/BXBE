@@ -48,6 +48,9 @@ class Renderer {
   VkExtent2D sceneExtent() const { return graph_.extent(); }
   // Parts of the terrain's shading left out, for profiling (terrain.slang's kSkip*).
   void setTerrainSkip(uint32_t mask) { terrain_.setSkip(mask); }
+  void setGlassGlare(int glare) { terrain_.setGlassGlare(glare); }
+  void setGlassView(int layers, bool dispersion) { terrain_.setGlassView(layers, dispersion); }
+  void setReflectRough(bool on) { terrain_.setReflectRough(on); }
   // Once a frame, before recording: shader watching and pipeline rebuilds.
   void update(bool watchShaders);
   bool reloadShaders();
@@ -69,6 +72,7 @@ class Renderer {
   // Tier B's field (the `field` module, render/field_pass.h): its debug view, and what it holds.
   void setFieldView(FieldView view) { field_.setView(view); }
   void setSun(SunShadow mode, double angular, double glassAngular) { field_.setSun(mode, angular, glassAngular); }
+  void setGlassCaustics(double strength) { field_.setCaustics(strength); }
   std::string texelCacheSummary() const { return terrain_.cacheSummary(); }
   // Tier B's far sun shadow (render/terrain_sunmap.cpp): side -1 off, 0 hard, else 4, 6, 8.
   void setSunMap(int side) { terrain_.setSunMap(side); }
@@ -81,12 +85,18 @@ class Renderer {
   void setGI(double strength, double floor, int slices, int view, double hz) {
     giStrength_ = strength, giFloor_ = floor, giSlices_ = slices, giView_ = view, giHz_ = hz;
   }
+  // GI's distance levels (gicommon.slang giLevelAt): an entry kept to about this many pixels high on
+  // screen, coarser farther off; 0 keeps every entry a Grid face.
+  void setGILevelPixels(double px) { giLevelPx_ = px; }
+  // GI's cascades (texelgi.slang): each level's rays its own interval, the next level's light past it.
+  void setGICascades(bool on) { giCascades_ = on; }
   // The last frame's length (the frame loop's), for the work spread by rate (GI's slices).
   void noteFrameMs(double ms);
   int giSlicesNow() const { return giSlicesNow_; }
   std::string giSummary() const { return terrain_.giSummary(); }
   // Tier B's PBR (the `pbr` module): its debug view (0 off, 1 the normals, 2 the specular, 3 what it adds alone).
   void setPbrView(int view) { pbrView_ = view; }
+  void setGlassDebugView(int view) { glassDebugView_ = view; }
   std::string sunMapSummary() const { return terrain_.sunMapSummary(); }
   // Tone mapping (Tier B and up, the `tonemap` module): AgX's look; the
   // exposure, fixed or (the `autoexposure` module) metered and eased.
@@ -160,9 +170,11 @@ class Renderer {
   double giStrength_ = 1;
   double giFloor_ = 0.05;
   int giSlices_ = 2, giView_ = 0, giSlicesNow_ = 2;
-  double giHz_ = 0, frameMsEased_ = 0;
+  double giHz_ = 0, frameMsEased_ = 0, giLevelPx_ = 16;
+  bool giCascades_ = false;
   static constexpr int kGiMaxSlices = 8;
   int pbrView_ = 0;
+  int glassDebugView_ = 0;
   Exposure exposure_;
   double exposureEV_ = 0, exposureTarget_ = 0, meteredLog2_ = 0;
   bool metered_ = false;

@@ -15,7 +15,8 @@ struct Params {
   uint width, height, mask, frame;  // the picture; the table's slots less one (a power of two); a count of frames
   uint keep, restart, lamps, lampsHi;  // frames a slot stays unseen; 1: every slot's rays forgotten; where the lights' shadows start (lanes 0-3, 4-7)
   uint full, first;  // evictMain: 1 every slot (claims emptied too), else only the slots from first (a slice)
-  uint glass, pad;   // insertMain: 1 the nearest glass's keys too (binding 3), their pixels' slots from 2 x slots
+  uint glass, missAt;  // insertMain: 1 the nearest glass's keys too (binding 3), their pixels' slots from 2 x slots;
+                       // where in pixelSlot the keys that found no slot are counted (render/terrain_cache.cpp: the table too full)
 };
 [[vk::push_constant]] ConstantBuffer<Params> params;
 #include "texelslot.slang"
@@ -42,14 +43,17 @@ uint findSlot(uint2 key) {
   return kNoSlot;
 }
 
-// A 2 x 2 block's keys into the table, their pixels' slots from offset.
+// A 2 x 2 block's keys into the table, their pixels' slots from offset. A
+// claim takes the pixel's own index, the glass's too: the glass key pass keys
+// only a glass face's see-through texels and the key pass the rest, so no slot
+// is claimed by both (and the glass's from 2 x slots would pass the claims' 2^23).
 void insertBlock(Texture2D<uint2> from, uint2 base, uint offset) {
   uint2 lastKey = uint2(0u, 0u);
   uint lastSlot = kNoSlot;
   for (uint k = 0u; k < 4u; ++k) {
     const uint2 at = base + uint2(k & 1u, k >> 1);
     if (at.x >= params.width || at.y >= params.height) continue;
-    const uint pixel = offset + at.y * params.width + at.x;
+    const uint own = at.y * params.width + at.x, pixel = offset + own;
     const uint2 key = from.Load(int3(at, 0));
     uint slot = kNoSlot;
     if (key.y != 0u) {
@@ -57,7 +61,8 @@ void insertBlock(Texture2D<uint2> from, uint2 base, uint offset) {
         slot = lastSlot;  // claimed already by a lower pixel of this block
       } else {
         slot = findSlot(key);
-        if (slot != kNoSlot) InterlockedMax(table[texelRemap(slot * 4u + 1u, TEXEL_SLOTS)], texelClaim(pixel, params.frame));
+        if (slot != kNoSlot) InterlockedMax(table[texelRemap(slot * 4u + 1u, TEXEL_SLOTS)], texelClaim(own, params.frame));
+        else InterlockedAdd(pixelSlot[params.missAt], 1u);
         lastKey = key;
         lastSlot = slot;
       }
@@ -95,6 +100,7 @@ void evictMain(uint3 id: SV_DispatchThreadID) {
     for (uint i = 0u; i < 4u; ++i) table[texelRemap(params.lampsHi + s * 4u + i, TEXEL_SLOTS)] = 0u;
     for (uint i = 0u; i < 4u; ++i) table[texelRemap(params.lamps + (params.mask + 1u) * 4u + s * 4u + i, TEXEL_SLOTS)] = 0u;  // the sky's
     table[texelRemap((params.mask + 1u) * 23u + s, TEXEL_SLOTS)] = 0u;  // GI's bounce, eased (texelsun.slang blendMain)
+    table[texelRemap((params.mask + 1u) * 32u + s * 4u + 3u, TEXEL_SLOTS)] = 0u;  // the lobe's history (texelgi.slang reflectResolveMain)
   } else if (params.restart != 0u) {
     table[texelRemap(s * 4u + 3u, TEXEL_SLOTS)] = 0u;
   }

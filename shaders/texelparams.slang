@@ -16,7 +16,10 @@ struct Params {
   uint skyAt;    // where the slots' sky words start (12 x slots)
   uint slices;   // the sun's slices (low 8 bits), the sky's (next 8): a stale texel's sun, a texel's sky rays, a frame in so many
   uint flags;    // 1 the sky's occlusion on; 2 the field changed (the sky's histories cut short); 4 / 8 / 16 show V / the AO / the lit ground;
-                 // 32 PBR on (pbr.slang); bits 6-7 pbr_view (1 the normals, 2 the specular, 3 what it adds); 256 pbr_view mirror
+                 // 32 PBR on (pbr.slang); bits 6-7 pbr_view (1 the normals, 2 the specular, 3 what it adds); 256 pbr_view mirror;
+                 // 512 glass_layers 2 (glassMain: a second pane refracted), 1024 glass_dispersion;
+                 // bits 11-13 glass_view (1 path, 2 thickness, 3 through, 4 reflect: glassMain; 5 sun: blendMain);
+                 // 16384 reflect_rough (texelgi.slang reflectMain / reflectResolveMain: the lobe's rays)
   uint tintAt;   // where the slots' glass tints start (16 x slots)
   uint fieldEpoch;  // the epoch the field was last built in (the glass's tint: its disc rays again)
   uint boxCount;   // the edits this frame (render/terrain_cache.cpp kSunEditBoxes at most)

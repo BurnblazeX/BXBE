@@ -580,9 +580,10 @@ void Renderer::setScene(const World* world, const TerrainFrame& frame) {
   f.boxLight = f.boxLight && modules_.active("boxlight");
   f.voxelAO = modules_.active("voxelao");
   f.gi = modules_.active("gi");
-  f.giStrength = giStrength_, f.giFloor = giFloor_, f.giSlices = giSlicesNow_, f.giView = giView_;
+  f.giStrength = giStrength_, f.giFloor = giFloor_, f.giSlices = giSlicesNow_, f.giView = giView_, f.giLevelPx = giLevelPx_, f.giCascades = giCascades_;
   f.pbr = modules_.active("pbr");
   f.pbrView = pbrView_;
+  f.glassView = glassDebugView_;
   terrain_.setFrame(f);
   field_.setWorld(world);
   field_.setFrame(f.viewProjection, f.focus);

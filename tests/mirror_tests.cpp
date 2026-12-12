@@ -62,6 +62,22 @@ TEST_CASE("mirrors: a reflective floor merges into one rectangle") {
   CHECK(dims[0] == static_cast<uint32_t>(5 * kModelUnits));
 }
 
+TEST_CASE("mirrors: glass's faces glare only when asked (glass_glare)") {
+  TerrainMesh m;
+  addTop(m, 0, 0, 0, 1);
+  addTop(m, 1, 0, 0, 1);
+  // The second top as a translucent face: into the blend list.
+  m.blendIndices.assign(m.indices.end() - 6, m.indices.end());
+  m.indices.resize(m.indices.size() - 6);
+  std::vector<MirrorQuad> quads;
+  mirrorQuads(m, {0, 1}, quads);
+  CHECK(quads.size() == 1);
+  quads.clear();
+  mirrorQuads(m, {0, 1}, quads, true);
+  CHECK(quads.size() == 2);
+  CHECK(mergeMirrors(quads).size() == 1);  // coplanar with the opaque face: one rectangle
+}
+
 TEST_CASE("mirrors: an L of faces makes two rectangles, a hole is left out") {
   TerrainMesh m;
   for (int x = 0; x < 3; ++x) {

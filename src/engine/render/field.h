@@ -16,7 +16,15 @@
 // pane is glass entered from outside glass. Each glass material keeps its six
 // faces' images in the glass pool (kTextureTexels square each, linear RGB8,
 // laid out by the face's tangents as the terrain mesh lays its texels), white
-// where it's clear; without art, white.
+// where it's clear; without art, white. Its solid texels (textures.h
+// kSolidAlpha: a stained window's frame) are kGlassSolidTexel: a pane entered
+// through one lets nothing through, and a march asked to (glassStops: rays
+// that bring back what they meet, GI's and the reflections') stops there, a
+// hit on the glass's cell, whose surface (the cell map) is its material's.
+// Caustics (WebBXB's): a sun or light march through glass is brightened or
+// dimmed by 1 + strength x the metres from the ray's start to the pane x the
+// divergence of the entry texel's normal map (its neighbours'), within
+// kCausticLow-kCausticHigh: a bump focuses, flat glass casts none.
 //
 // Stored as a shallow brick map: a tile (block) is n x n x n BRICKS of b x b x b
 // voxels (n b = the field density, b at most 8: 3 of 8 at 24, one a Grid
@@ -25,14 +33,15 @@
 // the bricks full (every voxel solid, nothing stored); then the Grid cells
 // holding leaves, a bit each (block.h cellAt), and those holding glass; then
 // the glass's images (its material's number + 1 in the glass pool; 0 none:
-// white); after the band's words (below), the albedos GI's surface cache
+// white; with kGlassMapBit, a cell map's word + 1 in the surface pool, a u16
+// a Grid cell: each glass cell's material's); after the band's words (below), the albedos GI's surface cache
 // lights a face with (texelgi.slang): its block's material's slot in the
 // surface pool (its record's word + 1; 0 none) and the mean of its models'
 // textures (linear RGB8, the top byte 1; 0 none), its leaves'; then its Grid
 // cells' surfaces: 0 when its opaque parts are one material and it has no
 // model cubes (the block's slot stands for every cell), else a cell map's
 // word + 1 in the surface pool (a u16 a Grid cell, cellAt order: its part's
-// material's slot, 0 none: air, glass, leaves or a model's cube). The surface
+// material's slot, a glass cell its glass's; 0 none: air, leaves or a model's cube). The surface
 // pool: a material's record is kSurfaceWords, its six faces' mean albedo
 // (linear RGB8, kKnownAlbedo set) then its six faces' art layers (u16 each,
 // TerrainArt::layerFor: a reflection's texel, texelgi.slang reflectMain);
@@ -112,6 +121,14 @@ double sunPenumbraCapVoxels(double voxelMetres);
 inline constexpr int kDistWords = 64;  // u32s of a band brick: 4 bits a voxel  // tile columns a side of a group (its top skips them together)  // u32s of a brick: 512 bits
 inline constexpr uint32_t kNoBricks = 0xFFFFFFFF;
 inline constexpr uint32_t kKnownAlbedo = 0x01000000;  // an albedo word's top byte: set
+// A glass image's texel: linear RGB8, and in its top byte its normal map's
+// divergence (signed, kGlassDivScale a unit: the caustics) or kGlassSolidTexel's.
+inline constexpr uint32_t kGlassSolidTexel = 0x80000000;  // solid (its RGB 0): the top byte 0x80 alone
+inline constexpr double kGlassDivScale = 63;
+inline constexpr double kCausticLow = 0.25, kCausticHigh = 2;  // the caustics' range (WebBXB's 0.25-3: 2 fits the kept tints)
+inline bool glassTexelSolid(uint32_t c) { return (c >> 24) == 0x80u; }
+inline double glassTexelDiv(uint32_t c) { return glassTexelSolid(c) ? 0 : static_cast<int8_t>(c >> 24) / kGlassDivScale; }
+inline constexpr uint32_t kGlassMapBit = 0x80000000;      // a tile's glass images word: a cell map's
 inline constexpr int kSurfaceWords = 9;  // a material's record in the surface pool: six albedos, six u16 layers
 // How much light a metre of leaves lets through, as exp(-k metres): kLeafPass a box light cell.
 double leafExtinction();
@@ -184,10 +201,36 @@ struct FieldHit {
 // From o (local voxels) along dir (unit), at most maxT along it and maxSteps
 // steps. coneR: the cone's radius a voxel along (tan of its half angle); 0
 // marches the ray alone. The cone reads the band's voxels it crosses while
-// R t is inside the band.
-FieldHit marchField(const Field& f, const Vec3& o, const Vec3& dir, double maxT, int maxSteps = 4096, double coneR = 0);
+// R t is inside the band. caustics: their strength (glass_caustics) on a sun
+// or light's march; 0 none. glassStops: a pane entered through a solid texel is
+// a hit (else it lets nothing through and the march ends there, unhit).
+FieldHit marchField(const Field& f, const Vec3& o, const Vec3& dir, double maxT, int maxSteps = 4096, double coneR = 0,
+                    bool glassStops = false, double caustics = 0);
 // The same walk a voxel at a time, reading solid(): the reference marchField skips through.
-FieldHit marchFieldPlain(const Field& f, const Vec3& o, const Vec3& dir, double maxT, int maxSteps = 1 << 20);
+FieldHit marchFieldPlain(const Field& f, const Vec3& o, const Vec3& dir, double maxT, int maxSteps = 1 << 20,
+                         bool glassStops = false, double caustics = 0);
+
+// The walk through glass (shaders/fieldcommon.slang fieldGlassWalk, line for
+// line; WebBXB boxgrid.js walkThroughGlass): from o (local voxels, in a glass
+// cell) along dir (unit, refracted in), Grid cell to Grid cell while they're
+// glass. Leaving one for a cell that isn't: the texel of the face it would
+// leave by solid ends it there (Frame); else it refracts out (ior, glass to
+// air), less that face's Fresnel (f0, Schlick on the air side's angle), or
+// past the critical angle reflects back in, up to kGlassBounces times (more:
+// Trapped). At most kGlassWalkCells cells.
+inline constexpr int kGlassWalkCells = 32;
+inline constexpr int kGlassBounces = 4;
+struct GlassWalk {
+  enum End { Out, Frame, Trapped } end = Trapped;
+  Vec3 p;           // where it ended (on the face it left by)
+  Vec3 dir;         // its way out, refracted; else the way it was going
+  int axis = 0;     // the face's axis
+  Vec3 nOut;        // the face's outward normal
+  double len = 0;   // voxels walked in the glass
+  double pass = 1;  // what the face it left by let through (1 - F)
+  int bounces = 0;
+};
+GlassWalk glassWalk(const Field& f, const Vec3& o, const Vec3& dir, double ior, double f0);
 
 // The world's field: in the region given, else the box light's (round centre,
 // block x z). art: the glass's colours; without it, glass is white.

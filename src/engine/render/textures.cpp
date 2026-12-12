@@ -62,7 +62,7 @@ Look classifyAlpha(const uint8_t* rgba, size_t texels) {
   bool clear = false;
   for (size_t i = 0; i < texels; ++i) {
     const uint8_t a = rgba[i * 4 + 3];
-    if (a >= 240) continue;
+    if (a >= kSolidAlpha) continue;
     if (a >= 16) return Look::Translucent;
     clear = true;
   }
@@ -72,6 +72,15 @@ Look classifyAlpha(const uint8_t* rgba, size_t texels) {
 const MaterialArt& TerrainArt::of(MaterialId id) const {
   static const MaterialArt white;
   return id < materials.size() ? materials[id] : white;
+}
+
+bool TerrainArt::hasSolidTexels(uint16_t layer) const {
+  const size_t n = static_cast<size_t>(kTextureTexels) * kTextureTexels, at = layer * n * 4;
+  if (at + n * 4 > rgba.size()) return false;
+  for (size_t i = 0; i < n; ++i) {
+    if (rgba[at + i * 4 + 3] >= kSolidAlpha) return true;
+  }
+  return false;
 }
 
 uint16_t TerrainArt::layerFor(MaterialId id, int d) const {
@@ -176,13 +185,10 @@ TerrainArt loadTerrainArt(const std::filesystem::path& dir) {
         if (map == 'a') shaded = std::move(m);
       }
     }
-    // The shaded art: _a's texels, but a metal's (its albedo is its F0) and the main art's alpha.
+    // The shaded art: _a's texels (a metal's too: its F0 or its tint), with the main art's alpha.
     finish();
     if (!shaded.empty()) {
-      for (size_t i = 0; i < px.size(); i += 4) {
-        if (art.specular[at + i + 1] >= 230) std::copy_n(&px[i], 4, &shaded[i]);
-        shaded[i + 3] = px[i + 3];
-      }
+      for (size_t i = 0; i < px.size(); i += 4) shaded[i + 3] = px[i + 3];
       std::copy(shaded.begin(), shaded.end(), art.shaded.begin() + at);
     }
     return static_cast<uint16_t>(art.layers++);

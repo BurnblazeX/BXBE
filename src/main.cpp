@@ -362,9 +362,9 @@ int run(const Args& args, const Store& store) {
   Cvar& renderScale = cvars.addFloat("render_scale", kTouch ? 0.5 : 1.0, 0.25, 1.0,
                                      "the scene's resolution, a fraction of the screen's a side (0.5: a texel 2 x 2 pixels)");
   renderScale.onChange([&](Cvar& c) { renderer.setRenderScale(c.getFloat()); });
-  Cvar& terrainSkip = cvars.addInt("terrain_skip", 0, 0, 131071,
+  Cvar& terrainSkip = cvars.addInt("terrain_skip", 0, 0, 524287,
                                    "profiling: leave out parts of the terrain's shading (1 sprite shadows, 2 glass tint, "
-                                   "4 box light, 8 textures, 16 the cards against lights only, 32 shadow edge smoothing, 64 the leaves' faces (none drawn), 128 the leaves' noise and cut-outs, 256 the trees' wood, 512/1024/2048 the texel cache's key, insert and shade passes, 4096 the art's far filtering, 8192 PBR's maps and highlights, 16384 its reflection rays, 32768 the glass's sun and lights a texel's once (each pixel works them out instead), 65536 the mirror light; add them), then read gpuprofile",
+                                   "4 box light, 8 textures, 16 the cards against lights only, 32 shadow edge smoothing, 64 the leaves' faces (none drawn), 128 the leaves' noise and cut-outs, 256 the trees' wood, 512/1024/2048 the texel cache's key, insert and shade passes, 4096 the art's far filtering, 8192 PBR's maps and highlights, 16384 its reflection rays, 32768 the glass's sun and lights a texel's once (each pixel works them out instead), 65536 the mirror light, 131072 glass's traced view (the forward blend instead), 262144 the texel cache's coarse keys far off (a key a texel); add them), then read gpuprofile",
                                    CvarSession);
   terrainSkip.onChange([&](Cvar& c) { renderer.setTerrainSkip(static_cast<uint32_t>(c.getInt())); });
   Cvar& fieldView = cvars.addEnum("field_view", "off", {"off", "voxels", "overlay", "bricks", "steps"},
@@ -420,6 +420,30 @@ int run(const Args& args, const Store& store) {
     const std::string& v = sunShadow.getString();
     renderer.setSun(v == "cone" ? SunShadow::Cone : v == "hard" ? SunShadow::Hard : SunShadow::Rays, sunSize.getFloat(), glassSunSize.getFloat());
   };
+  Cvar& glassCaustics = cvars.addFloat("glass_caustics", 1.0, 0.0, 4.0,
+                                       "Tier B's glass: how strongly its bumps (its normal map) focus the sun and lights "
+                                       "through it into caustics, growing with the distance behind it (WebBXB's; 0 none)");
+  glassCaustics.onChange([&](Cvar& c) { renderer.setGlassCaustics(c.getFloat()); });
+  Cvar& glassGlare = cvars.addEnum("glass_glare", "front", {"off", "front", "back"},
+                                   "Tier B's glass in the mirror light (WebBXB's): off, its front face's glare (at its own "
+                                   "F0), or its back face's too (a fainter, tinted copy beside it, through the slab twice)");
+  Cvar& glassLayers = cvars.addInt("glass_layers", 2, 1, 2,
+                                   "Tier B's glass: the panes a view ray refracts through (2: glass seen through glass "
+                                   "bends too; 1: the second tints it straight)");
+  Cvar& glassDispersion = cvars.addBool("glass_dispersion", false,
+                                        "Tier B's glass: red and blue refract at the index x (1 -/+ 0.02), green at it "
+                                        "(WebBXB's; stylised, three walks a texel)");
+  Cvar& reflectRough = cvars.addBool("reflect_rough", true,
+                                     "Tier B's PBR reflections: each texel's ray drawn from its GGX lobe, reused with its "
+                                     "neighbours' and kept over frames, up to alpha 0.55 (0: one mirror ray, up to 0.45)");
+  reflectRough.onChange([&](Cvar& c) { renderer.setReflectRough(c.getBool()); });
+  auto glassViewChanged = [&](Cvar&) { renderer.setGlassView(static_cast<int>(glassLayers.getInt()), glassDispersion.getBool()); };
+  glassLayers.onChange(glassViewChanged);
+  glassDispersion.onChange(glassViewChanged);
+  glassGlare.onChange([&](Cvar& c) {
+    const std::string& v = c.getString();
+    renderer.setGlassGlare(v == "off" ? 0 : v == "back" ? 2 : 1);
+  });
   sunShadow.onChange(sunChanged);
   sunSize.onChange(sunChanged);
   glassSunSize.onChange(sunChanged);
@@ -466,6 +490,17 @@ int run(const Args& args, const Store& store) {
   giHz.onChange(giChanged);
   giView.onChange(giChanged);
   giChanged(giView);
+  Cvar& giLevelPx = cvars.addFloat("gi_level_px", 16, 0, 256,
+                                   "Tier B's GI: far off its entries go a level coarser (a tile's face, then three tiles') "
+                                   "where a half-metre one would show fewer pixels high than this; 0 keeps them all half a metre");
+  giLevelPx.onChange([&](Cvar& c) { renderer.setGILevelPixels(c.getFloat()); });
+  renderer.setGILevelPixels(giLevelPx.getFloat());
+  Cvar& giCascades = cvars.addBool("gi_cascades", false,
+                                   "Tier B's GI, experimental: radiance cascades on its levels: each entry's rays march only "
+                                   "their own interval (2 m, then 6 m), and the next level's light per direction comes in past "
+                                   "it (smoother, but about 10% darker and dark on small faces such as a stair's risers)");
+  giCascades.onChange([&](Cvar& c) { renderer.setGICascades(c.getBool()); });
+  renderer.setGICascades(giCascades.getBool());
   Cvar& pbrView = cvars.addEnum("pbr_view", "off", {"off", "normals", "specular", "reflect", "mirror"},
                                 "debug view (Tier B's PBR): the bumped normals as colour, the specular (F0 red, roughness "
                                 "green, metal blue), the highlights and reflections alone, or the mirror light alone (on grey)",
@@ -475,6 +510,18 @@ int run(const Args& args, const Store& store) {
     renderer.setPbrView(v == "normals" ? 1 : v == "specular" ? 2 : v == "reflect" ? 3 : v == "mirror" ? 4 : 0);
   };
   pbrView.onChange(pbrViewChanged);
+  Cvar& glassView = cvars.addEnum("glass_view", "off", {"off", "path", "thickness", "through", "reflect", "sun"},
+                                  "Tier B's glass (WebBXB's views, the texel cache's): path (how each glass texel's ray "
+                                  "through ended: red a frame from inside, green out, blue out after reflecting inside, "
+                                  "cyan through two panes, white trapped, grey no glass behind), thickness (metres in "
+                                  "glass, white at two blocks), through (what comes through alone), reflect (its "
+                                  "reflection alone), sun (every texel's sun times the glass's tint and caustics on its "
+                                  "way, grey where it's open); pbr_view mirror shows its glare",
+                                  CvarSession);
+  glassView.onChange([&](Cvar& c) {
+    static const std::vector<std::string> names{"off", "path", "thickness", "through", "reflect", "sun"};
+    renderer.setGlassDebugView(static_cast<int>(std::find(names.begin(), names.end(), c.getString()) - names.begin()));
+  });
   pbrViewChanged(pbrView);
   fieldView.onChange([&](Cvar& c) {
     const std::string& v = c.getString();

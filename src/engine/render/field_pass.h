@@ -64,6 +64,8 @@ class FieldPass {
   // angular: the sun's disc (radians); glassAngular: the disc its colour through
   // glass is taken over (fieldSunRay's tint rays; at most the sun's).
   void setSun(SunShadow mode, double angular, double glassAngular);
+  // glass_caustics: how strongly glass's bumps focus the sun and lights through it (0 none).
+  void setCaustics(double strength);
   VkBuffer tilesBuffer() const { return built_ ? tiles_.buffer : VK_NULL_HANDLE; }
   VkBuffer bricksBuffer() const { return built_ ? bricks_.buffer : VK_NULL_HANDLE; }
   // A count of the buffers' contents changing: what was marched through them before may differ.
@@ -135,6 +137,7 @@ class FieldPass {
   SunShadow sunMode_ = SunShadow::Cone;
   double sunAngular_ = 0.12;
   double glassAngular_ = 0.03;  // glass_sun_size's default
+  double caustics_ = 1.0;       // glass_caustics' default
   void writeHeader();
 
   Field field_;

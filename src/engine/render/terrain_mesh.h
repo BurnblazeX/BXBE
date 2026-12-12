@@ -20,7 +20,11 @@
 // texture layer and which way it faces (d, faces.h's numbering; a slope's
 // plane is a top), which orients its texels as WebBXB's blockFaceTSL does.
 // Faces of translucent art go in their own index list, with each face's
-// centre, to be drawn after everything solid, back to front.
+// centre, to be drawn after everything solid, back to front; their glass
+// texels only (look bit 16, kGlassLook). A translucent face whose layer has
+// solid texels (textures.h kSolidAlpha: a stained window's frame) is drawn
+// again with the cut-outs (glassCutIndices), its solid texels only, so they
+// are keyed, cached and lit as any solid texel.
 //
 // Positions are world metres: block (x, y, z) is centred on (x, y, z) x 1.5 m.
 #include <cstdint>
@@ -38,11 +42,12 @@ struct TerrainVertex {
   float pos[3];
   float ab[2];      // along the face's tangent axes, 0..1 across the block's face
   uint32_t packed;  // normal xyz as snorm8
-  uint32_t look;    // the texture layer (bits 0-11), the face d (bits 12-14)
+  uint32_t look;    // the texture layer (bits 0-11), the face d (bits 12-14), lifted (15, terrain_interior.cpp), glass (16)
   uint32_t ao[4];   // the face's Grid AO (FaceAO)
 };
 static_assert(sizeof(TerrainVertex) == 44);
 
+inline constexpr uint32_t kGlassLook = 1u << 16;  // a translucent material's face (terrain.slang kGlassLook)
 inline uint32_t packLook(int layer, int d) { return static_cast<uint32_t>(layer & 0xFFF) | (static_cast<uint32_t>(d) << 12); }
 
 struct TerrainMesh {
@@ -50,6 +55,7 @@ struct TerrainMesh {
   std::vector<uint32_t> indices;       // opaque faces
   std::vector<uint32_t> cutIndices;    // cut-out faces (their own pipeline: a discard costs opaque ones early-Z on a phone)
   std::vector<uint32_t> blendIndices;  // translucent faces
+  std::vector<uint32_t> glassCutIndices;  // translucent faces with solid texels, again: drawn as cut-outs (not the sun map's or the mirrors')
   struct BlendFace {
     float centre[3];
     uint32_t first, count;  // in blendIndices
@@ -58,7 +64,9 @@ struct TerrainMesh {
   void clear() {
     vertices.clear();
     indices.clear();
+    cutIndices.clear();
     blendIndices.clear();
+    glassCutIndices.clear();
     blendFaces.clear();
   }
 };

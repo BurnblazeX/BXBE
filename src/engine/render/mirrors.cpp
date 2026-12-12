@@ -53,11 +53,12 @@ std::vector<uint8_t> reflectiveLayers(const TerrainArt& art) {
   return out;
 }
 
-void mirrorQuads(const TerrainMesh& mesh, const std::vector<uint8_t>& reflective, std::vector<MirrorQuad>& out) {
+void mirrorQuads(const TerrainMesh& mesh, const std::vector<uint8_t>& reflective, std::vector<MirrorQuad>& out, bool glass) {
   if (reflective.empty()) return;
   const double B = kBlockMetres;
   const int G = kGrid;
-  for (const std::vector<uint32_t>* list : {&mesh.indices, &mesh.cutIndices}) {
+  for (const std::vector<uint32_t>* list : {&mesh.indices, &mesh.cutIndices, &mesh.blendIndices}) {
+    if (list == &mesh.blendIndices && !glass) break;
     const std::vector<uint32_t>& ix = *list;
     // A quad is two triangles over four vertices from one base (terrain_mesh.cpp polygon: (0 1 2), (0 2 3)).
     for (size_t i = 0; i + 6 <= ix.size();) {

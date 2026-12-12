@@ -32,7 +32,7 @@ static_assert(sizeof(ViewPush) == 112);
 // Rebuilt whole once edits have left this share of the pool behind.
 constexpr double kLeakedShare = 0.5;
 constexpr int kViewSteps = 1024;
-constexpr size_t kHeaderWords = 16;  // fieldcommon.slang kFieldHeader
+constexpr size_t kHeaderWords = 20;  // fieldcommon.slang kFieldHeader
 
 }  // namespace
 
@@ -483,6 +483,17 @@ void FieldPass::copyIn() {
   writeHeader();
 }
 
+void FieldPass::setCaustics(double strength) {
+  if (strength == caustics_) return;
+  waitEdit();  // its thread may be writing the header
+  caustics_ = strength;
+  ++changes_;  // what a march answers changed (the texel cache's sun store)
+  editsSince_.whole = true;
+  if (!tiles_.buffer) return;
+  vkDeviceWaitIdle(gpu_->device);  // a frame in flight may be reading it
+  writeHeader();
+}
+
 void FieldPass::setSun(SunShadow mode, double angular, double glassAngular) {
   glassAngular = std::min(glassAngular, angular);
   if (mode == sunMode_ && angular == sunAngular_ && glassAngular == glassAngular_) return;
@@ -514,6 +525,7 @@ void FieldPass::writeHeader() {
   h[13] = field_.hasGlass ? 1u : 0u;
   h[14] = static_cast<uint32_t>(field_.bricks.size() + field_.dists.size() + field_.glass.size());  // where the albedos start
   f(15, std::tan(glassAngular_ / 2));  // the disc the glass's colour is taken over (fieldSunRay)
+  f(16, caustics_);  // glass_caustics: the caustics' strength (fieldPaneEntered)
   std::memcpy(tiles_.mapped, h, sizeof h);
   vmaFlushAllocation(gpu_->allocator, tiles_.memory, 0, sizeof h);
 }

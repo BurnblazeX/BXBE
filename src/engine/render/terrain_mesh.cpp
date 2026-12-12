@@ -235,8 +235,9 @@ class Builder {
     const uint32_t packed = pack(normal);
     const auto [t1, t2] = tangents(aoNormal);
     const int d = faceOf(aoNormal);
-    const uint32_t look = packLook(art_ ? art_->layerFor(material_, d) : 0, d);
+    const uint16_t layer = art_ ? art_->layerFor(material_, d) : 0;
     const bool blend = art_ && art_->lookOf(material_) == Look::Translucent;
+    const uint32_t look = packLook(layer, d) | (blend ? kGlassLook : 0u);
     // No art: whether it's cut out isn't known, so it is.
     const bool cut = !art_ || art_->lookOf(material_) == Look::Cutout;
     std::vector<uint32_t>& indices = blend ? out_.blendIndices : cut ? out_.cutIndices : out_.indices;
@@ -271,6 +272,9 @@ class Builder {
     };
     tri(0, 1, 2);
     if (count == 4) tri(0, 2, 3);
+    if (blend && art_->hasSolidTexels(layer)) {  // its solid texels again, with the cut-outs
+      out_.glassCutIndices.insert(out_.glassCutIndices.end(), indices.begin() + first, indices.end());
+    }
     if (blend) {
       TerrainMesh::BlendFace f{{0, 0, 0}, first, static_cast<uint32_t>(indices.size()) - first};
       for (int i = 0; i < count; ++i) {

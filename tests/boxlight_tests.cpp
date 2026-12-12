@@ -182,7 +182,7 @@ TEST_CASE("glass tints the light through it, a clear texel not at all") {
     for (int z = -2; z <= 2; ++z) w.setBlock(x, 0, z, Block(stone));
   }
   w.setBlock(0, 2, 0, Block(glass));
-  // The glass's side: its left half opaque red, its right half clear.
+  // The glass's side: its left half red, as strong as glass goes (alpha just under solid), its right half clear.
   TerrainArt art;
   art.layers = 2;
   art.rgba.assign(2u * kTextureTexels * kTextureTexels * 4, 255);
@@ -190,7 +190,7 @@ TEST_CASE("glass tints the light through it, a clear texel not at all") {
     for (int x = 0; x < kTextureTexels; ++x) {
       uint8_t* t = &art.rgba[(static_cast<size_t>(kTextureTexels + y) * kTextureTexels + x) * 4];
       t[1] = t[2] = 0;
-      if (x >= kTextureTexels / 2) t[3] = 0;
+      t[3] = x >= kTextureTexels / 2 ? 0 : kSolidAlpha - 1;
     }
   }
   art.materials.resize(glass.material + 1);
@@ -205,7 +205,7 @@ TEST_CASE("glass tints the light through it, a clear texel not at all") {
   const Vec3 down{0, 1, 0};
   const Vec3 red = boxSun(b.region, b.masks, b.cells.top, under(1), down);
   CHECK(red.x == doctest::Approx(1));
-  CHECK(red.y == doctest::Approx(0));
+  CHECK(red.y < 0.1);
   CHECK(boxSun(b.region, b.masks, b.cells.top, under(4), down) == Vec3{1, 1, 1});
   // Beside the glass: unlit by it, so white.
   CHECK(boxSun(b.region, b.masks, b.cells.top, under(1 + n), down) == Vec3{1, 1, 1});

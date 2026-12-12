@@ -284,12 +284,24 @@ void buildTile(TileBuilder& tb, const Field& f, const World& world, int x, int y
   }
   uint32_t image = 0;
   if (anyGlass) {
+    // Each glass cell's images: the tile's word is its material's, or, with
+    // more than one, a map of them (kGlassMapBit: a u16 a Grid cell).
+    std::array<uint16_t, 216> cellImage{};
+    bool several = false;
     for (int c = 0; c < G * G * G; ++c) {
-      if (bit(glass, c)) {
-        image = tb.field().glassSlot(glassOf[static_cast<size_t>(c)], art);  // the first cell's (a tile's glass is one block's)
-        break;
-      }
+      if (!bit(glass, c)) continue;
+      const MaterialId m = glassOf[static_cast<size_t>(c)];
+      const uint32_t slot = tb.field().glassSlot(m, art);
+      cellImage[static_cast<size_t>(c)] = static_cast<uint16_t>(slot);
+      several = several || (image && slot != image);
+      if (!image) image = slot;
+      // Its surface in the cell map (a march that stops at its solid texels
+      // reads them there); the tile's own slot stays its opaque parts' (GI's albedo).
+      const uint32_t surface = tb.field().albedoSlot(m, art);
+      mixed = mixed || surface != albedo;
+      cellSlot[static_cast<size_t>(c)] = static_cast<uint16_t>(std::min<uint32_t>(surface, 0xFFFF));
     }
+    if (several) image = kGlassMapBit | tb.field().cellMap(std::span<const uint16_t>(cellImage.data(), static_cast<size_t>(G * G * G)));
   }
   uint32_t modelAlbedo = 0;  // the first solid cube's model's
   if (cubes) {
@@ -430,11 +442,22 @@ uint32_t Field::glassSlot(MaterialId m, const TerrainArt* art) {
           case 3: case 4: py = last - ty; break;
           default: px = last - tx, py = last - ty; break;
         }
-        const Vec3 t = glassTexelTint(&art->rgba[((static_cast<size_t>(layer) * K + py) * K + px) * 4]);
+        const uint8_t* texel = &art->rgba[((static_cast<size_t>(layer) * K + py) * K + px) * 4];
+        const Vec3 t = glassTexelTint(texel);
         const auto q = [](double v) { return static_cast<uint32_t>(std::clamp(std::lround(v * 255), 0L, 255L)); };
         uint32_t& out = image[static_cast<size_t>((face * K + ty) * K + tx)];
-        out = q(t.x) | (q(t.y) << 8) | (q(t.z) << 16);
-        tinted = tinted || out != 0xFFFFFFu;
+        // Its normal map's divergence, over its neighbours in the art (DirectX green: +y down the rows, as the rows go).
+        double div = 0;
+        if (art->normals.size() >= art->rgba.size()) {
+          const auto n = [&](int x, int y, int c) {
+            x = std::clamp(x, 0, last), y = std::clamp(y, 0, last);
+            return art->normals[((static_cast<size_t>(layer) * K + y) * K + x) * 4 + c] / 255.0 * 2 - 1;
+          };
+          div = 0.5 * ((n(px + 1, py, 0) - n(px - 1, py, 0)) + (n(px, py + 1, 1) - n(px, py - 1, 1)));
+        }
+        const auto d8 = static_cast<uint32_t>(static_cast<uint8_t>(static_cast<int8_t>(std::clamp(std::lround(div * kGlassDivScale), -126L, 126L))));
+        out = texel[3] >= kSolidAlpha ? kGlassSolidTexel : q(t.x) | (q(t.y) << 8) | (q(t.z) << 16) | (d8 << 24);
+        tinted = tinted || out != 0xFFFFFFu;  // a tint, a solid texel or a bump (the caustics)
       }
     }
   }
@@ -460,6 +483,7 @@ uint32_t Field::albedoSlot(MaterialId m, const TerrainArt* art) {
   // The PBR art's (textures.h shaded) where it has it; a metal texel bounces
   // its F0 (its albedo is that), nothing diffusely (WebBXB lpv.js specularAlbedo).
   const bool pbr = art->shaded.size() == art->rgba.size() && art->specular.size() == art->rgba.size();
+  const int solidFrom = art->lookOf(m) == Look::Translucent ? kSolidAlpha : 128;
   for (int face = 0; face < 6; ++face) {
     const uint16_t layer = art->layerFor(m, face);
     double sum[3] = {};
@@ -467,7 +491,7 @@ uint32_t Field::albedoSlot(MaterialId m, const TerrainArt* art) {
     for (int i = 0; i < K * K; ++i) {
       const size_t at = (static_cast<size_t>(layer) * K * K + static_cast<size_t>(i)) * 4;
       const uint8_t* t = &(pbr ? art->shaded : art->rgba)[at];
-      if (t[3] < 128) continue;  // a cut-out's holes
+      if (t[3] < solidFrom) continue;  // a cut-out's holes, a glass's glass
       if (pbr && art->specular[at + 1] >= 230) {
         const LabSpecular s = decodeSpecular(&art->specular[at], {lin(t[0]), lin(t[1]), lin(t[2])});
         for (int c = 0; c < 3; ++c) sum[c] += s.f0[c];
@@ -518,9 +542,15 @@ namespace {
 struct Pane {
   Vec3 log{};
   double surface = 1;
+  bool solid = false;  // its texel is solid: nothing through (surface 0)
 };
 Pane paneEntered(const Field& f, uint32_t word, const std::array<int, 3>& v, const double o[3], const double d[3],
-                 double t, int axis) {
+                 double t, int axis, double caustics = 0) {
+  if (word & kGlassMapBit) {  // the glass cell's own material's
+    const int gs = f.layout.voxels / kGrid;
+    const auto c = static_cast<uint32_t>(cellAt(v[0] % f.layout.voxels / gs, v[1] % f.layout.voxels / gs, v[2] % f.layout.voxels / gs));
+    word = (f.albedos[(word & ~kGlassMapBit) - 1 + c / 2] >> (c % 2 * 16)) & 0xFFFFu;
+  }
   int a = axis;
   if (a < 0) a = std::abs(d[0]) >= std::abs(d[1]) && std::abs(d[0]) >= std::abs(d[2]) ? 0 : std::abs(d[1]) >= std::abs(d[2]) ? 1 : 2;
   const double cosI = std::abs(d[a]), F0 = 0.04, fr = F0 + (1 - F0) * std::pow(1 - cosI, 5);
@@ -536,6 +566,14 @@ Pane paneEntered(const Field& f, uint32_t word, const std::array<int, 3>& v, con
   const int u = a == 0 ? 1 : 0, w = a == 2 ? 1 : 2;  // the face's tangents (terrain_mesh.h)
   const uint32_t c = f.glass[static_cast<size_t>(word - 1) * Field::imageWords() +
                              static_cast<size_t>((face * K + texel(w)) * K + texel(u))];
+  if (glassTexelSolid(c)) {
+    p.solid = true;
+    p.surface = 0;
+    return p;
+  }
+  if (caustics > 0) {  // focused or spread by the texel's bumps, the more the farther from the ray's start
+    p.surface *= std::clamp(1 + caustics * t * f.layout.voxelMetres() * glassTexelDiv(c), kCausticLow, kCausticHigh);
+  }
   const auto ln = [](uint32_t b) { return std::log(std::max(b / 255.0, 1e-3)); };
   p.log = {ln(c & 255), ln((c >> 8) & 255), ln((c >> 16) & 255)};
   return p;
@@ -623,7 +661,8 @@ double distanceAt(const Field& f, const double q[3]) {
 }
 }  // namespace
 
-FieldHit marchField(const Field& f, const Vec3& origin, const Vec3& dir, double maxT, int maxSteps, double coneR) {
+FieldHit marchField(const Field& f, const Vec3& origin, const Vec3& dir, double maxT, int maxSteps, double coneR,
+                    bool glassStops, double caustics) {
   const double o[3] = {origin.x, origin.y, origin.z}, d[3] = {dir.x, dir.y, dir.z};
   const double inv[3] = {d[0] ? 1 / d[0] : 0, d[1] ? 1 / d[1] : 0, d[2] ? 1 / d[2] : 0};
   const auto D = f.dims();
@@ -681,9 +720,19 @@ FieldHit marchField(const Field& f, const Vec3& origin, const Vec3& dir, double 
     const bool leafy = leafTile && bit(entry + 1 + 2 * W, cellAt(gc[0], gc[1], gc[2]));
     const bool glassy = glassTile && bit(entry + GA, cellAt(gc[0], gc[1], gc[2]));
     if (glassy && !inGlass) {  // a pane entered: the texel it came in by
-      const Pane p = paneEntered(f, entry[IA], v, o, d, t, axis);
+      const Pane p = paneEntered(f, entry[IA], v, o, d, t, axis, caustics);
+      if (p.solid && glassStops) {
+        h.hit = true;
+        h.t = t;
+        h.voxel = v;
+        h.axis = axis;
+        h.vis = 0;
+        h.visT = t;
+        return h;
+      }
       pane = p.log;
       h.tint = h.tint * p.surface;
+      if (p.solid) return h;  // nothing gets through
     }
     inGlass = glassy;
     const double t0 = t;
@@ -782,7 +831,8 @@ FieldHit marchField(const Field& f, const Vec3& origin, const Vec3& dir, double 
   return h;
 }
 
-FieldHit marchFieldPlain(const Field& f, const Vec3& origin, const Vec3& dir, double maxT, int maxSteps) {
+FieldHit marchFieldPlain(const Field& f, const Vec3& origin, const Vec3& dir, double maxT, int maxSteps, bool glassStops,
+                         double caustics) {
   const double o[3] = {origin.x, origin.y, origin.z}, d[3] = {dir.x, dir.y, dir.z};
   const double inv[3] = {d[0] ? 1 / d[0] : 0, d[1] ? 1 / d[1] : 0, d[2] ? 1 / d[2] : 0};
   const auto D = f.dims();
@@ -802,9 +852,17 @@ FieldHit marchFieldPlain(const Field& f, const Vec3& origin, const Vec3& dir, do
     const bool glassy = f.glassy(v[0], v[1], v[2]);
     if (glassy && !inGlass) {
       const uint32_t* entry = &f.tiles[static_cast<size_t>(f.region.block(v[0] / F, v[1] / F, v[2] / F)) * f.layout.stride()];
-      const Pane p = paneEntered(f, entry[f.layout.imageAt()], v, o, d, t, axis);
+      const Pane p = paneEntered(f, entry[f.layout.imageAt()], v, o, d, t, axis, caustics);
+      if (p.solid && glassStops) {
+        h.hit = true;
+        h.t = t;
+        h.voxel = v;
+        h.axis = axis;
+        return h;
+      }
       pane = p.log;
       h.tint = h.tint * p.surface;
+      if (p.solid) return h;
     }
     inGlass = glassy;
     const double t0 = t;
@@ -821,6 +879,73 @@ FieldHit marchFieldPlain(const Field& f, const Vec3& origin, const Vec3& dir, do
     if (leafy && (h.pass *= std::exp(-k * (t - t0))) < kPassGone) return h;
   }
   return h;
+}
+
+GlassWalk glassWalk(const Field& f, const Vec3& o, const Vec3& dir, double ior, double f0) {
+  const int F = f.layout.voxels, gs = F / kGrid;
+  const auto glassCell = [&](const std::array<int, 3>& c) { return f.glassy(c[0] * gs, c[1] * gs, c[2] * gs); };
+  GlassWalk w;
+  w.p = o;
+  w.dir = dir;
+  double p[3] = {o.x, o.y, o.z}, d[3] = {dir.x, dir.y, dir.z};
+  std::array<int, 3> cell{};
+  for (int a = 0; a < 3; ++a) cell[a] = static_cast<int>(std::floor(p[a] / gs));
+  for (int i = 0; i < kGlassWalkCells; ++i) {
+    double best = std::numeric_limits<double>::max();
+    int ax = 0;
+    for (int a = 0; a < 3; ++a) {
+      if (d[a] == 0) continue;
+      const double ta = ((cell[a] + (d[a] > 0 ? 1 : 0)) * gs - p[a]) / d[a];
+      if (ta < best) best = ta, ax = a;
+    }
+    best = std::max(best, 0.0);
+    for (int a = 0; a < 3; ++a) p[a] += d[a] * best;
+    w.len += best;
+    std::array<int, 3> next = cell;
+    next[ax] += d[ax] > 0 ? 1 : -1;
+    if (glassCell(next)) {
+      cell = next;
+      continue;
+    }
+    double n[3] = {0, 0, 0};
+    n[ax] = d[ax] > 0 ? 1 : -1;
+    w.p = {p[0], p[1], p[2]};
+    w.axis = ax;
+    w.nOut = {n[0], n[1], n[2]};
+    // The texel of the face it would leave by (as a ray coming in by it reads it).
+    const uint32_t* entry = &f.tiles[static_cast<size_t>(f.region.block(cell[0] * gs / F, cell[1] * gs / F, cell[2] * gs / F)) *
+                                     f.layout.stride()];
+    std::array<int, 3> v{};
+    for (int a = 0; a < 3; ++a) v[a] = std::clamp(static_cast<int>(std::floor(p[a])), cell[a] * gs, cell[a] * gs + gs - 1);
+    const double back[3] = {-d[0], -d[1], -d[2]};
+    if (paneEntered(f, entry[f.layout.imageAt()], v, p, back, 0, ax).solid) {
+      w.end = GlassWalk::Frame;
+      w.dir = {d[0], d[1], d[2]};
+      return w;
+    }
+    // Refracted out (HLSL refract, the face's normal against the ray).
+    const double eta = ior, cosI = std::abs(d[ax]), k = 1 - eta * eta * (1 - cosI * cosI);
+    if (k < 0) {  // past the critical angle: back in, mirrored in the face
+      if (++w.bounces > kGlassBounces) {
+        w.dir = {d[0], d[1], d[2]};
+        return w;
+      }
+      d[ax] = -d[ax];
+      continue;
+    }
+    double t[3];
+    for (int a = 0; a < 3; ++a) t[a] = eta * d[a] + (std::sqrt(k) - eta * cosI) * n[a];
+    const double tl = std::sqrt(t[0] * t[0] + t[1] * t[1] + t[2] * t[2]);
+    const Vec3 out{t[0] / tl, t[1] / tl, t[2] / tl};
+    const double fr = f0 + (1 - f0) * std::pow(1 - std::abs(t[ax] / tl), 5);
+    w.end = GlassWalk::Out;
+    w.dir = out;
+    w.pass = 1 - fr;
+    return w;
+  }
+  w.p = {p[0], p[1], p[2]};
+  w.dir = {d[0], d[1], d[2]};
+  return w;
 }
 
 Field buildField(const World& world, const std::vector<ModelBox>& models, const BoxRegion& region, const TerrainArt* art,

@@ -14,7 +14,10 @@
 //   opaque       every texel solid.
 //   cutout       every texel fully clear or fully solid: the clear ones are
 //                discarded, in the same draw as the solid terrain.
-//   translucent  any texel part clear: blended, drawn after everything solid.
+//   translucent  any texel part clear: glass. Its solid texels (kSolidAlpha
+//                and up: a stained window's metal frame) are drawn with the
+//                cut-outs and lit as any solid texel; the rest are glass, the
+//                alpha how strong their tint is (boxlight.h glassTexelTint).
 // A cutout or translucent material hides nothing behind it (faces.h), and a
 // translucent one lets the box light through as glass does (applyLooks puts
 // the looks in the material table, which both read).
@@ -27,8 +30,8 @@
 //       metals, 238-255 a metal whose albedo is its F0), B porosity, A
 //       emission (unused); a rough dielectric (0, 10, 0, 255) where there's none
 //   _a  the albedo without the shading baked in for the unlit look: Tier B's
-//       PBR lights the surface itself, so it draws this instead (a metal
-//       texel, _s G 230 or more, keeps the main art's: its albedo is its F0)
+//       PBR lights the surface itself, so it draws this instead (a metal's
+//       texels too, its F0 or its tint: without _a, the main art's)
 // So stone_top_n.png is stone's top's normals. Slope planes take the top
 // art for now.
 #include <cstdint>
@@ -66,6 +69,8 @@ struct TerrainArt {
   // The layer a face shows: d as faces.h numbers faces (2 the top, 3 the bottom).
   uint16_t layerFor(MaterialId id, int d) const;
   Look lookOf(MaterialId id) const { return of(id).look; }
+  // Whether a layer has a solid texel (alpha kSolidAlpha or more).
+  bool hasSolidTexels(uint16_t layer) const;
 };
 
 // Reads the folder; missing or empty, the art is white. Each material found
@@ -74,7 +79,9 @@ struct TerrainArt {
 TerrainArt loadTerrainArt(const std::filesystem::path& dir);
 // The looks into the material table (materials.h), replacing the last art's.
 void applyLooks(const TerrainArt& art);
-// rgba: texels x 4 bytes. Alpha under 16 counts as clear, over 239 as solid.
+// A texel is solid from this alpha up (a translucent material's too: not glass).
+inline constexpr uint8_t kSolidAlpha = 240;
+// rgba: texels x 4 bytes. Alpha under 16 counts as clear, kSolidAlpha and up as solid.
 Look classifyAlpha(const uint8_t* rgba, size_t texels);
 // A layer's texels where a face has no _n / _s.
 inline constexpr uint8_t kFlatNormal[4] = {128, 128, 255, 255};

@@ -48,6 +48,7 @@ model.shade  model.slang     fsShade fragment
 terrain.key  terrain.slang   fsKey   fragment
 terrain.keycut terrain.slang fsKeyCut fragment
 terrain.shade terrain.slang  fsShade fragment
+terrain.shadecut terrain.slang fsShadeCut fragment
 terrain.shadeglass terrain.slang fsShadeGlass fragment
 terrain.keyglass terrain.slang fsKeyGlass fragment
 texel.insert texeltable.slang insertMain compute
@@ -69,6 +70,12 @@ texel.gipick texelgi.slang   pickMain compute
 texel.gileaf texelgi.slang   leafAskMain compute
 texel.giargs texelgi.slang   argsMain compute
 texel.gi     texelgi.slang   updateMain compute
+texel.gilight texelgi.slang  updateLightMain compute
+texel.caspick texelgi.slang  casPickMain compute
+texel.cas1   texelgi.slang   cas1Main compute
+texel.cas2   texelgi.slang   cas2Main compute
 texel.reflect texelgi.slang  reflectMain compute
+texel.reflectresolve texelgi.slang  reflectResolveMain compute
+texel.glass texelgi.slang  glassMain compute
 texel.mirror texelgi.slang  mirrorCacheMain compute
 exposure.meter exposure.slang meterMain compute

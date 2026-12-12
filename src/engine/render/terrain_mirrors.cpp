@@ -34,7 +34,7 @@ void TerrainPass::refreshMirrors(const std::set<std::pair<int, int>>* chunks) {
     const auto m = chunkMeshes_.find(c);
     if (m == chunkMeshes_.end()) return;
     std::vector<MirrorQuad> quads;
-    mirrorQuads(m->second, mirrorLayers_, quads);
+    mirrorQuads(m->second, mirrorLayers_, quads, glassGlare_ > 0);
     if (!quads.empty()) chunkMirrors_[c] = std::move(quads);
   };
   if (chunks) {
@@ -45,6 +45,13 @@ void TerrainPass::refreshMirrors(const std::set<std::pair<int, int>>* chunks) {
   std::vector<MirrorQuad> all;
   for (const auto& [c, quads] : chunkMirrors_) all.insert(all.end(), quads.begin(), quads.end());
   mirrorRects_ = mergeMirrors(all);
+}
+
+void TerrainPass::setGlassGlare(int glare) {
+  if (glare == glassGlare_) return;
+  const bool rects = (glare > 0) != (glassGlare_ > 0);
+  glassGlare_ = glare;
+  if (rects && art_) refreshMirrors(nullptr);
 }
 
 void TerrainPass::recordMirrors(VkCommandBuffer cmd, bool cached) {
@@ -102,6 +109,7 @@ void TerrainPass::recordMirrors(VkCommandBuffer cmd, bool cached) {
   mirrorKept_ = std::move(kept);
   mirrorFieldChanges_ = fieldChanges_;
   packed[2] = all ? 1.0f : static_cast<float>(kMirrorSlices);
+  packed[3] = glassGlare_ > 1 ? 1.0f : 0.0f;  // the back faces' glare (mirrorcommon.slang mirrorBackGlare)
   if (packed == mirrorPacked_) return;
   mirrorPacked_ = packed;
   VkBufferMemoryBarrier b{VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER};

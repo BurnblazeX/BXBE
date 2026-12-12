@@ -54,7 +54,7 @@ void viewMain(uint3 id: SV_DispatchThreadID) {
   const float3 nearP = nearH.xyz / nearH.w, farP = farH.xyz / farH.w;
   const float3 d = normalize(farP - nearP);
   const float3 o = (nearP - params.origin.xyz) / params.origin.w;
-  const FieldHit h = fieldMarch(o, d, 1.0e6, params.extent.z, params.tiles.xyz, 0.0);  // leaves: not stopped
+  const FieldHit h = fieldMarch(o, d, 1.0e6, params.extent.z, params.tiles.xyz, 0.0, true);  // leaves: not stopped; a glass's solid texels: hits
 
   const float3 seen = scene[id.xy].rgb;
   const int mode = params.tiles.w;

@@ -22,6 +22,11 @@
 //               for a texel smoother than kReflectRoughEnd (texelgi.slang
 //               reflectMain); over the rough band, and past it, the ambient
 //               (the sky at R, occluded as the sky is, and GI's bounce).
+//               With reflect_rough (params flag 16384) a texel's ray is drawn
+//               from its GGX lobe (visible normals), up to kLobeRoughEnd, and
+//               texelgi.slang reflectResolveMain takes it with its neighbours'
+//               (the ratio estimator) into a history kept as long as its lobe
+//               and the view's turn allow, clipped to the neighbours' spread.
 // Everything is at the texel's centre, the view too.
 
 static const float kPbrPi = 3.14159265;
@@ -29,6 +34,13 @@ static const float kPbrMinAlpha = 0.03;
 static const float kPbrMaxSpec = 4.0 / kPbrPi;  // a highlight's BRDF x N.L: 4 x a white Lambert face's head on
 static const float kReflectRoughStart = 0.2;    // alpha: from here the ray gives way to the ambient ...
 static const float kReflectRoughEnd = 0.45;     // ... all of it here (no ray past it)
+// reflect_rough: the lobe's rays, whole below kLobeRoughStart, none past kLobeRoughEnd (the
+// ambient's instead: semi-gloss is traced, the art's stone, 0.66 and up, isn't). Glass and a reflection's own
+// reflections (texelgi.slang traceSeen) keep the mirror's band above.
+static const float kLobeRoughStart = 0.35;
+static const float kLobeRoughEnd = 0.65;
+static const float kLobeMinAlpha = 0.002;  // the lobe's narrowest (a mirror's still a lobe: no division by 0)
+static const float kLobeTrim = 0.3;        // the lobe's tail left out (Frostbite's SSSR bias: its few far rays were most of the noise)
 
 // LabPBR's metals 230-237 (render/pbr.h kLabMetals): F0 from their n, k.
 static const float3 kLabMetalF0[8] = {
@@ -89,7 +101,8 @@ Pbr pbrAt(float3 n, float3 T, float3 B, float4 nm, float4 sm, float3 albedo, flo
   p.rough = 1.0 - sm.r;
   const float g = sm.g * 255.0;
   p.metal = g >= 229.5;
-  p.f0 = p.metal ? (g >= 237.5 ? albedo : kLabMetalF0[clamp(int(round(g - 230.0)), 0, 7)]) : float3(sm.g, sm.g, sm.g);
+  // A 230-237 metal's F0 tinted by its albedo (render/pbr.h: dark art is dark metal).
+  p.f0 = p.metal ? (g >= 237.5 ? albedo : kLabMetalF0[clamp(int(round(g - 230.0)), 0, 7)] * albedo) : float3(sm.g, sm.g, sm.g);
   p.F = pbrFresnelRough(p.f0, saturate(dot(p.n, v)), pbrAlpha(p));
   p.kd = p.metal ? float3(0.0, 0.0, 0.0) : float3(1.0, 1.0, 1.0) - p.F;
   return p;
@@ -124,8 +137,61 @@ float3 pbrSpec(Pbr p, float3 l) {
   return F * min(D * vis * nl, kPbrMaxSpec);
 }
 
+// --- The lobe (reflect_rough) ---
+// GGX's D, Smith's G1 (a2 = alpha^2).
+float pbrLobeD(float nh, float a2) {
+  const float dd = nh * nh * (a2 - 1.0) + 1.0;
+  return a2 / (kPbrPi * dd * dd);
+}
+float pbrLobeG1(float nx, float a2) { return 2.0 * nx / (nx + sqrt(a2 + (1.0 - a2) * nx * nx)); }
+// A frame round n (Duff et al.'s, no branch on its way).
+void pbrLobeBasis(float3 n, out float3 t, out float3 b) {
+  const float s = n.z >= 0.0 ? 1.0 : -1.0;
+  const float a = -1.0 / (s + n.z), c = n.x * n.y * a;
+  t = float3(1.0 + s * n.x * n.x * a, s * c, -s * n.x);
+  b = float3(c, s + n.y * n.y * a, -n.y);
+}
+// A ray from the lobe of normal n, view v, alpha a: a visible normal (Heitz 2018), the
+// tail trimmed (kLobeTrim), v reflected in it. u: two numbers in [0, 1).
+float3 pbrLobeSample(float3 n, float3 v, float a, float2 u) {
+  float3 t, b;
+  pbrLobeBasis(n, t, b);
+  const float3 ve = normalize(float3(dot(v, t), dot(v, b), max(dot(v, n), 1e-3)));
+  const float3 vh = normalize(float3(a * ve.x, a * ve.y, ve.z));
+  const float lensq = vh.x * vh.x + vh.y * vh.y;
+  const float3 t1 = lensq > 1e-12 ? float3(-vh.y, vh.x, 0.0) * rsqrt(lensq) : float3(1.0, 0.0, 0.0);
+  const float3 t2 = cross(vh, t1);
+  const float r = sqrt(u.x * (1.0 - kLobeTrim)), phi = 6.2831853 * u.y;
+  const float p1 = r * cos(phi);
+  const float s = 0.5 * (1.0 + vh.z);
+  const float p2 = (1.0 - s) * sqrt(max(1.0 - p1 * p1, 0.0)) + s * r * sin(phi);
+  const float3 nh = p1 * t1 + p2 * t2 + sqrt(max(1.0 - p1 * p1 - p2 * p2, 0.0)) * vh;
+  const float3 hl = normalize(float3(a * nh.x, a * nh.y, max(nh.z, 1e-6)));
+  const float3 h = t * hl.x + b * hl.y + n * hl.z;
+  return reflect(-v, h);
+}
+// That sampling's density at l (over directions; its trim a factor every texel shares).
+float pbrLobePdf(float3 n, float3 v, float3 l, float a) {
+  const float a2 = a * a, nv = max(dot(n, v), 1e-3);
+  const float3 h = normalize(v + l);
+  return pbrLobeG1(nv, a2) * pbrLobeD(max(dot(n, h), 0.0), a2) / (4.0 * nv);
+}
+// The lobe's BRDF x N.L at l, F aside (it's the reflection's share, p.F): D x the height-correlated visibility x N.L.
+float pbrLobeWeight(float3 n, float3 v, float3 l, float a) {
+  const float nl = dot(n, l);
+  if (nl <= 0.0) return 0.0;
+  const float a2 = a * a, nv = max(dot(n, v), 1e-3);
+  const float3 h = normalize(v + l);
+  const float vis = 0.5 / max(nl * sqrt(nv * nv * (1.0 - a2) + a2) + nv * sqrt(nl * nl * (1.0 - a2) + a2), 1e-5);
+  return pbrLobeD(max(dot(n, h), 0.0), a2) * vis * nl;
+}
+
 // How much of the reflection is the ray's (texelgi.slang reflectMain), the rest the ambient's.
 float pbrRayShare(Pbr p) { return 1.0 - smoothstep(kReflectRoughStart, kReflectRoughEnd, pbrAlpha(p)); }
+// ... an opaque texel's: the lobe's band with reflect_rough (lobe), else the mirror's.
+float pbrRayShareFor(Pbr p, bool lobe) {
+  return lobe ? 1.0 - smoothstep(kLobeRoughStart, kLobeRoughEnd, pbrAlpha(p)) : pbrRayShare(p);
+}
 
 // The way the reflection goes, kept off the face (a bump can turn it in).
 float3 pbrReflect(Pbr p, float3 faceN) {

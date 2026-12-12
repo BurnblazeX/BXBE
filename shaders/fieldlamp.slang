@@ -27,7 +27,7 @@
 // gLampSlot is the texel's slot, and the shadows (not the falloff, N.L or the
 // cards: those are every frame's) are kept in it: 8 lanes a word each, 0-3
 // after the slots' data, 4-7 after GI's eased bounce (24 x slots), the lane's
-// generation (high 8; 0 none) and what got through, RGB8 (glass tints it). A lane
+// generation (high 8; 0 none) and what got through, RGB8 as fieldTint8 keeps it (glass tints it, caustics focus it). A lane
 // whose generation is the light's is used as it is; else the light is
 // marched and kept. The CPU moves a lane's generation on when its light moves
 // (the carried one each 0.125 m: terrain.h kFieldLampLanes), changes or the
@@ -88,7 +88,7 @@ float3 fieldLampShadow(float3 p, float3 n, float3 q, float r) {
   const float3 dir = to / D;
   const float blur = max(rv / D, kLampGlassBlur);
   gPaneBlur = gLampDisc ? blur : 0.0;
-  const FieldHit h = fieldMarch(o, dir, D - rv - kLampClear, steps, tiles, rv / D);
+  const FieldHit h = fieldMarch(o, dir, D - rv - kLampClear, steps, tiles, rv / D, false, false, true);
   if (h.hit) {
     gPaneBlur = 0.0;
     return float3(0.0, 0.0, 0.0);
@@ -107,7 +107,7 @@ float3 fieldLampShadow(float3 p, float3 n, float3 q, float r) {
       const float3 at = c + (side * cos(phi) + up * sin(phi)) * rho - o;
       const float Di = length(at);
       // Each its leaves' and glass's share only: the cone has what's solid.
-      pass += fieldThroughOf(fieldMarch(o, at / Di, max(Di - rv - kLampClear, 0.0), steps, tiles, 0.0));
+      pass += fieldThroughOf(fieldMarch(o, at / Di, max(Di - rv - kLampClear, 0.0), steps, tiles, 0.0, false, false, true));
     }
     pass /= float(kLampDiscRays + 1u);
   }
@@ -225,10 +225,10 @@ float3 fieldLampsAt(float3 p, float3 n, bool cardsOn, float wrap = 0.0) {
     float3 s;
 #ifdef FIELD_LAMP_CACHE
     if (fresh) {
-      s = float3(float(entry & 255u), float((entry >> 8) & 255u), float((entry >> 16) & 255u)) / 255.0;
+      s = fieldTintOf8(uint3(entry & 255u, (entry >> 8) & 255u, (entry >> 16) & 255u));
     } else {
       s = fieldLampShadow(p, wrap > 0.0 ? to / max(d, 1e-4) : n, a.xyz, a.w);
-      const uint3 q = uint3(round(saturate(s) * 255.0));
+      const uint3 q = fieldTint8(s);
       if (lane >= 0) kept[lane] = (gen << 24) | q.x | (q.y << 8) | (q.z << 16);
     }
 #else

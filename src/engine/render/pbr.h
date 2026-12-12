@@ -5,8 +5,10 @@
 // The layout (labpbr.github.io), per channel of an _s texel:
 //   R  perceptual smoothness: roughness alpha = (1 - R / 255)^2
 //   G  0-229: F0 (linear) G / 255; 230-237: one of the standard's metals,
-//      F0 from its complex index (kLabMetals); 238-255: a metal whose albedo
-//      is its F0
+//      F0 from its complex index (kLabMetals) tinted by the albedo (the
+//      shader packs' way, a departure from WebBXB: dark art is dark metal,
+//      cast iron, where the bare metal's F0 alone drew it bright grey);
+//      238-255: a metal whose albedo is its F0
 //   B  porosity (0-64) or subsurface (65-255); not used yet
 //   A  emission (0-254; 255 none); not used yet
 // A face with no _s is (0, 10, 0, 255): rough, F0 0.04.
@@ -48,7 +50,7 @@ struct LabSpecular {
   std::array<double, 3> f0{0.04, 0.04, 0.04};
 };
 
-// albedo (linear, 0-1): the F0 of a 238-255 metal.
+// albedo (linear, 0-1): the F0 of a 238-255 metal, the tint of a 230-237 one.
 inline LabSpecular decodeSpecular(const uint8_t s[4], std::array<double, 3> albedo = {1, 1, 1}) {
   LabSpecular d;
   d.smoothness = s[0] / 255.0;
@@ -58,6 +60,7 @@ inline LabSpecular decodeSpecular(const uint8_t s[4], std::array<double, 3> albe
     d.f0 = {s[1] / 255.0, s[1] / 255.0, s[1] / 255.0};
   } else if (s[1] <= 237) {
     d.f0 = conductorF0(kLabMetals[s[1] - 230]);
+    for (int c = 0; c < 3; ++c) d.f0[c] *= albedo[c];
   } else {
     d.f0 = albedo;
   }

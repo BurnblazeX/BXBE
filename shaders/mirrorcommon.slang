@@ -1,7 +1,8 @@
 #pragma once
 // --- Mirror light: the frame's mirror rectangles and their texels' cache (render/mirrors.h) ---
 //
-// The list (binding 37): [0] (rectangles, mirror texels, the sun terms' slices: 1 all this frame, 0), [1], [2]
+// The list (binding 37): [0] (rectangles, mirror texels, the sun terms' slices: 1 all this frame, glass_glare back:
+// 1 the back faces' glare, mirrorBackGlare), [1], [2]
 // each lane's light's row in Tier B's light list (fieldlamp.slang), -1 none; [3], [4] each lane's weight (fading
 // in or out: render/mirrors.h easeMirrorLanes);
 // then four float4 a rectangle: (axis, sign, plane, mask: bit j mirrored
@@ -91,6 +92,38 @@ float mirrorLobe(uint bits, float3 back) {
   return exp((dot(r, back) - 1.0) / (w * w));
 }
 
+// Glass's second reflection (glass_glare back; WebBXB's glassBackGlare): the
+// receiver's ray along D meets m at H1, a glass face; the light came out
+// there having gone in (1 - F), across the slab (its glass cells behind H1, to
+// air: against something it's no mirror), off its back face and back
+// across: the same lobe and way as the front's (w, its weight), times the
+// slab's way in and out and its tint over twice the slab, where it went in
+// (H3, displaced by the refraction) is still on m. 0 with it off or no glass.
+float3 mirrorBackGlare(MirrorRect m, float3 H1, float3 D, float3 w) {
+  if (mirrors[0].w < 0.5) return float3(0.0, 0.0, 0.0);
+  const float voxel = asfloat(fieldTiles[3]);
+  const int3 v = int3(floor(fieldLocal(H1 - m.n * (0.5 * voxel))));
+  uint word;
+  if (!fieldGlassyAt(v, word)) return float3(0.0, 0.0, 0.0);
+  const int gs = kFieldVoxels / kGridCells;
+  const int3 step = -int3(m.n) * gs;
+  int3 at = v;
+  uint other;
+  int cells = 0;
+  while (cells < 32 && fieldGlassyAt(at, other)) at += step, ++cells;
+  if (fieldDistance(at, fieldTileCount()) <= 0.0) return float3(0.0, 0.0, 0.0);  // its back against something
+  const float thick = float(cells) * kTexelMetres * kTexels / float(kGridCells);
+  const float3 t1 = refract(D, m.n, 1.0 / 1.5);  // glass's ior (F0 0.04)
+  if (dot(t1, t1) < 1e-6) return float3(0.0, 0.0, 0.0);
+  const float s = thick / max(abs(dot(t1, m.n)), 1e-3);
+  const float3 H3 = H1 + t1 * s + reflect(t1, m.n) * s;
+  if (H3[m.ua] < m.uv.x || H3[m.ua] > m.uv.z || H3[m.va] < m.uv.y || H3[m.va] > m.uv.w) return float3(0.0, 0.0, 0.0);
+  bool solid;
+  const float4 pane = fieldPaneEntered(word, v, fieldLocal(H1), t1, 0.0, int(m.axis), solid);
+  if (solid) return float3(0.0, 0.0, 0.0);
+  return w * pane.w * exp(pane.xyz * (2.0 * s / (kTexelMetres * kTexels)));
+}
+
 // --- Mirror light (render/mirrors.h): the sun and the mirrored lights off the mirrors ---
 //
 // From the texel centred c (face n, bumped nS), the sun is seen in a mirror
@@ -124,12 +157,13 @@ float3 mirrorLightAt(float3 c, float3 n, float3 nS, bool cardsOn, float3 L, floa
       float t;
       if (facing > 0.0 && dot(n, D) > 0.0 && mirrorCross(m, c, D, t) && t < kMirrorReach) {
         const uint at = mirrorTexelAt(m, c + D * t) * kMirrorWords;
-        const float3 w = rgbValue(mirrorCache[at]) * mirrorLobe(mirrorCache[at + 1u], -D);
+        float3 w = rgbValue(mirrorCache[at]) * mirrorLobe(mirrorCache[at + 1u], -D);
+        w += mirrorBackGlare(m, c + D * t, D, w);
         if (any(w > 1e-4)) {
           float3 vis = float3(1.0, 1.0, 1.0);
           const float len = t / voxel - 2.0;
           if (len > 0.0) {
-            const FieldHit h = fieldMarch(o, D, len, steps, tiles, R);
+            const FieldHit h = fieldMarch(o, D, len, steps, tiles, R, false, false, true);
             vis = h.hit ? float3(0.0, 0.0, 0.0) : h.tint * (h.pass * saturate(h.vis));
           }
           if (cardsOn && any(vis > 0.0)) vis *= lightCards(c, c + D * t, R * t);
@@ -152,13 +186,14 @@ float3 mirrorLightAt(float3 c, float3 n, float3 nS, bool cardsOn, float3 L, floa
       float t;
       if (facing <= 0.0 || dot(n, D) <= 0.0 || !mirrorCross(m, c, D, t) || t >= dist) continue;
       const uint at = mirrorTexelAt(m, c + D * t) * kMirrorWords + 2u + 2u * j;
-      const float3 w = rgbValue(mirrorCache[at]) * mirrorLobe(mirrorCache[at + 1u], -D);
+      float3 w = rgbValue(mirrorCache[at]) * mirrorLobe(mirrorCache[at + 1u], -D);
+      w += mirrorBackGlare(m, c + D * t, D, w);
       if (!any(w > 1e-4)) continue;
       const float slope = a.w / dist;
       float3 vis = float3(1.0, 1.0, 1.0);
       const float len = t / voxel - 2.0;
       if (len > 0.0) {
-        const FieldHit h = fieldMarch(o, D, len, steps, tiles, slope);
+        const FieldHit h = fieldMarch(o, D, len, steps, tiles, slope, false, false, true);
         vis = h.hit ? float3(0.0, 0.0, 0.0) : h.tint * (h.pass * saturate(h.vis));
       }
       if (cardsOn && any(vis > 0.0)) vis *= lightCards(c, c + D * t, slope * t);

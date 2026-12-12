@@ -721,7 +721,8 @@ bool TerrainPass::buildPipeline(const ShaderLibrary& shaders, const PipelineCach
       {3, 0, VK_FORMAT_R32_UINT, offsetof(TerrainVertex, look)},
       {4, 0, VK_FORMAT_R32G32B32A32_UINT, offsetof(TerrainVertex, ao)}};
   enum class Kind { Solid, Blend, Sprite, Marker, Smoke, Model, ModelBlend, Leaves, Outline, Path,
-                    Key, KeyModel, Shade, ShadeModel, Read, Sky, SunMap, SunMapModel, Rig, GlassKey, GlassShade };
+                    Key, KeyModel, Shade, ShadeModel, Read, Sky, SunMap, SunMapModel, Rig, GlassKey, GlassShade,
+                    GlassDraw };  // GlassDraw: Blend writing depth (the traced glass, drawn opaque)
   // One of the four: the terrain's solid and cut-out faces, its translucent
   // ones (blended, not writing depth), the sprites (no vertex buffer, both
   // sides), the hover border (no vertex buffer, both sides, blended).
@@ -742,7 +743,7 @@ bool TerrainPass::buildPipeline(const ShaderLibrary& shaders, const PipelineCach
     const bool read = kind == Kind::Read;
     const bool skyDraw = kind == Kind::Sky;  // a full-screen triangle where the depth is still far
     const bool sunMap = kind == Kind::SunMap || kind == Kind::SunMapModel;  // terrain_sunmap.cpp
-    const bool terrain = kind == Kind::Solid || kind == Kind::Blend || kind == Kind::Key || kind == Kind::Shade ||
+    const bool terrain = kind == Kind::Solid || kind == Kind::Blend || kind == Kind::GlassDraw || kind == Kind::Key || kind == Kind::Shade ||
                          kind == Kind::SunMap || glassKey || kind == Kind::GlassShade;
     if (terrain) {
       vertexInput.vertexBindingDescriptionCount = 1;
@@ -767,8 +768,10 @@ bool TerrainPass::buildPipeline(const ShaderLibrary& shaders, const PipelineCach
     VkPipelineDepthStencilStateCreateInfo depth{VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO};
     depth.depthTestEnable = !read;  // the shade pass: against the key pass's depth, not writing
     const bool blended =
-        kind == Kind::Blend || kind == Kind::Marker || kind == Kind::ModelBlend || kind == Kind::Outline || kind == Kind::Path;
-    depth.depthWriteEnable = shade || read || skyDraw || glassKey ? VK_FALSE : (blended && kind != Kind::Path ? VK_FALSE : VK_TRUE);
+        kind == Kind::Blend || kind == Kind::GlassDraw || kind == Kind::Marker || kind == Kind::ModelBlend || kind == Kind::Outline ||
+        kind == Kind::Path;
+    depth.depthWriteEnable =
+        shade || read || skyDraw || glassKey ? VK_FALSE : (blended && kind != Kind::Path && kind != Kind::GlassDraw ? VK_FALSE : VK_TRUE);
     // Reversed Z; the path strictly, so a pixel it's drawn once stays drawn once.
     depth.depthCompareOp = kind == Kind::Path || sunMap ? VK_COMPARE_OP_GREATER : VK_COMPARE_OP_GREATER_OR_EQUAL;
     VkPipelineColorBlendAttachmentState attachment{};
@@ -818,6 +821,7 @@ bool TerrainPass::buildPipeline(const ShaderLibrary& shaders, const PipelineCach
   bool ok = build("terrain.vert", "terrain.frag", Kind::Solid, &pipeline_);
   ok = build("terrain.vert", "terrain.opaque", Kind::Solid, &opaquePipeline_) && ok;
   ok = build("terrain.vert", "terrain.blend", Kind::Blend, &blendPipeline_) && ok;
+  ok = build("terrain.vert", "terrain.blend", Kind::GlassDraw, &glassDrawPipeline_) && ok;
   ok = build("sprite.vert", "sprite.frag", Kind::Sprite, &spritePipeline_) && ok;
   ok = build("marker.vert", "marker.frag", Kind::Marker, &markerPipeline_) && ok;
   ok = build("outline.vert", "outline.frag", Kind::Outline, &outlinePipeline_) && ok;
@@ -833,6 +837,7 @@ bool TerrainPass::buildPipeline(const ShaderLibrary& shaders, const PipelineCach
     ok = build("terrain.vert", "terrain.keycut", Kind::Key, &keyCutPipeline_) && ok;
     ok = build("model.vert", "model.key", Kind::KeyModel, &keyModelPipeline_) && ok;
     ok = build("terrain.vert", "terrain.shade", Kind::Shade, &shadePipeline_) && ok;
+    ok = build("terrain.vert", "terrain.shadecut", Kind::Shade, &shadeCutPipeline_) && ok;  // the cut-outs: keyed a texel each
     if (fieldSun_) {  // the glass's sun and lights, a texel's once (Tier B)
       ok = build("terrain.vert", "terrain.keyglass", Kind::GlassKey, &glassKeyPipeline_) && ok;
       ok = build("terrain.vert", "terrain.shadeglass", Kind::GlassShade, &glassShadePipeline_) && ok;
@@ -3187,18 +3192,20 @@ void TerrainPass::record(VkCommandBuffer cmd, VkExtent2D extent) {
   clears[1].depthStencil = {0.0f, 0};  // reversed Z: far is 0
   const bool drawing = pipeline_ && anyVertices() && lightReady_;
   // The texel cache, when it's on and built for this picture.
-  const bool cached = drawing && cacheWanted_ && builtCache_ && keyPipeline_ && shadePipeline_ && insertPipeline_ &&
+  const bool cached = drawing && cacheWanted_ && builtCache_ && keyPipeline_ && shadePipeline_ && shadeCutPipeline_ && insertPipeline_ &&
                       readPipeline_ && keyFramebuffer_ && shadeFramebuffer_ && table_ && pixelSlots_ &&
                       cacheExtent_.width == extent.width && cacheExtent_.height == extent.height;
   Push push{};
   // The picture's width, and over it (from bit 13) the frame's tag the insert claims slots with
   // (texeltable.slang texelClaim; recordCache counts the frame on, hence the + 1).
   // Bit 22: this frame's glass texels are claimed, their sun and lights worked out once
-  // (terrain.slang fsShadeGlass), while their pixels' slots (from 2 x slots) fit the claims' 2^23.
+  // (terrain.slang fsShadeGlass), while the picture fits the claims' 2^23 (a glass pixel claims by its
+  // own index, texeltable.slang insertBlock: offsetting it by 2 x slots lost the glass past ~2 M pixels).
   glassClaimed_ = cached && (skip_ & 32768u) == 0 && blendCount_ && blendVertices_ && glassKeyPipeline_ &&
-                  glassShadePipeline_ && glassKeyFramebuffer_ &&
-                  2 * uint64_t{slots_} + uint64_t{extent.width} * extent.height < (uint64_t{1} << 23);
-  push.misc[1] = static_cast<float>(extent.width + (((cacheFrame_ + 1) & kClaimTagMask) << 13) + (glassClaimed_ ? 1u << 22 : 0u));
+                  glassShadePipeline_ && glassKeyFramebuffer_ && uint64_t{extent.width} * extent.height < (uint64_t{1} << 23);
+  // Bit 23: the table has a slot a pixel (terrain.slang kKeyPixels: blocks only past a texel a pixel).
+  push.misc[1] = static_cast<float>(extent.width + (((cacheFrame_ + 1) & kClaimTagMask) << 13) + (glassClaimed_ ? 1u << 22 : 0u) +
+                                    (uint64_t{slots_} >= uint64_t{extent.width} * extent.height ? 1u << 23 : 0u));
   push.misc[2] = static_cast<float>(4 * slots_);  // where the texel table's data start
   // GI's gain for a texel the cache has no slot for (it reads the bounce itself), 0 with no GI this frame.
   push.misc[3] = giRan_ ? static_cast<float>(frame_.giStrength) : 0.0f;
@@ -3213,9 +3220,10 @@ void TerrainPass::record(VkCommandBuffer cmd, VkExtent2D extent) {
     push.sun[3] = static_cast<float>(frame_.sun);
     push.light[0] = static_cast<float>(frame_.ambient);
     push.light[1] = static_cast<float>(frame_.skyFloor);
-    // bits: box light, voxel AO, PBR (pbr.slang; 8 / 16 / 24 its debug views)
+    // bits: box light, voxel AO, PBR (pbr.slang; 8 / 16 / 24 its debug views), glass_view's glassMain views (bits 5-7)
     push.light[2] = (frame_.boxLight ? 1.0f : 0.0f) + (frame_.voxelAO ? 2.0f : 0.0f) + (frame_.pbr ? 4.0f : 0.0f) +
-                    static_cast<float>(8 * (frame_.pbrView <= 3 ? std::max(frame_.pbrView, 0) : 0));  // the mirror view: the texel cache's only
+                    static_cast<float>(8 * (frame_.pbrView <= 3 ? std::max(frame_.pbrView, 0) : 0)) +  // the mirror view: the texel cache's only
+                    static_cast<float>(32 * (frame_.glassView >= 1 && frame_.glassView <= 4 ? frame_.glassView : 0));
     push.light[3] = static_cast<float>(interior_.dark);
     push.debug[0] = static_cast<float>(skip_);
     push.misc[0] = static_cast<float>(smokeNow_);
@@ -3227,6 +3235,7 @@ void TerrainPass::record(VkCommandBuffer cmd, VkExtent2D extent) {
     recordSkyUploads(cmd);  // outside the render pass
   }
   recordMirrors(cmd, cached);  // after the lights' list (it names lights in it); none packed when the cache doesn't run (nothing writes their texels)
+  glassTraced_ = false;  // recordCache sets it
   if (cached) recordCache(cmd, extent, &push, sizeof(push), kPushStages);
   if (drawing) recordRigLight(cmd, &push, sizeof(push));
   VkRenderPassBeginInfo rb{VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO};
@@ -3338,6 +3347,19 @@ void TerrainPass::record(VkCommandBuffer cmd, VkExtent2D extent) {
       GPU_ZONE("draw: sky");
       recordSkyDraw(cmd);
     }
+    // The translucent faces, farthest first, writing depth when traced (glassTraced_: drawn opaque,
+    // before what's blended over them), else after the hover border (5).
+    const auto drawTranslucent = [&](VkPipeline pipeline) {
+      GPU_ZONE("draw: translucent");
+      vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline);
+      vkCmdPushConstants(cmd, layout_, kStages, 0, sizeof(push), &push);
+      vkCmdBindVertexBuffers(cmd, 0, 1, &blendVertices_, &offset);
+      vkCmdBindIndexBuffer(cmd, blendBuffer_, 0, VK_INDEX_TYPE_UINT32);
+      vkCmdDrawIndexed(cmd, blendCount_, 1, 0, 0, 0);
+      vkCmdBindVertexBuffers(cmd, 0, 1, &bound0, &offset);
+    };
+    const bool translucent = blendPipeline_ && blendCount_ && blendVertices_;
+    if (translucent && glassTraced_) drawTranslucent(glassDrawPipeline_);
     // 3. The smoke's cubes.
     if (smokePipeline_ && smokeCount_) {
       GPU_ZONE("draw: smoke");
@@ -3382,16 +3404,8 @@ void TerrainPass::record(VkCommandBuffer cmd, VkExtent2D extent) {
         vkCmdDraw(cmd, 6, 1, 0, 0);
       }
     }
-    // 5. The translucent faces, farthest first.
-    if (blendPipeline_ && blendCount_ && blendVertices_) {
-      GPU_ZONE("draw: translucent");
-      vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, blendPipeline_);
-      vkCmdPushConstants(cmd, layout_, kStages, 0, sizeof(push), &push);
-      vkCmdBindVertexBuffers(cmd, 0, 1, &blendVertices_, &offset);
-      vkCmdBindIndexBuffer(cmd, blendBuffer_, 0, VK_INDEX_TYPE_UINT32);
-      vkCmdDrawIndexed(cmd, blendCount_, 1, 0, 0, 0);
-      vkCmdBindVertexBuffers(cmd, 0, 1, &bound0, &offset);
-    }
+    // 5. The translucent faces, farthest first (unless drawn opaque before the smoke).
+    if (translucent && !glassTraced_) drawTranslucent(blendPipeline_);
     // ... and the models' translucent faces, farthest first (after the solid quads in their buffer).
     if (modelBlendPipeline_ && modelQuadCount_ > modelSolidCount_) {
       GPU_ZONE("draw: model translucent");
@@ -3524,20 +3538,31 @@ void TerrainPass::buildGroup(const std::pair<int, int>& key) {
   }
   std::vector<TerrainVertex> vertices;
   std::vector<uint32_t> indices, cut;
+  std::vector<std::pair<const TerrainMesh*, uint32_t>> glassCut;  // a chunk's mesh and its vertices' base
   for (int cx = key.first * kMeshGroup; cx < (key.first + 1) * kMeshGroup; ++cx) {
     for (int cz = key.second * kMeshGroup; cz < (key.second + 1) * kMeshGroup; ++cz) {
       const auto it = chunkMeshes_.find({cx, cz});
-      if (it == chunkMeshes_.end() || (it->second.indices.empty() && it->second.cutIndices.empty())) continue;
+      if (it == chunkMeshes_.end() ||
+          (it->second.indices.empty() && it->second.cutIndices.empty() && it->second.glassCutIndices.empty())) {
+        continue;
+      }
       const TerrainMesh& m = it->second;
       const auto base = static_cast<uint32_t>(vertices.size());
       vertices.insert(vertices.end(), m.vertices.begin(), m.vertices.end());
       for (uint32_t i : m.indices) indices.push_back(base + i);
       for (uint32_t i : m.cutIndices) cut.push_back(base + i);
+      if (!m.glassCutIndices.empty()) glassCut.emplace_back(&m, base);
     }
+  }
+  // The glass's solid texels after the cut-outs: drawn with them, not into the sun map.
+  const auto sunMapCut = cut.size();
+  for (const auto& [m, base] : glassCut) {
+    for (uint32_t i : m->glassCutIndices) cut.push_back(base + i);
   }
   if (indices.empty() && cut.empty()) return;
   MeshGroup g;
   g.opaqueCount = static_cast<uint32_t>(indices.size());
+  g.sunMapCount = g.opaqueCount + static_cast<uint32_t>(sunMapCut);
   indices.insert(indices.end(), cut.begin(), cut.end());
   g.indexCount = static_cast<uint32_t>(indices.size());
   if (!makeBuffer(gpu_->allocator, indices.size() * sizeof(uint32_t), VK_BUFFER_USAGE_INDEX_BUFFER_BIT, indices.data(),
@@ -3676,11 +3701,11 @@ void TerrainPass::destroy() {
   destroyLift();
   destroySky();
   destroySunMap();
-  for (VkPipeline* p : {&pipeline_, &opaquePipeline_, &blendPipeline_, &spritePipeline_, &markerPipeline_, &outlinePipeline_, &pathPipeline_, &smokePipeline_, &skyPipeline_,
+  for (VkPipeline* p : {&pipeline_, &opaquePipeline_, &blendPipeline_, &glassDrawPipeline_, &spritePipeline_, &markerPipeline_, &outlinePipeline_, &pathPipeline_, &smokePipeline_, &skyPipeline_,
                         &sunPipeline_, &composePipeline_, &smokeLightPipeline_, &roomPipeline_, &roomEasePipeline_,
                         &fieldRoomPipeline_, &fieldRoomEasePipeline_, &rigLightPipeline_,
                         &lampPipeline_, &cardPipeline_, &modelPipeline_, &modelBlendPipeline_, &rigPipeline_, &leafPipeline_, &leafLightPipeline_,
-                        &smokeFieldPipeline_, &keyPipeline_, &keyCutPipeline_, &keyModelPipeline_, &shadePipeline_, &glassKeyPipeline_, &glassShadePipeline_, &shadeModelPipeline_, &readPipeline_,
+                        &smokeFieldPipeline_, &keyPipeline_, &keyCutPipeline_, &keyModelPipeline_, &shadePipeline_, &shadeCutPipeline_, &glassKeyPipeline_, &glassShadePipeline_, &shadeModelPipeline_, &readPipeline_,
                         &carryBricksPipeline_, &carryRunsPipeline_}) {
     if (*p) vkDestroyPipeline(dev, *p, nullptr);
     *p = VK_NULL_HANDLE;

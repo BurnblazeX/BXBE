@@ -2,6 +2,7 @@
 #include <doctest/doctest.h>
 
 #include <cmath>
+#include <numbers>
 #include <random>
 #include <string>
 
@@ -144,7 +145,7 @@ TEST_CASE("glass tints a march by the texel of the face it came in by, through i
     for (int z = -2; z <= 2; ++z) w.setBlock(x, 0, z, Block(stone));
   }
   w.setBlock(0, 2, 0, Block(glass));
-  // The glass's faces: their left half (art column) half red, their right half clear.
+  // The glass's faces: their left half (art column) half red (at alpha 128: half strength), their right half clear.
   TerrainArt art;
   art.layers = 2;
   art.rgba.assign(2u * kTextureTexels * kTextureTexels * 4, 255);
@@ -152,7 +153,7 @@ TEST_CASE("glass tints a march by the texel of the face it came in by, through i
     for (int x = 0; x < kTextureTexels; ++x) {
       uint8_t* t = &art.rgba[(static_cast<size_t>(kTextureTexels + y) * kTextureTexels + x) * 4];
       t[1] = t[2] = 64;  // sRGB: about 0.05 linear
-      if (x >= kTextureTexels / 2) t[3] = 0;
+      t[3] = x >= kTextureTexels / 2 ? 0 : 128;
     }
   }
   art.materials.resize(glass.material + 1);
@@ -167,7 +168,7 @@ TEST_CASE("glass tints a march by the texel of the face it came in by, through i
   // Straight up from the floor: through the red half, the clear half, beside it.
   const auto up = [&](const Field& g, double x) { return marchField(g, {x, top + 0.5, bz + 12.5}, {0, 1, 0}, 1e6); };
   // Head on, the faces let (1 - 0.04)^2 through; the bottom face's column 2 is red.
-  const double faces = 0.96 * 0.96, g = std::round(glassTexelTint(std::array<uint8_t, 4>{255, 64, 64, 255}.data()).y * 255) / 255;
+  const double faces = 0.96 * 0.96, g = std::round(glassTexelTint(std::array<uint8_t, 4>{255, 64, 64, 128}.data()).y * 255) / 255;
   const FieldHit red = up(f, bx + 2.5);
   CHECK_FALSE(red.hit);
   CHECK(red.tint.x == doctest::Approx(faces));
@@ -200,6 +201,186 @@ TEST_CASE("glass tints a march by the texel of the face it came in by, through i
   REQUIRE(updateField(f, w, {}, std::span(&tile, 1), &art));
   CHECK(f.glassImages() == 1);
   CHECK(up(f, bx + 2.5).tint == Vec3{1, 1, 1});
+}
+
+TEST_CASE("glass's bumps focus a light's march through it, the more the farther from its start (caustics)") {
+  World w;
+  Part stone;
+  stone.material = materialId("stone");
+  Part glass;
+  glass.material = materialId("glass");
+  for (int x = -2; x <= 2; ++x) {
+    for (int z = -2; z <= 2; ++z) w.setBlock(x, 0, z, Block(stone));
+  }
+  w.setBlock(0, 2, 0, Block(glass));
+  // Clear glass whose normal map leans further right along each row: a lens's spread, the same divergence everywhere
+  // (but the rows' ends).
+  TerrainArt art;
+  art.layers = 2;
+  art.rgba.assign(2u * kTextureTexels * kTextureTexels * 4, 255);
+  art.normals.assign(art.rgba.size(), 255);
+  for (int y = 0; y < kTextureTexels; ++y) {
+    for (int x = 0; x < kTextureTexels; ++x) {
+      const size_t i = (static_cast<size_t>(kTextureTexels + y) * kTextureTexels + x) * 4;
+      art.rgba[i + 3] = 0;
+      art.normals[i] = static_cast<uint8_t>(80 + 4 * x);
+      art.normals[i + 1] = 128;
+    }
+  }
+  art.materials.resize(glass.material + 1);
+  art.materials[glass.material] = {1, 1, 1, Look::Translucent};
+  const Field f = buildField(w, {}, nullptr, &art);
+  REQUIRE(f.hasGlass);
+  const int F = f.layout.voxels;
+  const int bx = -f.region.lo[0] * F, bz = -f.region.lo[2] * F, top = (1 - f.region.lo[1]) * F;
+  const double div = std::lround(8 / 255.0 * kGlassDivScale) / kGlassDivScale;  // (n(x + 1) - n(x - 1)) / 2, a byte's 2 / 255
+  // Straight up from the floor, a block below the glass: none, then focused by 1 + strength x metres x div.
+  const Vec3 o{bx + 12.5, top + 0.5, bz + 12.5};
+  const FieldHit flat = marchField(f, o, {0, 1, 0}, 1e6), lit = marchField(f, o, {0, 1, 0}, 1e6, 4096, 0, false, 4);
+  const double metres = (F - 0.5) * f.layout.voxelMetres();
+  CHECK(lit.tint.x / flat.tint.x == doctest::Approx(1 + 4 * metres * div).epsilon(1e-3));
+  CHECK(lit.tint.x > flat.tint.x);
+  CHECK(marchFieldPlain(f, o, {0, 1, 0}, 1e6, 1 << 20, false, 4).tint.x == doctest::Approx(lit.tint.x));
+  // Clamped to kCausticHigh.
+  CHECK(marchField(f, o, {0, 1, 0}, 1e6, 4096, 0, false, 1000).tint.x / flat.tint.x == doctest::Approx(kCausticHigh));
+  // The texel's word keeps its divergence beside its colour; a solid one is only solid.
+  CHECK(glassTexelSolid(kGlassSolidTexel));
+  CHECK_FALSE(glassTexelSolid(0x80FFFFFFu & 0x7FFFFFFFu));
+  CHECK(glassTexelDiv(0x02FFFFFFu) == doctest::Approx(2 / kGlassDivScale));
+  CHECK(glassTexelDiv(0xFEFFFFFFu) == doctest::Approx(-2 / kGlassDivScale));
+}
+
+TEST_CASE("a glass's tint is as strong as its alpha; its solid texels let nothing through") {
+  const auto tint = [](uint8_t a) { return glassTexelTint(std::array<uint8_t, 4>{255, 64, 64, a}.data()); };
+  CHECK(tint(0) == Vec3{1, 1, 1});
+  CHECK(tint(128).x == doctest::Approx(1));
+  const double lin64 = std::pow((64 / 255.0 + 0.055) / 1.055, 2.4);
+  CHECK(tint(128).y == doctest::Approx(1 + (lin64 - 1) * 128 / 255.0));
+  CHECK(tint(kSolidAlpha - 1).y < tint(128).y);
+  CHECK(tint(kSolidAlpha) == Vec3{0, 0, 0});
+  CHECK(tint(255) == Vec3{0, 0, 0});
+}
+
+TEST_CASE("a pane entered through a solid texel lets nothing through, or stops a march that asks; each glass cell has its own") {
+  World w;
+  Part stone;
+  stone.material = materialId("stone");
+  for (int x = -2; x <= 2; ++x) {
+    for (int z = -2; z <= 2; ++z) w.setBlock(x, 0, z, Block(stone));
+  }
+  // Two glass materials as slabs in one tile: framed below (its left half solid, its right half clear), blue above.
+  Part framed, blue;
+  framed.material = materialId("testFramedGlass");
+  framed.shape = Shape::Slab;
+  blue.material = materialId("testBlueGlass");
+  blue.shape = Shape::Slab;
+  blue.at = static_cast<uint8_t>(cellAt(0, kGrid - 1, 0));
+  Block b(framed);
+  b.parts[1] = blue;
+  b.count = 2;
+  w.setBlock(0, 2, 0, b);
+  TerrainArt art;
+  art.layers = 3;
+  const size_t K = static_cast<size_t>(kTextureTexels);
+  art.rgba.assign(3 * K * K * 4, 255);
+  for (size_t y = 0; y < K; ++y) {
+    for (size_t x = 0; x < K; ++x) {
+      uint8_t* f = &art.rgba[((K + y) * K + x) * 4];
+      f[3] = x < K / 2 ? 255 : 0;
+      uint8_t* t = &art.rgba[((2 * K + y) * K + x) * 4];
+      t[0] = t[1] = 64, t[3] = 200;
+    }
+  }
+  art.materials.resize(std::max(framed.material, blue.material) + 1u);
+  art.materials[framed.material] = {1, 1, 1, Look::Translucent};
+  art.materials[blue.material] = {2, 2, 2, Look::Translucent};
+  setMaterialSeeThrough(framed.material, true, true);
+  setMaterialSeeThrough(blue.material, true, true);
+  Field f = buildField(w, {}, nullptr, &art);
+  REQUIRE(f.hasGlass);
+  CHECK(f.glassImages() == 2);
+  const int F = f.layout.voxels;
+  const int bx = -f.region.lo[0] * F, bz = -f.region.lo[2] * F, top = (1 - f.region.lo[1]) * F;
+  const auto up = [&](double x, bool stops) { return marchField(f, {x, top + 0.5, bz + 12.5}, {0, 1, 0}, 1e6, 4096, 0, stops); };
+  // Up through the framed slab's solid half: nothing, or a hit at its bottom face.
+  CHECK_FALSE(up(bx + 2.5, false).hit);
+  CHECK(up(bx + 2.5, false).tint == Vec3{0, 0, 0});
+  const FieldHit stop = up(bx + 2.5, true);
+  REQUIRE(stop.hit);
+  CHECK(stop.voxel[1] == top + F);
+  CHECK(stop.axis == 1);
+  // Up through its clear half: then the blue slab above, tinted by its own image.
+  const FieldHit through = up(bx + 20.5, true);
+  CHECK_FALSE(through.hit);
+  const double faces = 0.96 * 0.96;
+  CHECK(through.tint.z == doctest::Approx(faces * faces).epsilon(1e-3));
+  CHECK(through.tint.x < through.tint.z * 0.9);
+  // The plain walk agrees.
+  for (const bool stops : {false, true}) {
+    for (const double x : {2.5, 20.5}) {
+      const FieldHit a = up(bx + x, stops), p = marchFieldPlain(f, {bx + x, top + 0.5, bz + 12.5}, {0, 1, 0}, 1e6, 1 << 20, stops);
+      CHECK(a.hit == p.hit);
+      CHECK(a.tint.distanceTo(p.tint) < 1e-6);
+    }
+  }
+  clearMaterialLooks();
+}
+
+TEST_CASE("the walk through glass refracts out at the angle it came in, reflects past the critical angle, stops at a frame") {
+  World w;
+  Part stone;
+  stone.material = materialId("stone");
+  for (int x = -2; x <= 4; ++x) {
+    for (int z = -2; z <= 2; ++z) w.setBlock(x, 0, z, Block(stone));
+  }
+  Part clear, framed;
+  clear.material = materialId("testClearGlass");
+  framed.material = materialId("testFramedGlass");
+  w.setBlock(0, 2, 0, Block(clear));
+  w.setBlock(3, 2, 0, Block(framed));
+  TerrainArt art;
+  art.layers = 3;
+  const size_t K = static_cast<size_t>(kTextureTexels);
+  art.rgba.assign(3 * K * K * 4, 255);
+  for (size_t i = 0; i < K * K; ++i) art.rgba[(K * K + i) * 4 + 3] = 64;  // clear: glass all over
+  art.rgba[(2 * K * K) * 4 + 3] = 64;                                      // framed: solid but one texel
+  art.materials.resize(std::max(clear.material, framed.material) + 1u);
+  art.materials[clear.material] = {1, 1, 1, Look::Translucent};
+  art.materials[framed.material] = {2, 2, 2, Look::Translucent};
+  setMaterialSeeThrough(clear.material, true, true);
+  setMaterialSeeThrough(framed.material, true, true);
+  const Field f = buildField(w, {}, nullptr, &art);
+  const int F = f.layout.voxels;
+  const double bx = -f.region.lo[0] * F, bz = -f.region.lo[2] * F, y0 = (2 - f.region.lo[1]) * F;  // block (0, 2, 0)'s low corner
+  const double ior = 1.5, f0 = 0.04;
+  // Head on, through the block along z: out the far face unbent, less its Fresnel.
+  GlassWalk a = glassWalk(f, {bx + 12.5, y0 + 12.5, bz + 0.01}, {0, 0, 1}, ior, f0);
+  CHECK(a.end == GlassWalk::Out);
+  CHECK(a.len == doctest::Approx(F - 0.01));
+  CHECK(a.dir.z == doctest::Approx(1));
+  CHECK(a.pass == doctest::Approx(0.96));
+  CHECK(a.p.z == doctest::Approx(bz + F));
+  // In at 45 degrees (Snell: 28.1 inside), out of the parallel face at 45 again, moved along.
+  const double s = std::sin(std::numbers::pi / 4) / ior;
+  GlassWalk b = glassWalk(f, {bx + 2.5, y0 + 12.5, bz + 0.01}, {s, 0, std::sqrt(1 - s * s)}, ior, f0);
+  CHECK(b.end == GlassWalk::Out);
+  CHECK(b.axis == 2);
+  CHECK(b.dir.x == doctest::Approx(std::sin(std::numbers::pi / 4)));
+  CHECK(b.dir.z == doctest::Approx(std::cos(std::numbers::pi / 4)));
+  CHECK(b.p.x == doctest::Approx(bx + 2.5 + (F - 0.01) * s / std::sqrt(1 - s * s)));
+  // Up at the top face at 53 degrees, past the critical 41.8: back in, then out of the +x face at 36.9 (64 outside).
+  GlassWalk c = glassWalk(f, {bx + 0.1 * F, y0 + 0.9 * F, bz + 12.5}, {0.8, 0.6, 0}, ior, f0);
+  CHECK(c.end == GlassWalk::Out);
+  CHECK(c.bounces == 1);
+  CHECK(c.axis == 0);
+  CHECK(c.dir.x == doctest::Approx(std::sqrt(1 - 0.81)));
+  CHECK(c.dir.y == doctest::Approx(-0.9));
+  // Out of the framed block: its far face's texel there is solid.
+  const double fx = bx + 3 * F;
+  GlassWalk d = glassWalk(f, {fx + 12.5, y0 + 12.5, bz + 0.01}, {0, 0, 1}, ior, f0);
+  CHECK(d.end == GlassWalk::Frame);
+  CHECK(d.p.z == doctest::Approx(bz + F));
+  clearMaterialLooks();
 }
 
 TEST_CASE("the field's march skips to the voxel a voxel-by-voxel walk reaches") {

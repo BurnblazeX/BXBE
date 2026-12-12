@@ -346,10 +346,10 @@ void TerrainPass::recordSunMap(VkCommandBuffer cmd) {
     vkCmdPushConstants(cmd, layout_, kStages, 0, sizeof push, &push);
     const VkDeviceSize offset = 0;
     for (const auto& [key, g] : meshGroups_) {
-      if (!g.indexCount) continue;
+      if (!g.sunMapCount) continue;
       vkCmdBindVertexBuffers(cmd, 0, 1, &g.vertices, &offset);
       vkCmdBindIndexBuffer(cmd, g.indices, 0, VK_INDEX_TYPE_UINT32);
-      vkCmdDrawIndexed(cmd, g.indexCount, 1, 0, 0, 0);
+      vkCmdDrawIndexed(cmd, g.sunMapCount, 1, 0, 0, 0);
     }
     if (sunMapModelPipeline_ && modelSolidCount_) {
       vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, sunMapModelPipeline_);

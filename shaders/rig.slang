@@ -77,8 +77,13 @@ VertexOut vsMain(uint vid : SV_VulkanVertexID) {
 // V the share that gets out to the sky (out of the field, or 32 m and above
 // the tops); bounce pi times the mean light the rest bring back from GI's
 // entries where they hit (giHitEntry). The rig isn't in the field, so a room
-// shuts its sky as it does the walls'.
+// shuts its sky as it does the walls'. Each ray is a cone (kRigSkyCone, about
+// its share of the sky; the field's distance softens it, fieldMarch's vis)
+// and reads the glass it crosses blurred over its width (gPaneBlur): hard
+// rays drew a window's frames and edges onto the rig's faces wherever a room's
+// only sky came in by a few of them (the texel cache's rays average theirs).
 static const uint kRigSkyRays = 12;
+static const float kRigSkyCone = 0.25;  // tan of each ray's half-angle
 float rigSkyAt(float3 at, float3 n, out float3 bounce) {
   bounce = float3(0.0, 0.0, 0.0);
   const float3 o = fieldLocal(at + n * 0.01);
@@ -97,7 +102,9 @@ float rigSkyAt(float3 at, float3 n, out float3 bounce) {
     const float u = (float(i) + 0.5) / float(kRigSkyRays);
     const float r = sqrt(u), phi = float(i) * 2.3999632;
     const float3 d = t * (r * cos(phi)) + b * (r * sin(phi)) + n * sqrt(1.0 - u);
-    const FieldHit h = fieldMarch(o, d, reach, steps, tiles, 0.0);
+    gPaneBlur = kRigSkyCone;
+    const FieldHit h = fieldMarch(o, d, reach, steps, tiles, kRigSkyCone);
+    gPaneBlur = 0.0;
     if (h.hit) {
       float3 L;
       if (gi && giHitEntry(o, d, h, L)) bounce += L;
@@ -110,7 +117,7 @@ float rigSkyAt(float3 at, float3 n, out float3 bounce) {
     const int3 v = int3(floor(o + d * reach));
     const int3 tile = v / F;
     if (exit <= reach || any(v < 0) || any(v >= tiles * F) || tile.y > int(fieldTiles[tops + uint(tile.z * tiles.x + tile.x)]))
-      seen += fieldPassOf(h);
+      seen += fieldPassOf(h) * saturate(h.vis);
   }
   bounce *= kPi / float(kRigSkyRays) * giGain();
   return seen / float(kRigSkyRays);

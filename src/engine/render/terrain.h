@@ -170,11 +170,14 @@ struct TerrainFrame {
   double giFloor = 0.05;  // the sky's floor with GI on
   int giSlices = 2;
   int giView = 0;
+  double giLevelPx = 16;  // gi_level_px: an entry's size on screen past which it goes a level coarser (0: no levels)
+  bool giCascades = false;  // gi_cascades (experimental): each level's rays its own interval, the next level's light past it (texelgi.slang)
   // Tier B's PBR (the `pbr` module: shaders/pbr.slang, LabPBR's _n, _s and _a):
   // on, and its debug view (1 the normals, 2 the specular: F0 red, alpha
   // green, metal blue; 3 what the specular adds alone; 4 the mirror light alone, the texel cache's).
   bool pbr = false;
   int pbrView = 0;
+  int glassView = 0;  // glass_view: 1 path, 2 thickness, 3 through, 4 reflect (texelgi.slang glassMain), 5 sun (blendMain)
   bool boxLight = true;   // off: the sun unshadowed, the sky open
   bool voxelAO = true;    // the corners' Grid AO (Tier C)
   SkyFrame sky;                // the sky's light, its view and the aerial (render/skylight.h)
@@ -212,6 +215,11 @@ class TerrainPass {
   void setWalkEveryFrame(int which) { walkEveryFrame_ = which; }
   // For profiling: parts of the shading left out (shaders/terrain.slang kSkip*).
   void setSkip(uint32_t mask) { skip_ = mask; }
+  // glass_glare (WebBXB's): 0 glass throws no mirror light, 1 off its front face, 2 off its back face too.
+  void setGlassGlare(int glare);
+  // glass_layers (1 or 2: glass seen through glass refracted too) and glass_dispersion (WebBXB's).
+  void setGlassView(int layers, bool dispersion) { glassLayers_ = layers, glassDispersion_ = dispersion; }
+  void setReflectRough(bool on) { reflectLobe_ = on; }
   // Tier B's field (render/field_pass.h): its two buffers, the sun marched
   // through them; null for the box light's sun. The pipelines are built again
   // when it turns on or off.
@@ -396,6 +404,7 @@ class TerrainPass {
   VkPipelineLayout layout_ = VK_NULL_HANDLE;
   VkPipeline opaquePipeline_ = VK_NULL_HANDLE;  // the opaque faces: terrain.slang fsOpaque, no discard
   VkPipeline pipeline_ = VK_NULL_HANDLE, blendPipeline_ = VK_NULL_HANDLE, spritePipeline_ = VK_NULL_HANDLE;
+  VkPipeline glassDrawPipeline_ = VK_NULL_HANDLE;  // the translucent faces, writing depth (glassTraced_)
   VkPipeline markerPipeline_ = VK_NULL_HANDLE, smokePipeline_ = VK_NULL_HANDLE, outlinePipeline_ = VK_NULL_HANDLE,
              pathPipeline_ = VK_NULL_HANDLE;
   // The art and the sprite sheets: what's drawn from, and what's uploaded.
@@ -527,7 +536,14 @@ class TerrainPass {
   VkRenderPass glassKeyRenderPass_ = VK_NULL_HANDLE;
   VkFramebuffer glassKeyFramebuffer_ = VK_NULL_HANDLE;
   bool glassClaimed_ = false;
+  // This frame's glass traced (texelgi.slang glassMain): fsBlend draws it opaque, so it's drawn with
+  // glassDrawPipeline_ (writing depth) before the smoke and the models' translucent faces, which
+  // otherwise drew over a pane in front of them (a torch's flames behind a window).
+  bool glassTraced_ = false;
   VkBuffer table_ = VK_NULL_HANDLE, pixelSlots_ = VK_NULL_HANDLE;
+  // The insert's count of keys that found no slot (texeltable.slang), after the pixels' and the glass's slots.
+  VkDeviceSize missAt() const { return 2 * VkDeviceSize{slots_} + VkDeviceSize{cacheExtent_.width} * cacheExtent_.height; }
+  uint32_t lastMisses_ = 0;  // a frame or two back: past 0, out-of-view slots go after kPressureKeepFrames
   VmaAllocation tableMemory_ = VK_NULL_HANDLE, pixelSlotMemory_ = VK_NULL_HANDLE;
   uint32_t slots_ = 0;
   VkExtent2D cacheExtent_{}, sceneExtent_{};
@@ -542,8 +558,10 @@ class TerrainPass {
   // Where in the list the work lists start (texelsun.slang pickMain): after the texels.
   uint32_t workAt() const { return 8 + 5 * slots_; }
   // The glass's list after the work lists (terrain.slang fsShadeGlass, texellamp.slang glassLampMain):
-  // [0] the count, 5 words a texel from 8, at most kGlassMost.
+  // [0] the count, 5 words a texel from 8, at most kGlassMost; then reflect_rough's camera of each of
+  // the last kLobeRing frames (texelgi.slang lobeRingAt), 4 words each.
   static constexpr uint32_t kGlassMost = 65536;
+  static constexpr uint32_t kLobeRing = 1024;
   uint32_t glassAt() const { return workAt() + 2 * (8 + slots_); }
   uint64_t skyChanges_ = UINT64_MAX;    // the field's changes the sky's rays last saw
   bool tableFresh_ = false;     // the table just made: zeroed before its first use
@@ -577,13 +595,23 @@ class TerrainPass {
   uint32_t giSlots_ = 0;
   bool giRan_ = false;  // last frame ran it (its counters mean something)
   VkPipeline giPickPipeline_ = VK_NULL_HANDLE, giArgsPipeline_ = VK_NULL_HANDLE, giPipeline_ = VK_NULL_HANDLE;
+  // GI's cascades (texelgi.slang casPickMain, cas1Main, cas2Main): the probes listed, then lit, level 2's first.
+  VkPipeline casPickPipeline_ = VK_NULL_HANDLE, cas1Pipeline_ = VK_NULL_HANDLE, cas2Pipeline_ = VK_NULL_HANDLE;
+  VkPipeline giLightPipeline_ = VK_NULL_HANDLE;  // settled entries' 4-ray update (texelgi.slang updateLightMain)
+  bool cascadesNow() const { return frame_.giCascades && casPickPipeline_ && cas1Pipeline_ && cas2Pipeline_; }
   VkPipeline giLeafPipeline_ = VK_NULL_HANDLE;  // the leaves ask for their entries (texelgi.slang leafAskMain)
   VkPipeline texelReflectPipeline_ = VK_NULL_HANDLE;  // PBR's reflection rays (texelgi.slang reflectMain)
+  VkPipeline texelReflectResolvePipeline_ = VK_NULL_HANDLE;  // reflect_rough: the rays reused and kept (reflectResolveMain)
+  bool reflectLobe_ = true;  // reflect_rough
+  VkPipeline texelGlassPipeline_ = VK_NULL_HANDLE;    // glass's view, traced (texelgi.slang glassMain)
   VkPipeline texelMirrorPipeline_ = VK_NULL_HANDLE;   // the mirror texels' terms (texelgi.slang mirrorCacheMain)
   // Mirror light (render/mirrors.h; Tier B with PBR; terrain_skip 65536 off): the
   // reflective faces' quads by chunk (from chunkMeshes_), their rectangles,
   // the frame's packed list (sun set 37) and the mirror texels' cache (38).
   std::vector<uint8_t> mirrorLayers_;
+  int glassGlare_ = 1;  // glass_glare: 0 none, 1 its front face in the mirror light, 2 its back face too
+  int glassLayers_ = 2;           // glass_layers: panes a view ray refracts through (texelgi.slang glassMain)
+  bool glassDispersion_ = false;  // glass_dispersion
   uint64_t mirrorArtGeneration_ = UINT64_MAX;
   std::map<std::pair<int, int>, std::vector<MirrorQuad>> chunkMirrors_;
   std::vector<MirrorRect> mirrorRects_;
@@ -611,7 +639,8 @@ class TerrainPass {
   std::array<uint64_t, 3> keptWorld_{};  // the field's changes, blocks' and models' revisions the cache last kept slots through
   double stepMs_[7] = {};  // before the cache, its keys, insert, shade, sun; the main pass; GI
   VkPipeline keyPipeline_ = VK_NULL_HANDLE, keyCutPipeline_ = VK_NULL_HANDLE, keyModelPipeline_ = VK_NULL_HANDLE;
-  VkPipeline shadePipeline_ = VK_NULL_HANDLE, shadeModelPipeline_ = VK_NULL_HANDLE, readPipeline_ = VK_NULL_HANDLE;
+  VkPipeline shadePipeline_ = VK_NULL_HANDLE, shadeCutPipeline_ = VK_NULL_HANDLE, shadeModelPipeline_ = VK_NULL_HANDLE,
+             readPipeline_ = VK_NULL_HANDLE;
   VkPipeline glassKeyPipeline_ = VK_NULL_HANDLE, glassShadePipeline_ = VK_NULL_HANDLE;
   // Interiors: the lift mask (set 0, binding 7) and the faces lifted blocks hide.
   InteriorFrame interior_;
@@ -855,6 +884,7 @@ class TerrainPass {
     VkBuffer vertices = VK_NULL_HANDLE, indices = VK_NULL_HANDLE;
     VmaAllocation vertexMemory = VK_NULL_HANDLE, indexMemory = VK_NULL_HANDLE;
     uint32_t indexCount = 0, opaqueCount = 0;  // the first opaqueCount indices are opaque
+    uint32_t sunMapCount = 0;  // then the cut-outs up to this, then the glass's solid texels (not in the sun map)
     Vec3 lo{0, 0, 0}, hi{0, 0, 0};
   };
   std::map<std::pair<int, int>, TerrainMesh> chunkMeshes_;

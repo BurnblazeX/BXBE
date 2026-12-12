@@ -7,6 +7,7 @@
 #include "engine/render/camera.h"
 #include "engine/render/sky.h"
 #include "engine/render/terrain_mesh.h"
+#include "engine/render/textures.h"
 #include "engine/world/faces.h"
 #include "golden.h"
 
@@ -122,6 +123,28 @@ TEST_CASE("a lone block is six outward faces; neighbours bury theirs") {
   // glass slab's underside, on the opaque one, is buried.
   CHECK(m.indices.size() == 11 * 6);
   CHECK(woundOutward(m));
+}
+
+TEST_CASE("a glass's faces draw blended; those with solid texels draw again as cut-outs, flagged") {
+  World w;
+  w.setBlock(0, 0, 0, blockOf(R"([["testFramedGlass"]])"));
+  const MaterialId m = materialId("testFramedGlass");
+  TerrainArt art;
+  art.layers = 3;
+  const size_t K = static_cast<size_t>(kTextureTexels);
+  art.rgba.assign(3 * K * K * 4, 64);  // layers 1 (sides) and 2 (top, bottom): glass at alpha 64
+  art.rgba[(K * K + 5) * 4 + 3] = 255;  // one solid texel on the sides
+  art.materials.resize(m + 1u);
+  art.materials[m] = {1, 2, 2, Look::Translucent};
+  CHECK(art.hasSolidTexels(1));
+  CHECK_FALSE(art.hasSolidTexels(2));
+  const TerrainMesh mesh = meshWorld(w, &art);
+  CHECK(mesh.indices.empty());
+  CHECK(mesh.cutIndices.empty());
+  CHECK(mesh.blendIndices.size() == 6 * 6);
+  CHECK(mesh.glassCutIndices.size() == 4 * 6);  // the four sides
+  for (const uint32_t i : mesh.glassCutIndices) CHECK((mesh.vertices[i].look & kGlassLook) != 0);
+  for (const uint32_t i : mesh.blendIndices) CHECK((mesh.vertices[i].look & kGlassLook) != 0);
 }
 
 TEST_CASE("packed parts' faces in one plane merge") {

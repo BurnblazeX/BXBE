@@ -50,7 +50,10 @@ bool crossedAlongX(const World& world, const Block& block, int x, int y, int z) 
 double BoxRegion::cellMetres() const { return kBlockMetres / n; }
 
 Vec3 glassTexelTint(const uint8_t* t) {
-  return t[3] == 0 ? Vec3{1, 1, 1} : Vec3{srgbToLinear(t[0]), srgbToLinear(t[1]), srgbToLinear(t[2])};
+  if (t[3] >= kSolidAlpha) return {0, 0, 0};
+  const double a = t[3] / 255.0;
+  const auto lerp = [&](uint8_t c) { return 1 + (srgbToLinear(c) - 1) * a; };
+  return {lerp(t[0]), lerp(t[1]), lerp(t[2])};
 }
 
 Vec3 glassCellTint(const uint8_t* rgba, int n, int i, int j, int k, bool alongX) {

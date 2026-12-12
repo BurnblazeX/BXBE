@@ -71,8 +71,10 @@ struct MirrorRect {
 
 // By art layer: 1 where any of its _s texels is smoother than kMirrorSmoothStart.
 std::vector<uint8_t> reflectiveLayers(const TerrainArt& art);
-// The mesh's opaque and cut-out axis-aligned quads whose layer reflects, appended to out.
-void mirrorQuads(const TerrainMesh& mesh, const std::vector<uint8_t>& reflective, std::vector<MirrorQuad>& out);
+// The mesh's opaque and cut-out axis-aligned quads whose layer reflects, appended to out;
+// glass: its translucent faces' too (glass_glare: glass glares at its own F0, as WebBXB's).
+void mirrorQuads(const TerrainMesh& mesh, const std::vector<uint8_t>& reflective, std::vector<MirrorQuad>& out,
+                 bool glass = false);
 // The quads, coplanar ones merged greedily (by rows of Grid cells) into rectangles.
 std::vector<MirrorRect> mergeMirrors(std::span<const MirrorQuad> quads);
 

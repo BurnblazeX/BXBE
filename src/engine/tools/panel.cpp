@@ -31,6 +31,7 @@ SidePanel::SidePanel(Host& host, Editor& editor, const Cvar& phone) : host_(host
     cvarControl(cvars, "field_view", "field (tier b)");
     cvarControl(cvars, "gi_view", "GI (tier b)");
     cvarControl(cvars, "pbr_view", "PBR / mirror light (tier b)");
+    cvarControl(cvars, "glass_view", "glass (tier b)");
   });
   addDebugSection("View", [&cvars] {
     cvarControl(cvars, "tier");
@@ -49,6 +50,11 @@ SidePanel::SidePanel(Host& host, Editor& editor, const Cvar& phone) : host_(host
     cvarControl(cvars, "sun_shadow", "sun shadow");
     cvarControl(cvars, "sun_size", "sun size (rad)", true);
     cvarControl(cvars, "glass_sun_size", "sun through glass (rad)", true);
+    cvarControl(cvars, "glass_caustics", "glass caustics", true);
+    cvarControl(cvars, "glass_glare", "glare off glass");
+    cvarControl(cvars, "glass_layers", "panes refracted", true);
+    cvarControl(cvars, "glass_dispersion", "glass dispersion");
+    cvarControl(cvars, "reflect_rough", "rough reflections");
     cvarControl(cvars, "sun_map", "far sun shadow");
     cvarControl(cvars, "sun_slices", "stale sun: a frame in", true);
     cvarControl(cvars, "sky_slices", "sky rays: a frame in", true);
