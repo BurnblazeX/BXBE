@@ -19,6 +19,7 @@
 
 #include "engine/framegraph.h"
 #include "engine/render/field_pass.h"
+#include "engine/render/rt_pass.h"
 #include "engine/render/terrain.h"
 #include "engine/pipecache.h"
 #include "engine/shaders.h"
@@ -90,6 +91,12 @@ class Renderer {
   void setGILevelPixels(double px) { giLevelPx_ = px; }
   // GI's cascades (texelgi.slang): each level's rays its own interval, the next level's light past it.
   void setGICascades(bool on) { giCascades_ = on; }
+  // Tier B's texel quality (cvar `texel_quality`): the texel cache's least
+  // block side, 1 high, 2 medium, 3 low (render/scale_spec.h); the pipelines rebuild.
+  void setTexelQuality(int block);
+  // texel_relight_ms: how long a cached texel keeps its light before it's lit
+  // again (below 0: high 0, medium 8, low 12); turned into frames each frame.
+  void setRelightMs(double ms) { relightMs_ = ms; }
   // The last frame's length (the frame loop's), for the work spread by rate (GI's slices).
   void noteFrameMs(double ms);
   int giSlicesNow() const { return giSlicesNow_; }
@@ -117,6 +124,8 @@ class Renderer {
   // `ae`: whether it's metering, the exposure now, its target and the metered mean (log2).
   std::string exposureSummary() const;
   std::string fieldSummary() const { return field_.summary(); }
+  // Tier A's acceleration structures (the `rt` module, render/rt_pass.h).
+  std::string rtSummary() const;
   std::string fieldProbe(double px, double py) const { return field_.probe(px, py, graph_.extent()); }
   const Field* field() const { return field_.field(); }
   uint32_t modelFaces() const { return terrain_.modelFaces(); }
@@ -166,12 +175,16 @@ class Renderer {
   ImageHandle scene_;
   TerrainPass terrain_;
   FieldPass field_;
+  RtPass rt_;  // Tier A only
+  uint64_t rtTlasGeneration_ = 0;  // the TLAS the sets were last given
   double agxPower_ = 1.1, agxSaturation_ = 1.05;
   double giStrength_ = 1;
   double giFloor_ = 0.05;
   int giSlices_ = 2, giView_ = 0, giSlicesNow_ = 2;
   double giHz_ = 0, frameMsEased_ = 0, giLevelPx_ = 16;
   bool giCascades_ = false;
+  double relightMs_ = -1;  // texel_relight_ms; below 0 the texel quality's own
+  int relightNow_ = 1;
   static constexpr int kGiMaxSlices = 8;
   int pbrView_ = 0;
   int glassDebugView_ = 0;

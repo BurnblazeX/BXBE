@@ -43,9 +43,10 @@ bool FieldPass::create(Gpu& gpu) {
       {0, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
       {1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
       {2, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
+      {39, VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},  // Tier A: the TLAS
   };
   VkDescriptorSetLayoutCreateInfo dsl{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
-  dsl.bindingCount = 3;
+  dsl.bindingCount = gpu.rayQuery ? 4 : 3;
   dsl.pBindings = bindings;
   if (vkCreateDescriptorSetLayout(dev, &dsl, nullptr, &setLayout_) != VK_SUCCESS) return false;
   const VkPushConstantRange push{VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(ViewPush)};
@@ -55,10 +56,12 @@ bool FieldPass::create(Gpu& gpu) {
   pl.pushConstantRangeCount = 1;
   pl.pPushConstantRanges = &push;
   if (vkCreatePipelineLayout(dev, &pl, nullptr, &layout_) != VK_SUCCESS) return false;
-  const VkDescriptorPoolSize sizes[] = {{VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1}, {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 2}};
+  const VkDescriptorPoolSize sizes[] = {{VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1},
+                                        {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 2},
+                                        {VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR, 1}};
   VkDescriptorPoolCreateInfo dp{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
   dp.maxSets = 1;
-  dp.poolSizeCount = 2;
+  dp.poolSizeCount = gpu.rayQuery ? 3 : 2;
   dp.pPoolSizes = sizes;
   if (vkCreateDescriptorPool(dev, &dp, nullptr, &pool_) != VK_SUCCESS) return false;
   VkDescriptorSetAllocateInfo da{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
@@ -103,6 +106,31 @@ bool FieldPass::buildPipeline(const ShaderLibrary& shaders, const PipelineCache&
   if (pipeline_) vkDestroyPipeline(gpu_->device, pipeline_, nullptr);
   pipeline_ = built;
   return true;
+}
+
+void FieldPass::setScene(VkAccelerationStructureKHR tlas) {
+  if (!set_ || !tlas || !gpu_->rayQuery) return;
+  VkWriteDescriptorSetAccelerationStructureKHR as{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET_ACCELERATION_STRUCTURE_KHR};
+  as.accelerationStructureCount = 1;
+  as.pAccelerationStructures = &tlas;
+  VkWriteDescriptorSet w{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
+  w.pNext = &as;
+  w.dstSet = set_;
+  w.dstBinding = 39;
+  w.descriptorCount = 1;
+  w.descriptorType = VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR;
+  vkUpdateDescriptorSets(gpu_->device, 1, &w, 0, nullptr);
+}
+
+void FieldPass::setRt(bool on) {
+  if (on == rt_) return;
+  waitEdit();  // its thread fills rtEdited_
+  rt_ = on;
+  rtReady_ = false;
+  rtEdited_.clear();
+  rtChange_ = RtChange{true, 0, 0, {}};  // the TLAS emptied; on, the build below fills it
+  if (on && built_) editWhole_ = true;  // a whole build, which makes its rectangles
+  if (built_ && tiles_.mapped) writeHeader();
 }
 
 void FieldPass::resize(VkImageView scene) {
@@ -172,6 +200,7 @@ void FieldPass::rebuild(const std::array<int, 2>* centre) {
   job.models = modelRevision_;
   job.art = artGeneration_;
   job.reuses = reuses;
+  job.rt = rt_;
   // The spare given to the thread (no frame reads it); none, and none in use: a load.
   const bool load = !tiles_.buffer;
   // (Still in the frames in flight just after a landing: new ones made instead.)
@@ -179,8 +208,13 @@ void FieldPass::rebuild(const std::array<int, 2>* centre) {
   Buffer spareTiles = spareFree ? std::exchange(spareTiles_, Buffer{}) : Buffer{};
   Buffer spareBricks = spareFree ? std::exchange(spareBricks_, Buffer{}) : Buffer{};
   job.result = std::async(std::launch::async, [copy, boxes = boxes_, region, art = art_, allocator = gpu_->allocator, load,
-                                               spareTiles, spareBricks, reuse]() mutable {
-    Built b{buildField(*copy, boxes, region, art, reuse), {}, {}, {}, {}};
+                                               spareTiles, spareBricks, reuse, rt = rt_]() mutable {
+    Built b{buildField(*copy, boxes, region, art, reuse, !rt), {}, {}, {}, {}, {}, false};
+    if (rt) {
+      HITCH_SCOPE("field thread: rt rectangles");
+      b.rt = rtFieldRects(b.field);
+      b.hasRt = true;
+    }
     const VkDeviceSize tb = tileBytes(b.field), bb = brickBytes(b.field);
     const auto drop = [&](Buffer& x) {
       if (x.buffer) vmaDestroyBuffer(allocator, x.buffer, x.memory);
@@ -235,6 +269,10 @@ void FieldPass::update() {
     edit_.reset();
     ++edits_;
     ++changes_;
+    if (rtReady_ && e != Edited::Whole) {
+      for (auto& g : rtEdited_) rtChange_.groups.push_back(std::move(g));
+    }
+    rtEdited_.clear();
     if (e == Edited::Upload) dirty_ = true;
     if (e == Edited::Whole) editWhole_ = true;
     else editsSince_.boxes.push_back(editBox_);
@@ -262,6 +300,14 @@ void FieldPass::update() {
       revision_ = job.revision;
       built_ = dirty_ = true;
       editsSince_.whole = true;
+      // Tier A: the TLAS made of this field this frame, or (made without) asked again.
+      rtReady_ = rt_ && b.hasRt;
+      rtChange_ = RtChange{true, rtReady_ ? field_.groupsX() : 0, rtReady_ ? field_.groupsZ() : 0, {}};
+      if (rtReady_) {
+        for (size_t i = 0; i < b.rt.size(); ++i) rtChange_.groups.emplace_back(static_cast<int>(i), std::move(b.rt[i]));
+      } else if (rt_) {
+        editWhole_ = true;
+      }
       if (b.tiles.buffer) {
         // Its buffers swapped in, no wait: the terrain's frames in flight
         // bind copies of its sets, so the old pair stays theirs a few frames,
@@ -343,9 +389,16 @@ void FieldPass::update() {
     // Its thread writes the mapped buffers as it goes: the frames till it
     // lands may see any of it, so it's an edit from now (and again as it lands).
     editsSince_.boxes.push_back(editBox_);
+    rtEdited_.clear();
     edit_ = std::async(std::launch::async, [this, copy = copyChunks(*world_, x0, x1, z0, z1), boxes = boxes_,
-                                            tiles = std::move(tiles), upload = dirty_, art = art_]() {
+                                            tiles = std::move(tiles), upload = dirty_, art = art_, rt = rt_ && rtReady_]() {
       if (!updateField(field_, *copy, boxes, tiles, art)) return Edited::Whole;
+      if (rt) {  // Tier A: the edit's groups' rectangles made again
+        const auto& lo = field_.region.lo;
+        const std::array<int, 3> a{editBox_[0] - lo[0], editBox_[1] - lo[1], editBox_[2] - lo[2]};
+        const std::array<int, 3> b{editBox_[3] - lo[0], editBox_[4] - lo[1], editBox_[5] - lo[2]};
+        for (int g : rtGroupsOf(field_, a, b)) rtEdited_.emplace_back(g, rtGroupRects(field_, g % field_.groupsX(), g / field_.groupsX()));
+      }
       if (field_.leaked > kLeakedShare * static_cast<double>(field_.bricks.size() / kBrickWords) ||
           field_.distLeaked > kLeakedShare * static_cast<double>(field_.dists.size() / kDistWords)) {
         return Edited::Whole;
@@ -382,6 +435,9 @@ void FieldPass::release() {
   if (gpu_) vkDeviceWaitIdle(gpu_->device);
   freeBuffers();
   field_ = Field{};
+  rtReady_ = false;
+  rtEdited_.clear();
+  rtChange_ = RtChange{true, 0, 0, {}};
   boxes_.clear();
   fieldBoxes_.clear();
   built_ = false;
@@ -526,6 +582,7 @@ void FieldPass::writeHeader() {
   h[14] = static_cast<uint32_t>(field_.bricks.size() + field_.dists.size() + field_.glass.size());  // where the albedos start
   f(15, std::tan(glassAngular_ / 2));  // the disc the glass's colour is taken over (fieldSunRay)
   f(16, caustics_);  // glass_caustics: the caustics' strength (fieldPaneEntered)
+  h[17] = rt_ && rtReady_ ? 1u : 0u;  // Tier A: the TLAS holds this field (fieldcommon.slang FIELD_RT)
   std::memcpy(tiles_.mapped, h, sizeof h);
   vmaFlushAllocation(gpu_->allocator, tiles_.memory, 0, sizeof h);
 }

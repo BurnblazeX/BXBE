@@ -38,9 +38,9 @@ std::vector<ShaderEntry> parseShaderList(std::string_view text, std::string* err
     std::istringstream words(line);
     std::string name, source, entry, stage;
     if (!(words >> name)) continue;  // blank or a comment
-    std::string extra;
-    if (!(words >> source >> entry >> stage) || (words >> extra)) {
-      if (error) *error = std::format("line {}: wants \"name source entry stage\"", number);
+    std::string variant, extra;
+    if (!(words >> source >> entry >> stage) || ((words >> variant) && variant != "a") || (words >> extra)) {
+      if (error) *error = std::format("line {}: wants \"name source entry stage [a]\"", number);
       return {};
     }
     VkShaderStageFlagBits bit;
@@ -55,6 +55,7 @@ std::vector<ShaderEntry> parseShaderList(std::string_view text, std::string* err
       return {};
     }
     out.push_back({name, source, entry, bit});
+    if (variant == "a") out.push_back({name + ".a", source, entry, bit, true});
   }
   return out;
 }
@@ -70,21 +71,25 @@ std::vector<ShaderEntry> readShaderList(const fs::path& file, std::string* error
 }
 
 std::vector<std::string> slangcArgs(const ShaderEntry& e, const fs::path& sourceDir, const fs::path& output) {
-  return {(sourceDir / e.source).string(),
-          "-target", "spirv",
-          "-profile", "spirv_1_3",
-          "-entry", e.entry,
-          "-stage", stageName(e.stage),
-          "-I", sourceDir.string(),
-          "-o", output.string()};
+  std::vector<std::string> args = {(sourceDir / e.source).string(),
+                                   "-target", "spirv",
+                                   "-profile", e.tierA ? "spirv_1_4" : "spirv_1_3",
+                                   "-entry", e.entry,
+                                   "-stage", stageName(e.stage),
+                                   "-I", sourceDir.string(),
+                                   "-o", output.string()};
+  if (e.tierA) args.insert(args.end(), {"-capability", "spvRayQueryKHR", "-DTIER_A=1"});
+  return args;
 }
 
-bool ShaderLibrary::init(VkDevice device, Paths paths, std::vector<ShaderEntry> entries) {
+bool ShaderLibrary::init(VkDevice device, Paths paths, std::vector<ShaderEntry> entries, bool rayQuery) {
   device_ = device;
+  rayQuery_ = rayQuery;
   paths_ = std::move(paths);
   shaders_.clear();
   bool ok = true;
   for (ShaderEntry& e : entries) {
+    if (e.tierA && !rayQuery) continue;  // a device without ray queries can't make its module
     Loaded l;
     l.entry = std::move(e);
     ok = load(l, paths_.spirvDir / (l.entry.name + ".spv")) && ok;
@@ -104,6 +109,12 @@ void ShaderLibrary::destroy() {
 }
 
 VkShaderModule ShaderLibrary::module(std::string_view name) const {
+  if (rayQuery_ && twins_) {
+    const std::string twin = std::string(name) + ".a";
+    for (const Loaded& l : shaders_) {
+      if (l.entry.name == twin) return l.module;
+    }
+  }
   for (const Loaded& l : shaders_) {
     if (l.entry.name == name) return l.module;
   }

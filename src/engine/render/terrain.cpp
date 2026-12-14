@@ -315,9 +315,12 @@ bool TerrainPass::create(Gpu& gpu) {
       {31, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},  // their skins
       {37, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},  // the mirror light's list (rig.slang lightMain: mirrorcommon.slang)
       {38, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr}};  // its mirror texels' cache
+  // Tier A: 39 the field's scene, the TLAS (render/rt_pass.h; fieldcommon.slang's ray queries).
+  std::vector<VkDescriptorSetLayoutBinding> drawList(drawBindings, drawBindings + kDrawBindings);
+  if (gpu.rayQuery) drawList.push_back({39, VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR, 1, kLightStages, nullptr});
   VkDescriptorSetLayoutCreateInfo dsl{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
-  dsl.bindingCount = kDrawBindings;
-  dsl.pBindings = drawBindings;
+  dsl.bindingCount = static_cast<uint32_t>(drawList.size());
+  dsl.pBindings = drawList.data();
   if (vkCreateDescriptorSetLayout(dev, &dsl, nullptr, &drawSetLayout_) != VK_SUCCESS) return false;
   VkDescriptorSetLayoutBinding walkBindings[kWalkBindings] = {};
   for (uint32_t i = 0; i < kWalkBindings; ++i) {
@@ -345,10 +348,11 @@ bool TerrainPass::create(Gpu& gpu) {
                                         {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 36 * kAllCopies},
                                         {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 3 * kAllCopies},
                                         {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 3 * kAllCopies},
-                                        {VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 11 * kAllCopies}};
+                                        {VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 11 * kAllCopies},
+                                        {VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR, kAllCopies}};
   VkDescriptorPoolCreateInfo dp{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
   dp.maxSets = 3 * kAllCopies;
-  dp.poolSizeCount = 5;
+  dp.poolSizeCount = gpu.rayQuery ? 6 : 5;
   dp.pPoolSizes = sizes;
   if (vkCreateDescriptorPool(dev, &dp, nullptr, &pool_) != VK_SUCCESS) return false;
   const VkDescriptorSetLayout setLayouts[3] = {drawSetLayout_, walkSetLayout_, smokeSetLayout_};
@@ -371,7 +375,7 @@ bool TerrainPass::create(Gpu& gpu) {
   if (!createCachePass() || !makeCacheTarget({1, 1})) return false;
   walkSet_ = sets[1];
   smokeSet_ = sets[2];
-  if (!addSetCopies(pool_, drawSetLayout_, drawSet_, drawBindings, kDrawBindings) ||
+  if (!addSetCopies(pool_, drawSetLayout_, drawSet_, drawList.data(), static_cast<uint32_t>(drawList.size())) ||
       !addSetCopies(pool_, walkSetLayout_, walkSet_, walkBindings, kWalkBindings) ||
       !addSetCopies(pool_, smokeSetLayout_, smokeSet_, smokeBindings, 5)) {
     return false;
@@ -672,6 +676,23 @@ void TerrainPass::setField(VkBuffer tiles, VkBuffer bricks) {
   }
 }
 
+void TerrainPass::setScene(VkAccelerationStructureKHR tlas) {
+  if (!gpu_->rayQuery || !tlas) return;
+  // The master sets (the frames in flight bind copies): the draws' and the kernels'.
+  VkWriteDescriptorSetAccelerationStructureKHR as{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET_ACCELERATION_STRUCTURE_KHR};
+  as.accelerationStructureCount = 1;
+  as.pAccelerationStructures = &tlas;
+  VkWriteDescriptorSet w[2] = {{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET}, {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET}};
+  for (int i = 0; i < 2; ++i) {
+    w[i].pNext = &as;
+    w[i].dstSet = i ? sunSet_ : drawSet_;
+    w[i].dstBinding = 39;
+    w[i].descriptorCount = 1;
+    w[i].descriptorType = VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR;
+  }
+  vkUpdateDescriptorSets(gpu_->device, sunSet_ ? 2 : 1, w, 0, nullptr);
+}
+
 void TerrainPass::writeField() {
   const VkDescriptorBufferInfo infos[2] = {{fieldTiles_ ? fieldTiles_ : fieldDummy_, 0, VK_WHOLE_SIZE},
                                            {fieldBricks_ ? fieldBricks_ : fieldDummy_, 0, VK_WHOLE_SIZE}};
@@ -748,7 +769,7 @@ bool TerrainPass::buildPipeline(const ShaderLibrary& shaders, const PipelineCach
     if (terrain) {
       vertexInput.vertexBindingDescriptionCount = 1;
       vertexInput.pVertexBindingDescriptions = &binding;
-      vertexInput.vertexAttributeDescriptionCount = 5;
+      vertexInput.vertexAttributeDescriptionCount = kind == Kind::SunMap ? 1 : 5;  // the sun map's reads the position alone
       vertexInput.pVertexAttributeDescriptions = attributes;
     }
     VkPipelineInputAssemblyStateCreateInfo assembly{VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO};
@@ -3236,8 +3257,11 @@ void TerrainPass::record(VkCommandBuffer cmd, VkExtent2D extent) {
   }
   recordMirrors(cmd, cached);  // after the lights' list (it names lights in it); none packed when the cache doesn't run (nothing writes their texels)
   glassTraced_ = false;  // recordCache sets it
-  if (cached) recordCache(cmd, extent, &push, sizeof(push), kPushStages);
+  // The rigs' light before the cache (its marches' latency beside the key and shade passes), waited for
+  // only before the main pass draws them (finishRigLight); the mirror texels it reads are last frame's.
   if (drawing) recordRigLight(cmd, &push, sizeof(push));
+  if (cached) recordCache(cmd, extent, &push, sizeof(push), kPushStages);
+  if (drawing) finishRigLight(cmd);
   VkRenderPassBeginInfo rb{VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO};
   rb.renderPass = cached ? loadRenderPass_ : renderPass_;
   rb.framebuffer = framebuffer_;

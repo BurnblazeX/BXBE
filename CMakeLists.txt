@@ -113,6 +113,8 @@ add_library(bxbe_engine STATIC
   src/engine/render/field.cpp
   src/engine/render/field_band.cpp
   src/engine/render/field_pass.cpp
+  src/engine/render/rt_scene.cpp
+  src/engine/render/rt_pass.cpp
   src/engine/render/textures.cpp
   src/engine/render/icons.cpp
   src/engine/models.cpp
@@ -175,16 +177,25 @@ endif()
 # --- Shaders: Slang to SPIR-V at build time (plan §9) ---
 #
 # shaders/shaders.list names each entry; every one becomes <name>.spv in
-# shaders/ next to the program, with the list copied beside them. Any .slang
-# change rebuilds them all (one may import another). The flags must match
+# shaders/ next to the program, with the list copied beside them. Each is
+# rebuilt when its source or a file it includes changes (slangc's depfile).
+# At most kSlangJobs compile at once: each takes up to half a GB, and all of
+# them at once (a common file changed) ran a 32-thread machine out of memory,
+# slangc failing to load spirv-opt or crashing. The flags must match
 # slangcArgs() in src/engine/shaders.cpp, which hot reload uses.
 find_program(SLANGC slangc HINTS "$ENV{VULKAN_SDK}/Bin" "$ENV{VULKAN_SDK}/bin" REQUIRED)
+set(BXBE_SLANG_JOBS 6 CACHE STRING "Shader compiles at once")
+set_property(GLOBAL APPEND PROPERTY JOB_POOLS slangc=${BXBE_SLANG_JOBS})  # Ninja
+file(WRITE "${CMAKE_BINARY_DIR}/slangc.props"  # Visual Studio: MSBuild's parallel custom build steps
+  "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n"
+  "<Project xmlns=\"http://schemas.microsoft.com/developer/msbuild/2003\">\n"
+  "  <ItemDefinitionGroup><CustomBuild><MaxProcesses>${BXBE_SLANG_JOBS}</MaxProcesses></CustomBuild></ItemDefinitionGroup>\n"
+  "</Project>\n")
 option(BXBE_DEV "A dev build: shader hot reload, and the control channel on by default" ON)
 
 set(SHADER_DIR "${CMAKE_SOURCE_DIR}/shaders")
 set(SHADER_OUT "${CMAKE_BINARY_DIR}/$<CONFIG>/shaders")
 set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${SHADER_DIR}/shaders.list")
-file(GLOB SHADER_SOURCES CONFIGURE_DEPENDS "${SHADER_DIR}/*.slang")
 file(STRINGS "${SHADER_DIR}/shaders.list" SHADER_LINES)
 set(SHADER_OUTPUTS "${SHADER_OUT}/shaders.list")
 add_custom_command(OUTPUT "${SHADER_OUT}/shaders.list"
@@ -201,16 +212,37 @@ foreach(line IN LISTS SHADER_LINES)
   list(GET fields 1 source)
   list(GET fields 2 entry)
   list(GET fields 3 stage)
+  list(LENGTH fields field_count)
+  set(variant "")
+  if(field_count GREATER 4)
+    list(GET fields 4 variant)
+  endif()
   add_custom_command(OUTPUT "${SHADER_OUT}/${name}.spv"
     COMMAND ${CMAKE_COMMAND} -E make_directory "${SHADER_OUT}"
     COMMAND "${SLANGC}" "${SHADER_DIR}/${source}" -target spirv -profile spirv_1_3 -entry ${entry} -stage ${stage}
-            -I "${SHADER_DIR}" -o "${SHADER_OUT}/${name}.spv"
-    DEPENDS ${SHADER_SOURCES}
+            -I "${SHADER_DIR}" -o "${SHADER_OUT}/${name}.spv" -depfile "${SHADER_OUT}/${name}.d"
+    DEPENDS "${SHADER_DIR}/${source}"
+    DEPFILE "${SHADER_OUT}/${name}.d"
+    JOB_POOL slangc
     COMMENT "slangc ${name}"
     VERBATIM)
   list(APPEND SHADER_OUTPUTS "${SHADER_OUT}/${name}.spv")
+  # `a`: the Tier A twin, SPIR-V 1.4 with ray queries (src/engine/shaders.h).
+  if(variant STREQUAL "a")
+    add_custom_command(OUTPUT "${SHADER_OUT}/${name}.a.spv"
+      COMMAND "${SLANGC}" "${SHADER_DIR}/${source}" -target spirv -profile spirv_1_4 -entry ${entry} -stage ${stage}
+              -I "${SHADER_DIR}" -o "${SHADER_OUT}/${name}.a.spv" -capability spvRayQueryKHR -DTIER_A=1
+              -depfile "${SHADER_OUT}/${name}.a.d"
+      DEPENDS "${SHADER_DIR}/${source}" "${SHADER_OUT}/${name}.spv"
+      DEPFILE "${SHADER_OUT}/${name}.a.d"
+      JOB_POOL slangc
+      COMMENT "slangc ${name}.a"
+      VERBATIM)
+    list(APPEND SHADER_OUTPUTS "${SHADER_OUT}/${name}.a.spv")
+  endif()
 endforeach()
 add_custom_target(bxbe_shaders DEPENDS ${SHADER_OUTPUTS})
+set_target_properties(bxbe_shaders PROPERTIES VS_USER_PROPS "${CMAKE_BINARY_DIR}/slangc.props")
 add_dependencies(bxbe bxbe_shaders)
 
 # --- Levels: levels/*.bxz next to the program (`load <zone>` looks there) ---
@@ -261,7 +293,8 @@ add_executable(bxbe_tests tests/main.cpp tests/tier_tests.cpp tests/store_tests.
                           tests/terrain_tests.cpp tests/boxlight_tests.cpp tests/art_tests.cpp
                           tests/perf_tests.cpp tests/smoke_tests.cpp tests/model_tests.cpp
                           tests/interior_tests.cpp tests/edit_tests.cpp tests/icon_tests.cpp
-                          tests/tree_tests.cpp tests/field_tests.cpp tests/sky_tests.cpp tests/rig_tests.cpp tests/gait_tests.cpp tests/mirror_tests.cpp)
+                          tests/tree_tests.cpp tests/field_tests.cpp tests/sky_tests.cpp tests/rig_tests.cpp tests/gait_tests.cpp tests/mirror_tests.cpp
+                          tests/rt_tests.cpp)
 target_link_libraries(bxbe_tests PRIVATE bxbe_engine doctest::doctest)
 target_compile_definitions(bxbe_tests PRIVATE BXBE_SOURCE_DIR="${CMAKE_SOURCE_DIR}")
 add_test(NAME bxbe_tests COMMAND bxbe_tests)

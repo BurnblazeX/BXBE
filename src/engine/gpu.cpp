@@ -151,15 +151,16 @@ bool Gpu::createDevice(size_t index, Tier tier) {
   VkPhysicalDeviceVulkan12Features v12{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES};
   VkPhysicalDeviceAccelerationStructureFeaturesKHR accel{
       VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ACCELERATION_STRUCTURE_FEATURES_KHR};
-  VkPhysicalDeviceRayQueryFeaturesKHR rayQuery{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_QUERY_FEATURES_KHR};
+  VkPhysicalDeviceRayQueryFeaturesKHR rayQueryFeatures{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_QUERY_FEATURES_KHR};
   const bool hardware = tier == Tier::A;  // hardware ray tracing
+  rayQuery = hardware;
   if (hardware) {  // the ceiling guarantees 1.3 and these features
     v12.bufferDeviceAddress = VK_TRUE;
     accel.accelerationStructure = VK_TRUE;
-    rayQuery.rayQuery = VK_TRUE;
+    rayQueryFeatures.rayQuery = VK_TRUE;
     features.pNext = &v12;
     v12.pNext = &accel;
-    accel.pNext = &rayQuery;
+    accel.pNext = &rayQueryFeatures;
     exts.push_back(VK_KHR_ACCELERATION_STRUCTURE_EXTENSION_NAME);
     exts.push_back(VK_KHR_RAY_QUERY_EXTENSION_NAME);
     exts.push_back(VK_KHR_DEFERRED_HOST_OPERATIONS_EXTENSION_NAME);

@@ -245,7 +245,7 @@ void fsShade(VertexOut in) {
   float3 c;
   const uint2 key = modelKey(in, c);
   uint slot;
-  if (!texelClaimed(in.position.xy, uint(params.misc.y), key, slot)) return;
+  if (!texelClaimed(in.position.xy, uint(params.misc.y), key, slot) || texelFresh(slot)) return;
   VertexOut v = in;
   v.world = c;
   gDeferSun = true;

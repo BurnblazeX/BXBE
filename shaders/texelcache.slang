@@ -64,6 +64,24 @@ bool texelClaimed(float2 frag, uint widthTag, uint2 key, out uint slot) {
          texelTable[texelRemap(slot * 4u + 1u, TEXEL_SLOTS)] == texelClaim(pixel, widthTag >> 13);
 }
 
+// The relight (texel_relight_ms; list word 1 the period P in frames, the
+// CPU's): a claimed texel lit within P frames keeps its light from then (its
+// data words hold the blend's and reflections' last), unless it's its turn
+// (one frame in P, its phase by its slot, so the view's texels spread over the
+// frames). It isn't listed, so the sun, sky, lights, blend and reflections
+// pass it over too. At P frames of a few ms nothing shows: the lag is under a
+// 120 Hz frame. A new slot, an evicted one and a restart (the world changed,
+// the sun jumped: texeltable.slang evictMain) have no stamp and are lit at once.
+bool texelFresh(uint slot) {
+  const uint period = texelList[1];
+  if (period <= 1u) return false;
+  const uint lit = texelTable[texelRemap(uint(params.misc.z) / 4u * 28u + slot * 4u + 3u, TEXEL_SLOTS)];
+  if (lit == 0u) return false;
+  const uint tag = (uint(params.misc.y) >> 13) & 511u;
+  const uint age = (tag - lit) & 511u;
+  return age < 2u * period && (tag + slot * 7u) % period != 0u;
+}
+
 // The slot's colour but for the field's sun and the sky, the sun's share and
 // the sky's; listed for texelsun.slang (the sun marched only where it
 // reaches: else its visibility is 0, never read as more).
@@ -75,12 +93,18 @@ void texelStore(uint slot, float3 base, float3 sun, float3 sky, float3 lamp, boo
   const uint q = (slots + slot * (kTexelBlock / 4u));  // the block in uint4s (4 x slots words = slots uint4s)
   texelTable4[q] = uint4(halfBits(base.r) | (halfBits(base.g) << 16), halfBits(base.b) | (halfBits(sun.r) << 16),
                          halfBits(sun.g) | (halfBits(sun.b) << 16), asuint(0.0));
-  texelTable4[q + 1u] = uint4(p.on ? pbrNormalBits(p.n) : 0u, pbrSurfaceBits(p), p.on ? rgbBits(sunSpec) : 0u, 0u);
+  texelTable4[q + 1u] = uint4(p.on ? pbrNormalBits(p.n) : 0u, pbrSurfaceBits(p), p.on ? rgbBits(sunSpec) : 0u,
+                              ((uint(params.misc.y) >> 13) & 511u) | 512u);  // when it was lit (texelFresh)
   texelTable4[q + 2u] = uint4(rgbBits(view), rgbBits(aerial), halfBits(lamp.r) | (halfBits(lamp.g) << 16),
                               halfBits(lamp.b) | (lampCards ? 0x10000u : 0u));
-  // The light (till the blend, texelsun.slang: hits see at least this) and the sky's first word.
+  // The light and the sky's first word. A texel lit before keeps its light
+  // from the last blend: the reflection rays and glass's trace run before
+  // this frame's blend (TerrainPass) and read it, and this frame's base alone
+  // (no sun, no sky) drew glass and reflections black. A new one (its light
+  // 0: texeltable.slang evictMain clears it) has base till the blend
+  // (texelsun.slang): hits see at least this.
   const uint w = 4u * q + 12u;
-  texelTable[w] = rgbBits(base);
+  if (texelTable[w] == 0u) texelTable[w] = rgbBits(base);
   texelTable[w + 1u] = rgbBits(sky);
   if (any(sun > 0.0)) face |= 0x80u;
   uint i;

@@ -101,7 +101,10 @@ void evictMain(uint3 id: SV_DispatchThreadID) {
     for (uint i = 0u; i < 4u; ++i) table[texelRemap(params.lamps + (params.mask + 1u) * 4u + s * 4u + i, TEXEL_SLOTS)] = 0u;  // the sky's
     table[texelRemap((params.mask + 1u) * 23u + s, TEXEL_SLOTS)] = 0u;  // GI's bounce, eased (texelsun.slang blendMain)
     table[texelRemap((params.mask + 1u) * 32u + s * 4u + 3u, TEXEL_SLOTS)] = 0u;  // the lobe's history (texelgi.slang reflectResolveMain)
+    table[texelRemap((params.mask + 1u) * 28u + s * 4u + 3u, TEXEL_SLOTS)] = 0u;  // when it was lit (texelcache.slang texelFresh)
+    table[texelRemap((params.mask + 1u) * 20u + s, TEXEL_SLOTS)] = 0u;  // its light: a new texel's starts at its base (texelcache.slang texelStore)
   } else if (params.restart != 0u) {
     table[texelRemap(s * 4u + 3u, TEXEL_SLOTS)] = 0u;
+    table[texelRemap((params.mask + 1u) * 28u + s * 4u + 3u, TEXEL_SLOTS)] = 0u;  // lit again at once
   }
 }

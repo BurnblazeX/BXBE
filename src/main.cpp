@@ -54,6 +54,7 @@
 #include "engine/perfhint.h"
 #include "engine/renderdoc.h"
 #include "engine/renderer.h"
+#include "engine/gpu_zone.h"
 #include "engine/store.h"
 #include "engine/swapchain.h"
 #include "engine/tier.h"
@@ -501,6 +502,26 @@ int run(const Args& args, const Store& store) {
                                    "it (smoother, but about 10% darker and dark on small faces such as a stair's risers)");
   giCascades.onChange([&](Cvar& c) { renderer.setGICascades(c.getBool()); });
   renderer.setGICascades(giCascades.getBool());
+  Cvar& texelQuality = cvars.addEnum("texel_quality", "high", {"high", "medium", "low"},
+                                     "Tier B's texel quality: the light (sun, sky, lights, GI, reflections, mirrors, "
+                                     "glass) worked out a texel at a time (high), or for blocks of 2 x 2 (medium) or "
+                                     "3 x 3 texels (low); the art stays each pixel's");
+  auto texelQualityChanged = [&](Cvar& c) {
+    const std::string& v = c.getString();
+    renderer.setTexelQuality(v == "low" ? 3 : v == "medium" ? 2 : 1);
+  };
+  texelQuality.onChange(texelQualityChanged);
+  Cvar& gpuSerial = cvars.addBool("gpu_serial", false,
+                                  "profiling: a full barrier round every GPU zone outside a render pass, so trace's "
+                                  "zones are each pass's own time (slower: measure with it, never judge fps by it)",
+                                  CvarSession);
+  gpuSerial.onChange([](Cvar& c) { setGpuSerial(c.getBool()); });
+  Cvar& texelRelight = cvars.addFloat("texel_relight_ms", -1, -1, 100,
+                                      "Tier B: how long a cached texel keeps its light before it's lit again, in ms "
+                                      "(at most 8 frames); -1 the texel quality's own: high 0 (every frame), medium 8, low 12");
+  texelRelight.onChange([&](Cvar& c) { renderer.setRelightMs(c.getFloat()); });
+  renderer.setRelightMs(texelRelight.getFloat());
+  texelQualityChanged(texelQuality);
   Cvar& pbrView = cvars.addEnum("pbr_view", "off", {"off", "normals", "specular", "reflect", "mirror"},
                                 "debug view (Tier B's PBR): the bumped normals as colour, the specular (F0 red, roughness "
                                 "green, metal blue), the highlights and reflections alone, or the mirror light alone (on grey)",
@@ -723,6 +744,11 @@ int run(const Args& args, const Store& store) {
                        }
                        if (a.size() != 1) return out.fail("usage: field [ray <px> <py>]");
                        out.print(renderer.fieldSummary());
+                     });
+  console.addCommand("rt_stats", "rt_stats", "Tier A's acceleration structures: the field's groups, triangles, memory and builds (module `rt`)",
+                     [&](const CommandArgs& a, CommandOutput& out) {
+                       if (a.size() != 1) return out.fail("usage: rt_stats");
+                       out.print(renderer.rtSummary());
                      });
   console.addCommand("boxlight_bench", "boxlight_bench off|sun|sky",
                      "walks the box light's sun (or sky and sun) every frame, so gpuprofile's terrain time includes them",

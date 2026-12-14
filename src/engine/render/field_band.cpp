@@ -59,6 +59,7 @@ int Field::distance(int x, int y, int z) const {
 }
 
 void Field::buildBand(const std::array<int, 3>& lo, const std::array<int, 3>& hi, const Field* reuse) {
+  if (!band) return;
   const FieldLayout& L = layout;
   const int F = L.voxels, b = L.brick, n = L.bricks, W = L.words, S = L.stride();
   const int r = (kFieldBand + b - 1) / b;  // bricks the band reaches

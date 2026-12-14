@@ -22,6 +22,7 @@ class Gpu {
   bool createInstance(const std::vector<const char*>& extensions, bool validation);
   std::vector<DeviceCaps> probeAll(VkSurfaceKHR surface);
   bool createDevice(size_t index, Tier tier);
+  bool rayQuery = false;  // the device was made with acceleration structures and ray queries (Tier A)
   void destroyDevice();
   void destroyInstance();
 

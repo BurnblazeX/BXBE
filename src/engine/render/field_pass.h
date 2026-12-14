@@ -30,6 +30,7 @@
 
 #include "engine/mat.h"
 #include "engine/render/field.h"
+#include "engine/render/rt_scene.h"
 
 namespace bxbe {
 
@@ -66,6 +67,14 @@ class FieldPass {
   void setSun(SunShadow mode, double angular, double glassAngular);
   // glass_caustics: how strongly glass's bumps focus the sun and lights through it (0 none).
   void setCaustics(double strength);
+  // Tier A (the `rt` module): the field's scene for the RT cores (render/rt_scene.h),
+  // made on the build's and edits' threads; turning it on builds the field again.
+  // The header's word 17 says the shaders may ask the TLAS (it holds this field).
+  void setRt(bool on);
+  // What changed in the scene since the last call (the RT pass builds it).
+  RtChange takeRt() { return std::exchange(rtChange_, RtChange{}); }
+  // Tier A: the TLAS, binding 39 of the view's set.
+  void setScene(VkAccelerationStructureKHR tlas);
   VkBuffer tilesBuffer() const { return built_ ? tiles_.buffer : VK_NULL_HANDLE; }
   VkBuffer bricksBuffer() const { return built_ ? bricks_.buffer : VK_NULL_HANDLE; }
   // A count of the buffers' contents changing: what was marched through them before may differ.
@@ -112,6 +121,8 @@ class FieldPass {
     Field field;
     Buffer tiles, bricks;
     Buffer spareTiles, spareBricks;
+    std::vector<std::vector<RtRect>> rt;  // Tier A's rectangles, every group's
+    bool hasRt = false;
   };
   void rebuild(const std::array<int, 2>* centre);
   void dropJob();  // a whole build waited for and thrown away, its buffers freed
@@ -153,6 +164,7 @@ class FieldPass {
     uint64_t models = 0;  // the models' revision its boxes are of
     uint64_t art = 0;     // the art's generation
     bool reuses = false;  // it reads field_ (a moved window's band): no edit touches it till it lands
+    bool rt = false;      // it makes Tier A's rectangles
   };
   uint64_t fieldModels_ = UINT64_MAX;  // the models' revision fieldBoxes_ is of
   std::optional<Job> job_;  // a whole build off the main thread
@@ -161,6 +173,11 @@ class FieldPass {
   enum class Edited { Copied, Upload, Whole };
   std::optional<std::future<Edited>> edit_;
   bool editWhole_ = false;  // the last edit asked for a whole build
+  // Tier A: on, the TLAS holds this field (rtReady_), the change not taken yet,
+  // and the groups an edit's thread remade.
+  bool rt_ = false, rtReady_ = false;
+  RtChange rtChange_;
+  std::vector<std::pair<int, std::vector<RtRect>>> rtEdited_;
   std::array<int, 6> editBox_{};  // the running edit's tiles
   Edits editsSince_;  // since takeEdits
   uint32_t edits_ = 0, rebuilds_ = 0;

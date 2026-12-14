@@ -1,4 +1,5 @@
 #include "engine/renderer.h"
+#include "engine/render/scale_spec.h"
 
 #include "engine/hitch.h"
 
@@ -8,6 +9,7 @@
 #include <cmath>
 
 #include <chrono>
+#include <format>
 
 #include "engine/gpu.h"
 #include "engine/log.h"
@@ -114,6 +116,18 @@ class FieldSunModule : public Module {
   ModuleNeeds needs() const override { return {{"field"}, Tier::B, {}}; }
 };
 
+class RtModule : public Module {
+ public:
+  std::string_view name() const override { return "rt"; }
+  std::string_view help() const override {
+    return "Tier A: the field's hard rays as ray queries on the RT cores (the field's faces as triangles, a BLAS a tile group)";
+  }
+  std::string_view fallback() const override { return "the field's march (Tier B's)"; }
+  ModuleNeeds needs() const override {
+    return {{"field"}, Tier::A, {{"ray queries", [](const DeviceCaps& c) { return c.rayQuery && c.accelerationStructure; }}}};
+  }
+};
+
 class PbrModule : public Module {
  public:
   std::string_view name() const override { return "pbr"; }
@@ -166,6 +180,7 @@ Renderer::Renderer(ModuleRegistry& modules, RecordFn uiPass)
   modules_.add(std::make_unique<VoxelAOModule>());
   modules_.add(std::make_unique<FieldModule>());
   modules_.add(std::make_unique<FieldSunModule>());
+  modules_.add(std::make_unique<RtModule>());
   modules_.add(std::make_unique<TexelCacheModule>());
   modules_.add(std::make_unique<GIModule>());
   modules_.add(std::make_unique<PbrModule>());
@@ -205,7 +220,10 @@ Renderer::Renderer(ModuleRegistry& modules, RecordFn uiPass)
   terrain.module = "terrain";
   terrain.stage = Stage::Offscreen;
   terrain.uses = {{scene_, Access::ColourWrite}};
-  terrain.record = [this](VkCommandBuffer cmd, const PassContext& ctx) { terrain_.record(cmd, ctx.extent); };
+  terrain.record = [this](VkCommandBuffer cmd, const PassContext& ctx) {
+    if (gpu_ && gpu_->rayQuery) rt_.record(cmd);  // Tier A: the scene's builds, before anything reads it
+    terrain_.record(cmd, ctx.extent);
+  };
   graph_.addPass(std::move(terrain));
 
   // The field's debug view, over the terrain, only while it's on.
@@ -290,11 +308,18 @@ bool Renderer::create(Gpu& gpu, const RenderTarget& swapchain, const ShaderLibra
     log::error("shaders: {}", listError.empty() ? "the list is empty" : listError);
     return false;
   }
-  if (!shaders_.init(dev, shaderPaths, std::move(list))) return false;
+  if (!shaders_.init(dev, shaderPaths, std::move(list), gpu.rayQuery)) return false;
+  shaders_.setTwins(modules_.active("rt"));
   cache_.create(dev, gpu.caps, pipelineCacheFile(storeDir, gpu.caps));
   if (!graph_.createGpu(gpu, RenderTarget::kFramesInFlight)) return false;
   if (!terrain_.create(gpu)) return false;
   if (!field_.create(gpu)) return false;
+  if (gpu.rayQuery) {
+    if (!rt_.create(gpu)) return false;
+    rtTlasGeneration_ = rt_.tlasGeneration();
+    terrain_.setScene(rt_.tlas());
+    field_.setScene(rt_.tlas());
+  }
 
   // Layouts, the sampler and the descriptor sets; pipelines come after.
   VkDescriptorSetLayoutBinding storage{0, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
@@ -374,6 +399,11 @@ bool Renderer::buildPipelines() {
 
 bool Renderer::buildTerrain() { return terrain_.buildPipeline(shaders_, cache_); }
 bool Renderer::buildField() { return field_.buildPipeline(shaders_, cache_); }
+
+std::string Renderer::rtSummary() const {
+  if (!gpu_ || !gpu_->rayQuery) return "rt: Tier A only (this device or tier has no ray queries)";
+  return std::format("{}; {}", rt_.summary(), modules_.active("rt") ? "on" : "off (the field's march)");
+}
 
 // Each pipeline is built beside the old one; one that fails to build (a bad
 // hot-reloaded shader) leaves the old one running.
@@ -527,6 +557,7 @@ void Renderer::destroy() {
   *p_ = Passes{};
   terrain_.destroy();
   field_.destroy();
+  rt_.destroy();
   graph_.destroyGpu();
   cache_.destroy();
   shaders_.destroy();
@@ -572,6 +603,13 @@ void Renderer::noteFrameMs(double ms) {
     s = std::clamp(s, giSlices_, std::max(giSlices_, kGiMaxSlices));
   }
   giSlicesNow_ = s;
+  // The texel cache's relight period in frames (texelcache.slang texelFresh), with the same hysteresis.
+  const int block = texelBlockSetting();
+  const double relight = relightMs_ >= 0 ? relightMs_ : block == 3 ? 12.0 : block == 2 ? 8.0 : 0.0;
+  const double frames = frameMsEased_ > 0 ? relight / frameMsEased_ : 1.0;
+  int r = relightNow_;
+  if (frames >= r + 1.0 || frames < r - 0.25) r = static_cast<int>(frames);
+  relightNow_ = std::clamp(r, 1, 8);
 }
 
 void Renderer::setScene(const World* world, const TerrainFrame& frame) {
@@ -581,6 +619,7 @@ void Renderer::setScene(const World* world, const TerrainFrame& frame) {
   f.voxelAO = modules_.active("voxelao");
   f.gi = modules_.active("gi");
   f.giStrength = giStrength_, f.giFloor = giFloor_, f.giSlices = giSlicesNow_, f.giView = giView_, f.giLevelPx = giLevelPx_, f.giCascades = giCascades_;
+  f.relightFrames = relightNow_;
   f.pbr = modules_.active("pbr");
   f.pbrView = pbrView_;
   f.glassView = glassDebugView_;
@@ -597,11 +636,22 @@ void Renderer::update(bool watchShaders) {
     HITCH_SCOPE("terrain: update");
     terrain_.update();
   }
+  // Tier A's shaders hold no march (fieldcommon.slang): with `rt 0` the plain ones are loaded.
+  field_.setRt(gpu_->rayQuery && modules_.active("rt"));
+  shaders_.setTwins(modules_.active("rt"));
   if (modules_.active("field")) {
     HITCH_SCOPE("field: update");
     field_.update();
   } else {
     field_.release();
+  }
+  if (gpu_->rayQuery) {  // Tier A: the scene follows the field; a new TLAS goes into the sets now
+    if (RtChange c = field_.takeRt(); !c.empty()) rt_.apply(std::move(c));
+    if (rt_.tlasGeneration() != rtTlasGeneration_) {
+      rtTlasGeneration_ = rt_.tlasGeneration();
+      terrain_.setScene(rt_.tlas());
+      field_.setScene(rt_.tlas());
+    }
   }
   const bool fieldSun = modules_.active("fieldsun") && field_.tilesBuffer();
   terrain_.setField(fieldSun ? field_.tilesBuffer() : VK_NULL_HANDLE, fieldSun ? field_.bricksBuffer() : VK_NULL_HANDLE);
@@ -621,6 +671,12 @@ void Renderer::update(bool watchShaders) {
     shaderGeneration_ = shaders_.generation();
     buildPipelines();
   }
+}
+
+void Renderer::setTexelQuality(int block) {
+  if (texelBlockSetting() == block) return;
+  texelBlockSetting() = block;
+  shaders_.touch();
 }
 
 bool Renderer::reloadShaders() {

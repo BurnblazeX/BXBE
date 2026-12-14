@@ -418,6 +418,239 @@ static const float kFieldDistSlack = 2.75;  // render/field.cpp kDistSlack
 // Glass seen through glass (texelgi.slang glassMain's second pane): a march
 // stops where it enters a pane (h.glass), untinted by it, to refract in there.
 static bool gGlassEntryStops = false;
+#ifdef TIER_A
+// --- Tier A: the march's hard rays as ray queries (render/rt_scene.h, line for line with marchFieldRt) ---
+//
+// The TLAS holds the field's solid faces that meet air (geometries 0-5: 2
+// axis + 1 where the face looks along -axis) and the faces where one kind of
+// Grid cell meets another (none, leaves, glass: 6 + axis, not opaque), in
+// local voxels; the header's word 17 says it holds this field. The
+// see-through faces before the hit are kept (the nearest kRtSeeMost; more:
+// false, and the march runs as Tier B's) and taken in order as the march
+// takes leaves and glass (fieldRtSeeThrough). The hit as the march's: the
+// voxel behind the face (in its plane the one the point is in, nudged into
+// the rectangle by where it is in it), its axis, its t.
+[[vk::binding(39, 0)]] RaytracingAccelerationStructure fieldScene;
+
+// The see-through faces a query keeps (render/rt_scene.h kRtSeeThroughMost):
+// the nearest; past them the ray is queried again from the last.
+static const int kRtSeeMost = 8;
+
+// A local voxel's Grid cell's kind: 0 none (off the field too), 1 leaves, 2 glass (word: its images').
+int fieldKindAt(int3 v, out uint word) {
+  if (fieldGlassyAt(v, word)) return 2;
+  return fieldIsLeaf(v) ? 1 : 0;
+}
+
+// What the march makes of the leaves and glass along a ray, a face where the
+// kind of Grid cell changes at a time (field.h marchSeeThrough, line for line).
+struct RtWalk {
+  int kind;     // the kind it's in
+  float from;   // since t
+  float3 pane;  // the pane it's in: its texel's log
+};
+
+// The stretch up to t in the kind it's in: false, the leaves let nothing through.
+bool rtWalkTo(inout RtWalk w, float t, inout FieldHit h) {
+  if (w.kind == 2) h.tint *= exp(w.pane * ((t - w.from) / float(kFieldVoxels)));
+  if (w.kind == 1) {
+    h.pass *= exp(-asfloat(fieldTiles[7]) * (t - w.from));
+    if (h.pass < 1e-3) return false;
+  }
+  w.from = t;
+  return true;
+}
+
+// A face at t (axis: the one it's across, -1 the start): false, the march stops (h holds it).
+bool rtWalkFace(inout RtWalk w, float3 o, float3 d, float t, int axis, bool glassStops, bool caustics, inout FieldHit h) {
+  if (!rtWalkTo(w, t, h)) return false;
+  const int3 v = int3(floor(o + d * (t + 1.0e-4)));
+  uint word;
+  const int next = fieldKindAt(v, word);
+  if (next == 1 && !h.leafed) {
+    h.leafed = true;
+    h.leafVoxel = v;
+    h.leafAxis = axis;
+    h.leafT = t;
+  }
+  if (next == 2 && w.kind != 2) {  // a pane entered: the texel it came in by
+    bool solid;
+    const float4 p = fieldPaneEntered(word, v, o, d, t, axis, solid, caustics);
+    if ((solid && glassStops) || (gGlassEntryStops && axis >= 0)) {
+      h.hit = true;
+      h.t = t;
+      h.voxel = v;
+      h.axis = axis;
+      h.vis = 0.0;
+      h.visT = t;
+      h.glass = !solid;
+      return false;
+    }
+    w.pane = p.xyz;
+    h.tint *= p.w;
+    if (p.w <= 0.0) return false;  // nothing gets through
+  }
+  w.kind = next;
+  return true;
+}
+
+// The march as ray queries: the nearest opaque face, the see-through faces
+// before it taken in order (kRtSeeMost a query; more, queried again from the
+// last taken), the hit as the march's.
+void fieldRtQuery(float3 o, float3 d, float maxT, bool glassStops, bool inGlass0, bool caustics, inout FieldHit h) {
+  h.steps = 1;
+  RtWalk w;
+  w.kind = inGlass0 ? 2 : 0;  // in a pane at the start: untinted by it
+  w.from = 0.0;
+  w.pane = float3(0.0, 0.0, 0.0);
+  if (!inGlass0 && all(o >= 0.0) && all(o < float3(fieldTileCount() * kFieldVoxels))) {
+    uint word;
+    if (fieldKindAt(int3(floor(o)), word) != 0) {
+      h.seeThrough = true;
+      if (!rtWalkFace(w, o, d, 0.0, -1, glassStops, caustics, h)) return;
+    }
+  }
+  float tMin = 0.0;
+  for (int pass = 0; pass < 64; ++pass) {
+    RayDesc ray;
+    ray.Origin = o;
+    ray.Direction = d;
+    ray.TMin = tMin;
+    ray.TMax = maxT;
+    RayQuery<RAY_FLAG_NONE> q;
+    q.TraceRayInline(fieldScene, RAY_FLAG_NONE, 0xFF, ray);
+    float ft[kRtSeeMost];
+    int fa[kRtSeeMost];
+    int n = 0;
+    float dropped = 1.0e30;  // the nearest face left out
+    while (q.Proceed()) {
+      if (q.CandidateType() != CANDIDATE_NON_OPAQUE_TRIANGLE) continue;
+      const float t = q.CandidateTriangleRayT();
+      const int a = int(q.CandidateGeometryIndex()) - 6;
+      if (pass > 0 && t <= tMin) continue;  // taken in the last query
+      if (n < kRtSeeMost) {
+        ft[n] = t;
+        fa[n] = a;
+        ++n;
+        continue;
+      }
+      int far = 0;  // full: it takes the farthest's place if nearer
+      for (int i = 1; i < n; ++i) far = ft[i] > ft[far] ? i : far;
+      if (t < ft[far]) {
+        dropped = min(dropped, ft[far]);
+        ft[far] = t;
+        fa[far] = a;
+      } else {
+        dropped = min(dropped, t);
+      }
+    }
+    const bool hit = q.CommittedStatus() == COMMITTED_TRIANGLE_HIT;
+    const float end = hit ? q.CommittedRayT() : maxT;
+    const bool more = dropped <= end;  // faces left out before the end: query again
+    // Those to take now, in order: before the end, and if more come, before the nearest left out.
+    for (int i = 1; i < n; ++i) {
+      const float t = ft[i];
+      const int a = fa[i];
+      int j = i - 1;
+      while (j >= 0 && ft[j] > t) {
+        ft[j + 1] = ft[j];
+        fa[j + 1] = fa[j];
+        --j;
+      }
+      ft[j + 1] = t;
+      fa[j + 1] = a;
+    }
+    int took = 0;
+    for (int i = 0; i < n; ++i) {
+      // Past the end; or, more to come, at the nearest left out (it and those at its t come again)
+      // unless that's all there is (more than kRtSeeMost at one t: the rest lost).
+      if (ft[i] > end || (more && ft[i] >= dropped && took > 0)) break;
+      h.seeThrough = true;
+      if (!rtWalkFace(w, o, d, ft[i], fa[i], glassStops, caustics, h)) return;
+      tMin = ft[i];
+      ++took;
+    }
+    if (more) continue;
+    if (!rtWalkTo(w, end, h) || !hit) return;
+    const uint g = q.CommittedGeometryIndex();
+    const float t = q.CommittedRayT();
+    const int a = int(g >> 1);
+    const float sgn = (g & 1u) != 0u ? -1.0 : 1.0;  // the face's normal along its axis
+    h.hit = true;
+    if (d[a] * sgn > 0.0) {  // met from behind: it started in a solid voxel
+      h.t = 0.0;
+      h.axis = -1;
+      h.voxel = int3(floor(o));
+      h.visT = 0.0;
+      return;
+    }
+    h.t = t;
+    h.axis = a;
+    h.visT = t;
+    // Where in the rectangle: its triangles are corners 0 1 2 and 0 2 3 of (u0 v0) (u1 v0) (u1 v1) (u0 v1).
+    const float2 b = q.CommittedTriangleBarycentrics();
+    const float2 st = (q.CommittedPrimitiveIndex() & 1u) == 0u ? float2(b.x + b.y, b.y) : float2(b.x, b.x + b.y);
+    const float3 p = o + d * t;
+    const int ua = (a + 1) % 3, va = (a + 2) % 3;
+    const float k = round(p[a]);
+    h.voxel[a] = sgn > 0.0 ? int(k) - 1 : int(k);
+    h.voxel[ua] = int(floor(p[ua] + (0.5 - st.x) * 2.0e-3));
+    h.voxel[va] = int(floor(p[va] + (0.5 - st.y) * 2.0e-3));
+    return;
+  }
+}
+
+// Whether anything solid is along o + t d, 0 <= t <= maxT, and where (the
+// first found, not the nearest): a shadow ray, leaves and glass passed over.
+bool fieldRtBlocked(float3 o, float3 d, float maxT, out float t) {
+  RayDesc ray;
+  ray.Origin = o;
+  ray.Direction = d;
+  ray.TMin = 0.0;
+  ray.TMax = maxT;
+  RayQuery<RAY_FLAG_CULL_NON_OPAQUE | RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH> q;
+  q.TraceRayInline(fieldScene, RAY_FLAG_CULL_NON_OPAQUE | RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH, 0xFF, ray);
+  q.Proceed();
+  t = q.CommittedRayT();
+  return q.CommittedStatus() == COMMITTED_TRIANGLE_HIT;
+}
+
+// A cone (coneR its radius a voxel along) on the RT cores, which trace rays,
+// not cones: the centre ray (fieldRtQuery: false, the march as Tier B's),
+// then kRtConeRays across the cone's disc (a Vogel spiral turned by a hash of
+// o), solids only, as the cone sees only solids. vis as the cone's: 0 where
+// the centre is just clear (an edge halves the disc), 1 once the whole disc
+// is: 2 f - 1 of the disc's open share f, so the penumbra lies outside the
+// hard shadow, as the march's min (d - 1/2) / (R t) puts it (the disc's own
+// share, both sides of the edge, drew it half as wide and hard-edged).
+// visT: the blocked rays' mean t, the blocker the penumbra's width is taken
+// at (fieldSunCone's blend).
+static const uint kRtConeRays = 12u;
+
+void fieldRtCone(float3 o, float3 d, float maxT, float coneR, bool glassStops, bool inGlass0, bool caustics, inout FieldHit h) {
+  fieldRtQuery(o, d, maxT, glassStops, inGlass0, caustics, h);
+  if (h.hit) return;
+  const float3 u = normalize(cross(d, abs(d.y) < 0.99 ? float3(0.0, 1.0, 0.0) : float3(1.0, 0.0, 0.0)));
+  const float3 w = cross(d, u);
+  const float turn = frac(sin(dot(floor(o * 4.0), float3(12.9898, 78.233, 37.719))) * 43758.5453) * 6.2831853;
+  uint blocked = 0u;
+  float tSum = 0.0;
+  for (uint i = 0u; i < kRtConeRays; ++i) {
+    const float rho = sqrt((float(i) + 0.5) / float(kRtConeRays)) * coneR;
+    const float phi = float(i) * 2.39996323 + turn;
+    const float3 di = normalize(d + (u * cos(phi) + w * sin(phi)) * rho);
+    float t;
+    if (fieldRtBlocked(o, di, maxT, t)) {
+      ++blocked;
+      tSum += t;
+    }
+  }
+  h.vis = saturate(2.0 * float(kRtConeRays - blocked) / float(kRtConeRays) - 1.0);
+  h.visT = blocked > 0u ? tSum / float(blocked) : 1.0e30;
+  return;
+}
+#endif
+
 FieldHit fieldMarch(float3 o, float3 d, float maxT, int maxSteps, int3 tiles, float coneR, bool glassStops = false,
                     bool inGlass0 = false, bool caustics = false) {
   FieldHit h;
@@ -437,6 +670,17 @@ FieldHit fieldMarch(float3 o, float3 d, float maxT, int maxSteps, int3 tiles, fl
   h.leafVoxel = int3(0);
   h.leafAxis = -1;
   h.leafT = 0.0;
+#ifdef TIER_A
+  // On the RT cores: a hard ray, or a cone as rays across it. No march in
+  // these shaders (the driver inlines every call, and the march beside the
+  // queries ran its compiler out of memory); `rt 0` loads the plain ones.
+  // Until the TLAS holds this field (header word 17), nothing is hit.
+  if (fieldTiles[17] != 0u) {
+    if (coneR <= 0.0) fieldRtQuery(o, d, maxT, glassStops, inGlass0, caustics, h);
+    else fieldRtCone(o, d, maxT, coneR, glassStops, inGlass0, caustics, h);
+  }
+  return h;
+#else
   const int G = kGridCells;
   const int LW = (G * G * G + 31) / 32;
   const int F = kFieldVoxels, b = kFieldBrick, n = kFieldBricks, W = kFieldWords, S = fieldStride();
@@ -642,6 +886,7 @@ FieldHit fieldMarch(float3 o, float3 d, float maxT, int maxSteps, int3 tiles, fl
     }
   }
   return h;
+#endif
 }
 
 // --- The sun through the field, at a texel ---

@@ -18,6 +18,40 @@ tracy::VkCtx* g_gpuTracy = nullptr;  // the graph's, for GPU_ZONE inside its pas
 }
 
 tracy::VkCtx* gpuTracy() { return g_gpuTracy; }
+
+// gpu_serial: the render passes are told apart by wrapping volk's begin and end
+// (no barrier may go inside one; a zone there stays as it was).
+namespace {
+bool g_serial = false;
+thread_local int g_inRenderPass = 0;
+PFN_vkCmdBeginRenderPass g_begin = nullptr;
+PFN_vkCmdEndRenderPass g_end = nullptr;
+void VKAPI_PTR serialBegin(VkCommandBuffer cmd, const VkRenderPassBeginInfo* info, VkSubpassContents c) {
+  ++g_inRenderPass;
+  g_begin(cmd, info, c);
+}
+void VKAPI_PTR serialEnd(VkCommandBuffer cmd) {
+  g_end(cmd);
+  --g_inRenderPass;
+}
+}  // namespace
+
+void setGpuSerial(bool on) {
+  if (on && !g_begin && vkCmdBeginRenderPass) {
+    g_begin = vkCmdBeginRenderPass, g_end = vkCmdEndRenderPass;
+    vkCmdBeginRenderPass = serialBegin, vkCmdEndRenderPass = serialEnd;
+  }
+  g_serial = on;
+}
+
+void gpuSerialBarrier(VkCommandBuffer cmd) {
+  if (!g_serial || g_inRenderPass > 0) return;
+  VkMemoryBarrier mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+  mb.srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT;
+  mb.dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
+  vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 1, &mb, 0, nullptr, 0,
+                       nullptr);
+}
 namespace {
 
 struct AccessInfo {

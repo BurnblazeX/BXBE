@@ -185,7 +185,9 @@ bool TerrainPass::createCachePass() {
   // what a reflection hits (writeReflectSet): the model faces (29) and their index (30), the art (31), its maps (32), the model atlas (33), its maps (34);
   // the rigs' faces and their texels' light (35) and skins (36): reflections and GI's rays that hit one (writeRigKernelSet);
   // the mirror light's list (37) and its mirror texels' cache (38: mirrorcommon.slang).
-  VkDescriptorSetLayoutBinding sb[24] = {};
+  // Tier A: 39 the field's scene (the TLAS: TerrainPass::setScene).
+  VkDescriptorSetLayoutBinding sb[25] = {};
+  const uint32_t sunBindings = gpu_->rayQuery ? 25 : 24;
   for (uint32_t i = 0; i < 6; ++i) {
     sb[i] = {i < 4 ? i : 17 + i, i == 4 ? VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER : VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1,
              VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
@@ -206,7 +208,8 @@ bool TerrainPass::createCachePass() {
   sb[21] = {36, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
   sb[22] = {37, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
   sb[23] = {38, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
-  dsl.bindingCount = 24;
+  sb[24] = {39, VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
+  dsl.bindingCount = sunBindings;
   dsl.pBindings = sb;
   if (vkCreateDescriptorSetLayout(dev, &dsl, nullptr, &sunSetLayout_) != VK_SUCCESS) return false;
   const VkPushConstantRange sunPush{VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(SunPush)};
@@ -220,10 +223,11 @@ bool TerrainPass::createCachePass() {
   const VkDescriptorPoolSize sizes[] = {{VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 9 * kAllCopies},
                                         {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 16 * kAllCopies},
                                         {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 2 * kAllCopies},
-                                        {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1 * kAllCopies}};
+                                        {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1 * kAllCopies},
+                                        {VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR, kAllCopies}};
   VkDescriptorPoolCreateInfo dp{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
   dp.maxSets = 2 * kAllCopies;
-  dp.poolSizeCount = 4;
+  dp.poolSizeCount = gpu_->rayQuery ? 5 : 4;
   dp.pPoolSizes = sizes;
   if (vkCreateDescriptorPool(dev, &dp, nullptr, &insertPool_) != VK_SUCCESS) return false;
   VkDescriptorSetAllocateInfo da{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
@@ -235,7 +239,7 @@ bool TerrainPass::createCachePass() {
   }
   da.pSetLayouts = &sunSetLayout_;
   return vkAllocateDescriptorSets(dev, &da, &sunSet_) == VK_SUCCESS && addSetCopies(insertPool_, insertSetLayout_, insertSet_, b, 4) &&
-         addSetCopies(insertPool_, sunSetLayout_, sunSet_, sb, 24);
+         addSetCopies(insertPool_, sunSetLayout_, sunSet_, sb, sunBindings);
 }
 
 bool TerrainPass::buildInsertPipeline(const ShaderLibrary& shaders, const PipelineCache& cache) {
@@ -705,6 +709,7 @@ void TerrainPass::recordCache(VkCommandBuffer cmd, VkExtent2D extent, const void
     for (int i = 0; i < 3; ++i) vkCmdFillBuffer(cmd, gi_, 52 + 4 * i, 4, std::bit_cast<uint32_t>(eye[i]));
   }
   vkCmdFillBuffer(cmd, list_, 0, 16, 0u);
+  vkCmdFillBuffer(cmd, list_, 4, 4, static_cast<uint32_t>(std::clamp(frame_.relightFrames, 1, 8)));  // texelcache.slang texelFresh
   vkCmdFillBuffer(cmd, list_, VkDeviceSize{workAt()} * 4, 16, 0u);              // the sun's work list
   vkCmdFillBuffer(cmd, list_, (VkDeviceSize{workAt()} + 8 + slots_) * 4, 16, 0u);  // the sky's
   vkCmdFillBuffer(cmd, list_, VkDeviceSize{glassAt()} * 4, 16, 0u);                // the glass's
@@ -896,6 +901,26 @@ void TerrainPass::recordCache(VkCommandBuffer cmd, VkExtent2D extent, const void
       vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, texelGlassLampPipeline_);
       vkCmdDispatch(cmd, kGlassMost / 64, 1, 1);
     }
+    // PBR's reflection rays (texelgi.slang reflectMain) and glass's traced view
+    // (glassMain): beside the sun's, sky's and lights' rays, not after the
+    // blend. Each is a few long serial chains (a march, the hit lit, a second
+    // surface; a pane walked), so its time was its latency, stacked after the
+    // rest; here it overlaps them. What they read where they hit (the texels'
+    // light words, GI's entries) is then last frame's. With reflect_rough off a
+    // ray adds itself to the texel's light, which the blend writes: after it.
+    const bool reflect = pbr && texelReflectPipeline_ && (skip_ & 16384u) == 0;
+    const bool lobe = (sp.flags & 16384u) != 0u;
+    if (reflect && lobe) {
+      GPU_ZONE("texel: reflections");
+      vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, texelReflectPipeline_);
+      vkCmdDispatchIndirect(cmd, list_, 16);
+    }
+    if (pbr && glassClaimed_ && texelGlassPipeline_ && (skip_ & (16384u | 131072u)) == 0) {
+      GPU_ZONE("texel: glass");
+      vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, texelGlassPipeline_);
+      vkCmdDispatch(cmd, 2 * kGlassMost / 64, 1, 1);  // two lanes a texel (texelgi.slang glassMain)
+      glassTraced_ = glassDrawPipeline_ != VK_NULL_HANDLE;
+    }
     // Each texel's shadow blended with its neighbours' (all marched first).
     mb.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
     mb.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
@@ -906,32 +931,15 @@ void TerrainPass::recordCache(VkCommandBuffer cmd, VkExtent2D extent, const void
       vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, texelBlendPipeline_);
       vkCmdDispatchIndirect(cmd, list_, 16);
     }
-    // PBR's reflection rays (texelgi.slang reflectMain): after the blend wrote
-    // the texels' light, which they read where they hit; terrain_skip 16384: none.
-    if (pbr && texelReflectPipeline_ && (skip_ & 16384u) == 0) {
-      GPU_ZONE("texel: reflections");
+    // reflect_rough: the rays taken with their neighbours' into the kept
+    // reflection, after the blend (it adds to the light the blend wrote); off,
+    // the rays themselves, which add theirs.
+    if (reflect) {
+      GPU_ZONE("texel: reflect resolve");
       vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &mb, 0,
                            nullptr, 0, nullptr);
-      vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, texelReflectPipeline_);
+      vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, lobe ? texelReflectResolvePipeline_ : texelReflectPipeline_);
       vkCmdDispatchIndirect(cmd, list_, 16);
-      // reflect_rough: the rays taken with their neighbours' into the kept reflection (after all are traced).
-      if ((sp.flags & 16384u) != 0u) {
-        vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &mb, 0,
-                             nullptr, 0, nullptr);
-        vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, texelReflectResolvePipeline_);
-        vkCmdDispatchIndirect(cmd, list_, 16);
-      }
-    }
-    // Glass's view, traced (texelgi.slang glassMain): its reflection and what's
-    // seen through it, after the blend (the texels it sees are lit) and the
-    // glass's lights; terrain_skip 16384 (the rays) or 131072: the forward blend.
-    if (pbr && glassClaimed_ && texelGlassPipeline_ && (skip_ & (16384u | 131072u)) == 0) {
-      GPU_ZONE("texel: glass");
-      vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &mb, 0,
-                           nullptr, 0, nullptr);
-      vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, texelGlassPipeline_);
-      vkCmdDispatch(cmd, kGlassMost / 64, 1, 1);
-      glassTraced_ = glassDrawPipeline_ != VK_NULL_HANDLE;
     }
     readers = VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT;
     vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, stepQueries_, stepBase_ + 8);

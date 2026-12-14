@@ -155,6 +155,7 @@ class Field {
   // tiles a tile in from its sides take its band as it was (their halo's the same).
   void buildBand(const std::array<int, 3>& lo, const std::array<int, 3>& hi, const Field* reuse = nullptr);
   uint32_t bandReused = 0;  // tiles whose band the last build took from the field it moved from
+  bool band = true;  // the band is made (Tier A's shaders don't read it: no cone is marched there)
   uint32_t bandBricks() const { return static_cast<uint32_t>(dists.size() / kDistWords) - distLeaked; }
   double ms = 0;                 // how long the last build or update took
 
@@ -206,6 +207,17 @@ struct FieldHit {
 // a hit (else it lets nothing through and the march ends there, unhit).
 FieldHit marchField(const Field& f, const Vec3& o, const Vec3& dir, double maxT, int maxSteps = 4096, double coneR = 0,
                     bool glassStops = false, double caustics = 0);
+// What a march makes of the leaves and glass along a ray, from the faces
+// where the ray goes from one kind of Grid cell to another (none, leaves,
+// glass) met in order (t, the face's axis), up to end (a solid hit's t, or
+// where the ray stops): Tier A's ray query finds those faces (render/rt_scene.h).
+// The leaves' pass, the glass's tint (a pane entered: its texel's tint and
+// Fresnel loss, caustics), a pane entered through a solid texel a hit with
+// glassStops. False: the march would stop there (h holds what it would);
+// true: h has the pass and tint up to end. A start in leaves or glass is a
+// face at t 0 with axis -1.
+bool marchSeeThrough(const Field& f, const Vec3& o, const Vec3& dir, std::span<const std::pair<double, int>> faces,
+                     double end, bool glassStops, double caustics, FieldHit& h);
 // The same walk a voxel at a time, reading solid(): the reference marchField skips through.
 FieldHit marchFieldPlain(const Field& f, const Vec3& o, const Vec3& dir, double maxT, int maxSteps = 1 << 20,
                          bool glassStops = false, double caustics = 0);
@@ -234,8 +246,9 @@ GlassWalk glassWalk(const Field& f, const Vec3& o, const Vec3& dir, double ior, 
 
 // The world's field: in the region given, else the box light's (round centre,
 // block x z). art: the glass's colours; without it, glass is white.
+// band false: no distance band (Field::band), nor in its edits.
 Field buildField(const World& world, const std::vector<ModelBox>& models, const BoxRegion& region,
-                 const TerrainArt* art = nullptr, const Field* reuse = nullptr);
+                 const TerrainArt* art = nullptr, const Field* reuse = nullptr, bool band = true);
 Field buildField(const World& world, const std::vector<ModelBox>& models, const std::array<int, 2>* centre = nullptr,
                  const TerrainArt* art = nullptr);
 // The tiles given (world block coordinates) built again from the world as it

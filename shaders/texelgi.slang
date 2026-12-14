@@ -267,6 +267,26 @@ uint giFindTexel(uint2 key) {
   return kGiNone;
 }
 
+// The texel cache's slot for the face a ray hit at p (metres; face code f,
+// normal n): opaque terrain's block at texel_quality's least level (medium and
+// low key it so: terrain.slang terrainKeyLevel; far blocks a level or more up
+// aren't found), else its texel (high's; a cut-out's), else a model's (f + 8)
+// when models; kGiNone if none holds it.
+uint hitTexel(float3 p, float3 n, uint f, bool models = true) {
+  const float3 onAxis = step(0.99, abs(n));
+  const float3 onPlane = round(p / kTexelMetres) * kTexelMetres;
+  const uint least = keyLevelMin();
+  if (least > 0u) {
+    const float side = kTexelMetres * float(keySide(least));
+    const uint t = giFindTexel(texelKey(lerp((floor((p - n * (kTexelMetres * 0.01)) / side) + 0.5) * side, onPlane, onAxis),
+                                        f | (least << 5)));
+    if (t != kGiNone) return t;
+  }
+  const float3 c = lerp((floor((p - n * (kTexelMetres * 0.01)) / kTexelMetres) + 0.5) * kTexelMetres, onPlane, onAxis);
+  const uint t = giFindTexel(texelKey(c, f));
+  return t != kGiNone || !models ? t : giFindTexel(texelKey(c, f + 8u));
+}
+
 // The light leaving the face a ray hit at p (metres; face code f, normal n):
 // the texel cache's texel there (terrain's, else a model's; not with
 // texelFirst false), else the face's entry at the level its distance gives,
@@ -275,12 +295,7 @@ uint giFindTexel(uint2 key) {
 bool giHitLight(float3 p, float3 n, uint f, bool ask, out float3 L, uint least = 0u, bool fixed = false, bool texelFirst = true) {
   L = float3(0.0, 0.0, 0.0);
   if (texelFirst) {
-  // The texel's centre (terrain.slang texelCentre): on the face's plane, the middle of its texel across it.
-  const float3 onAxis = step(0.99, abs(n));
-  const float3 across = (floor((p - n * (kTexelMetres * 0.01)) / kTexelMetres) + 0.5) * kTexelMetres;
-  const float3 c = lerp(across, round(p / kTexelMetres) * kTexelMetres, onAxis);
-  uint t = giFindTexel(texelKey(c, f));
-  if (t == kGiNone) t = giFindTexel(texelKey(c, f + 8u));
+  const uint t = hitTexel(p, n, f);
   if (t != kGiNone) {
     L = rgbValue(table[texelRemap(params.data / 4u * 20u + t, TEXEL_SLOTS)]);
     return true;
@@ -1043,6 +1058,7 @@ void updateLightMain(uint3 id: SV_DispatchThreadID, uint3 lid: SV_GroupThreadID)
 
 static const uint kReflectSurfaces = 2;  // WebBXB's DEFAULT_REFLECT_BOUNCES: the reflection and one in it
 
+
 float3 reflectFloor(float3 n) { return skyIrradiance(n) * (((params.giFlags & 1u) != 0u ? params.giFloor : params.sun.w) / kGiPi); }
 
 // The art's pixel for texel t of face d (terrain.slang artPixel, the same).
@@ -1297,7 +1313,7 @@ bool traceSeen(float3 o0, float3 r0, out float3 L, bool inGlass = false) {
     const Pbr q = pbrAt(hn, s.T, s.B, s.nm, s.sm, s.albedo, -r);
     const float wq = pbrRayShare(q);
     float3 base;
-    const uint t = wq > 0.0 ? kGiNone : giFindTexel(texelKey(hc, f + (s.model ? 8u : 0u)));
+    const uint t = wq > 0.0 ? kGiNone : s.model ? giFindTexel(texelKey(hc, f + 8u)) : hitTexel(ph, hn, f, false);
     if (t != kGiNone) {
       base = rgbValue(table[texelRemap(params.data / 4u * 20u + t, TEXEL_SLOTS)]);  // a rough texel the cache holds: lit as it's seen
     } else {
@@ -1370,25 +1386,37 @@ void reflectMain(uint3 id: SV_DispatchThreadID) {
   const Pbr p = pbrFromBits(table[texelRemap(sa, TEXEL_SLOTS)], sw, n, normalize(sky.camera.xyz - c));
   const float share = pbrRayShareFor(p, lobe);
   if (share <= 0.0) return;
-  float3 L;
+  // One traceSeen for both ways (each call site inlines the whole trace; on Tier A two ran the
+  // driver's compiler out of memory on a cold pipeline build).
+  float3 L, r;
+  const uint ra = (params.mask + 1u) * 32u + slot * 4u;
   if (lobe) {
     // A ray from its lobe (R2 over the frames, turned by the texel's check hash), kept off the
     // face as pbrReflect's; its light and way for reflectResolveMain, which adds the reflection.
-    const uint ra = (params.mask + 1u) * 32u + slot * 4u;
     const uint shift = table[texelRemap(slot * 4u, TEXEL_SLOTS)];
+    // texel_quality medium and low (kTexelQuality): a texel fires in its turn of every 2 or 3
+    // frames (its key's hash the phase); the resolve passes over a ray not of this frame's, so
+    // its neighbours' rays and its history fill the frames between (a new texel's first too).
+    // (Reading its history here to fire a new one at once lost the device on the 5060 Ti's driver.)
+    if (!qualityTurn((shift >> 8) + params.frame)) return;
     const float2 u = float2(float((params.frame * 3242174889u + shift) >> 8), float((params.frame * 2447445413u + shift * 0x9E3779B9u) >> 8)) / 16777216.0;
     const float a = max(pbrAlpha(p), kLobeMinAlpha);
     float3 l = pbrLobeSample(p.n, p.v, a, u);
     const float into = dot(l, n);
     if (into < 0.02) l = normalize(l + n * (0.02 - into));
     gReflectCone = 2.0 * a;
-    const bool seen = traceSeen(fieldSunOrigin(c, n), l, L);
-    gReflectCone = 0.0;
+    r = l;
+  } else {
+    r = pbrReflect(p, n);
+  }
+  const bool seen = traceSeen(fieldSunOrigin(c, n), r, L);
+  gReflectCone = 0.0;
+  if (lobe) {
     table[texelRemap(ra, TEXEL_SLOTS)] = seen ? rgbBits(L) : 0u;
-    table[texelRemap(ra + 1u, TEXEL_SLOTS)] = seen ? lobeWayBits(l, params.frame) : ((params.frame + 1u) & 1023u) << 22;  // not this frame's: passed over
+    table[texelRemap(ra + 1u, TEXEL_SLOTS)] = seen ? lobeWayBits(r, params.frame) : ((params.frame + 1u) & 1023u) << 22;  // not this frame's: passed over
     return;
   }
-  if (!traceSeen(fieldSunOrigin(c, n), pbrReflect(p, n), L)) return;
+  if (!seen) return;
   const float3 add = p.F * share * L;
   if (!any(add > 0.0)) return;
   const uint d = params.data + slot * 4u;
@@ -1464,7 +1492,7 @@ void reflectResolveMain(uint3 id: SV_DispatchThreadID) {
   float3 sum = float3(0.0, 0.0, 0.0), sum2 = float3(0.0, 0.0, 0.0);
   float wsum = 0.0, ksum2 = 0.0;
   const bool axisFace = (face & 7u) < 6u;
-  const float stride = kTexelMetres * float(1u << ((face >> 5) & 3u));
+  const float stride = kTexelMetres * float(keySide((face >> 5) & 3u));
   const uint axis = (face & 7u) >> 1;
   const float3 ta = axis == 0u ? float3(0.0, 1.0, 0.0) : float3(1.0, 0.0, 0.0);
   const float3 tb = axis == 2u ? float3(0.0, 1.0, 0.0) : float3(0.0, 0.0, 1.0);
@@ -1561,6 +1589,7 @@ void reflectResolveMain(uint3 id: SV_DispatchThreadID) {
 // went in by; its reflection is lost, as WebBXB's); glass_dispersion (1024)
 // walks red and blue at the index x (1 -/+ 0.02), each its own colour's.
 static const float kGlassDispersion = 0.02;
+static const float kGlassReflectTraceF = 0.1;  // texel_quality medium and low: glassMain traces its reflection from this F
 
 // A frame met from inside a walk: its texel as its face is lit (the texel cache's light word, else lit here).
 float3 glassFrameSeen(GlassWalk g) {
@@ -1569,7 +1598,7 @@ float3 glassFrameSeen(GlassWalk g) {
   const float3 axisM = step(0.99, abs(hn));
   const float3 hc = lerp((floor(ph / kTexelMetres) + 0.5) * kTexelMetres, round(ph / kTexelMetres) * kTexelMetres, axisM);
   const int3 hv = int3(floor(g.p - g.nOut * 0.01));
-  const uint t = giFindTexel(texelKey(hc, faceCode(hn)));
+  const uint t = hitTexel(ph, hn, faceCode(hn), false);
   if (t != kGiNone) return rgbValue(table[texelRemap(params.data / 4u * 20u + t, TEXEL_SLOTS)]);
   const HitSurface s = hitSurface(hc, hn, hv);
   return (s.known ? s.albedo : fieldAlbedo(hv, faceCode(hn))) / kGiPi * reflectHitLight(hc, hn, hn, 1.0);
@@ -1594,102 +1623,151 @@ float3 glassThrough(float3 o, float3 n, float3 nS, float3 V, float3 F, float ior
   float3 through = float3(1.0, 1.0, 1.0) - F;
   const int3 v = int3(floor(o - n * 0.01));
   uint word;
-  if (!fieldGlassyAt(v, word)) {
-    float3 L;
-    return traceSeen(o - n * 0.5, d, L) ? through * L : float3(0.0, 0.0, 0.0);
-  }
-  int a = 0;
-  if (abs(n.y) > abs(n[a])) a = 1;
-  if (abs(n.z) > abs(n[a])) a = 2;
+  // No glass behind the face: traced straight on from half a voxel in.
+  const bool glassy = fieldGlassyAt(v, word);
+  float3 tint = float3(0.0, 0.0, 0.0);
+  float3 p = o - n * 0.5;
   bool solid;
-  // Its texel's tint (the field's image of this face, as a ray coming in reads it).
-  float3 tint = fieldPaneEntered(word, v, o, -n, 0.0, a, solid).xyz;
-  float3 p = o - n * 0.01;
-  for (uint layer = 0u; layer < 2u; ++layer) {
-    const GlassWalk g = fieldGlassWalk(p, d, ior, f0);
-    through *= exp(tint * (g.len / float(kFieldVoxels))) * g.pass;
-    gGlassEnd = g.end, gGlassPanes += 1u, gGlassBounced = gGlassBounced || g.bounces > 0, gGlassLen += g.len;
-    if (g.end == kGlassFrame) return through * glassFrameSeen(g);
-    if (g.end != kGlassOut) return through * skyIrradiance(g.d) * (kGiAmbient * skyFloor / kGiPi);  // trapped
+  if (glassy) {
+    int a = 0;
+    if (abs(n.y) > abs(n[a])) a = 1;
+    if (abs(n.z) > abs(n[a])) a = 2;
+    // Its texel's tint (the field's image of this face, as a ray coming in reads it).
+    tint = fieldPaneEntered(word, v, o, -n, 0.0, a, solid).xyz;
+    p = o - n * 0.01;
+  }
+  // One traceSeen in the loop: each call site inlines the whole trace, and on
+  // Tier A (ray queries) glassMain's seven lost the device.
+  [loop] for (uint layer = 0u; layer < 2u; ++layer) {
+    float3 from = p, way = d;
+    if (glassy) {
+      const GlassWalk g = fieldGlassWalk(p, d, ior, f0);
+      through *= exp(tint * (g.len / float(kFieldVoxels))) * g.pass;
+      gGlassEnd = g.end, gGlassPanes += 1u, gGlassBounced = gGlassBounced || g.bounces > 0, gGlassLen += g.len;
+      if (g.end == kGlassFrame) return through * glassFrameSeen(g);
+      if (g.end != kGlassOut) return through * skyIrradiance(g.d) * (kGiAmbient * skyFloor / kGiPi);  // trapped
+      from = g.p - g.nOut * 0.01;
+      way = g.d;
+    }
     float3 L;
-    gSeekGlass = layers && layer == 0u;
-    const bool seen = traceSeen(g.p - g.nOut * 0.01, g.d, L, true);
+    gSeekGlass = glassy && layers && layer == 0u;
+    const bool seen = traceSeen(from, way, L, glassy);
     gSeekGlass = false;
     if (!gGlassMet) return seen ? through * L : float3(0.0, 0.0, 0.0);
     // The next pane: in by (1 - F) at its flat face, tinted by the texel it went in by.
     gGlassMet = false;
     float3 nf = float3(0.0, 0.0, 0.0);
-    nf[gGlassAxis] = g.d[gGlassAxis] > 0.0 ? -1.0 : 1.0;
+    nf[gGlassAxis] = way[gGlassAxis] > 0.0 ? -1.0 : 1.0;
     uint w2;
     fieldGlassyAt(gGlassVoxel, w2);
-    tint = fieldPaneEntered(w2, gGlassVoxel, gGlassAt, g.d, 0.0, gGlassAxis, solid).xyz;
-    through *= 1.0 - (f0 + (1.0 - f0) * pow(1.0 - abs(g.d[gGlassAxis]), 5.0));
-    d = refract(g.d, nf, 1.0 / ior);
-    if (dot(d, d) < 1e-8) d = g.d;
+    tint = fieldPaneEntered(w2, gGlassVoxel, gGlassAt, way, 0.0, gGlassAxis, solid).xyz;
+    through *= 1.0 - (f0 + (1.0 - f0) * pow(1.0 - abs(way[gGlassAxis]), 5.0));
+    d = refract(way, nf, 1.0 / ior);
+    if (dot(d, d) < 1e-8) d = way;
     p = gGlassAt - nf * 0.01;
   }
   return float3(0.0, 0.0, 0.0);
 }
+// Two lanes a glass texel (TerrainPass: twice the list's threads): the even
+// its reflection, the odd its view through, added after the group's barrier.
+// One lane walking both took the two chains' time end to end. Tier A: the even
+// lane walks both, no barrier (ray queries before a group barrier lost the
+// device on the 5060 Ti, driver 621.40; the split moved the frame nothing).
+groupshared float3 gGlassLane[64];
 [shader("compute")]
 [numthreads(64, 1, 1)]
-void glassMain(uint3 id: SV_DispatchThreadID) {
+void glassMain(uint3 id: SV_DispatchThreadID, uint3 lid: SV_GroupThreadID) {
   const uint at = params.giPad;
-  if (id.x >= min(list[at], kGlassListMost)) return;
+  const uint item = id.x >> 1u;
+  const bool reflectLane = (id.x & 1u) == 0u;
+#ifdef TIER_A
+  const bool throughLane = reflectLane;
+#else
+  const bool throughLane = !reflectLane;
+#endif
   // A debug view in the blend: the forward draw shows it.
   const uint view = (params.flags >> 6) & 3u;
-  if ((params.flags & (28u | 256u)) != 0u || (params.giFlags & 6u) != 0u || view != 0u) return;
-  const uint e = at + 8u + id.x * 5u;
-  const uint slot = list[e];
+  bool active = item < min(list[at], kGlassListMost) &&
+                (params.flags & (28u | 256u)) == 0u && (params.giFlags & 6u) == 0u && view == 0u;
+  const uint e = at + 8u + item * 5u;
+  const uint slot = active ? list[e] : 0u;
   const uint sa = (params.mask + 1u) * 28u + slot * 4u;
-  const uint sw = table[texelRemap(sa + 1u, TEXEL_SLOTS)];
-  if (sw == 0u) return;  // no PBR here: the forward draw
-  const float3 c = float3(asfloat(list[e + 1u]), asfloat(list[e + 2u]), asfloat(list[e + 3u]));
-  const uint w = list[e + 4u];
-  const float3 n = normalize(float3(snormOf(w), snormOf(w >> 8), snormOf(w >> 16)));
-  const float3 V = normalize(sky.camera.xyz - c);
-  const Pbr p = pbrFromBits(table[texelRemap(sa, TEXEL_SLOTS)], sw, n, V);
-  const bool giOn = (params.giFlags & 1u) != 0u;
-  const float skyFloor = giOn ? params.giFloor : params.sun.w;
-  // Its reflection.
-  const float3 r = pbrReflect(p, n);
-  const float share = pbrRayShare(p);
-  float3 refl = float3(0.0, 0.0, 0.0);
-  if (share > 0.0) {
-    float3 L;
-    if (traceSeen(fieldSunOrigin(c, n), r, L)) refl = L * share;
+  const uint sw = active ? table[texelRemap(sa + 1u, TEXEL_SLOTS)] : 0u;
+  active = active && sw != 0u;  // no PBR here: the forward draw
+  // texel_quality medium and low (kTexelQuality): traced in its turn of every 2 or 3 frames;
+  // fsBlend takes a trace that many frames old (the tag's age).
+  if (active && kTexelQuality > 1) {
+    const uint tag = table[texelRemap(params.data / 4u * 16u + slot, TEXEL_SLOTS)];
+    if (tag != 0u && (((params.frame & 511u) + 1u - tag) & 511u) < uint(kTexelQuality) && !qualityTurn(slot + params.frame))
+      active = false;
   }
-  if (share < 1.0) refl += skyIrradiance(r) * ((1.0 - share) * lerp(skyFloor, 1.0, fieldSkySeen(c, n, 4u, kGiReach)) / kGiPi);
-  // Through it: in at the index its F0 gives (1.5 at 0.04).
-  const float f0 = p.f0.g;
-  const float s0 = sqrt(clamp(f0, 0.0, 0.81));
-  const float ior = (1.0 + s0) / (1.0 - s0);
-  const float3 o = fieldLocal(c);
-  const bool layers = (params.flags & 512u) != 0u;
-  float3 through;
-  if ((params.flags & 1024u) != 0u) {
-    through.r = glassThrough(o, n, p.n, V, p.F, ior * (1.0 - kGlassDispersion), f0, skyFloor, layers).r;
-    through.g = glassThrough(o, n, p.n, V, p.F, ior, f0, skyFloor, layers).g;
-    through.b = glassThrough(o, n, p.n, V, p.F, ior * (1.0 + kGlassDispersion), f0, skyFloor, layers).b;
-  } else {
-    through = glassThrough(o, n, p.n, V, p.F, ior, f0, skyFloor, layers);
-  }
-  float3 colour = p.F * refl + through;
-  // glass_view (tone mapped mid grey at 0.3, as the other views): how the ray through ended (red a frame from
-  // inside, green out, blue out after reflecting inside, cyan through two panes, white trapped, grey no glass
-  // behind the face); the metres walked in glass (white at two blocks); what comes through alone; the reflection alone.
   const uint glassView = (params.flags >> 11) & 7u;
-  if (glassView == 1u) {
-    colour = gGlassEnd == kGlassFrame ? float3(1.0, 0.2, 0.2)
-           : gGlassEnd == kGlassOut ? (gGlassPanes > 1u ? float3(0.2, 1.0, 1.0) : gGlassBounced ? float3(0.2, 0.4, 1.0) : float3(0.2, 1.0, 0.2))
-           : gGlassEnd == kGlassTrapped ? float3(1.0, 1.0, 1.0) : float3(0.5, 0.5, 0.5);
-    colour *= 0.3;
-  } else if (glassView == 2u) {
-    colour = float3(1.0, 1.0, 1.0) * (0.3 * saturate(gGlassLen / float(2 * kFieldVoxels)));
-  } else if (glassView == 3u) {
-    colour = through;
-  } else if (glassView == 4u) {
-    colour = p.F * refl;
+  float3 value = float3(0.0, 0.0, 0.0), throughValue = float3(0.0, 0.0, 0.0);
+  if (active) {
+    const float3 c = float3(asfloat(list[e + 1u]), asfloat(list[e + 2u]), asfloat(list[e + 3u]));
+    const uint w = list[e + 4u];
+    const float3 n = normalize(float3(snormOf(w), snormOf(w >> 8), snormOf(w >> 16)));
+    const float3 V = normalize(sky.camera.xyz - c);
+    const Pbr p = pbrFromBits(table[texelRemap(sa, TEXEL_SLOTS)], sw, n, V);
+    const bool giOn = (params.giFlags & 1u) != 0u;
+    const float skyFloor = giOn ? params.giFloor : params.sun.w;
+    if (reflectLane) {
+      // Its reflection.
+      const float3 r = pbrReflect(p, n);
+      // texel_quality medium and low: where F is small (a pane seen straight on: 4%) its
+      // reflection is the ambient at R, not a march.
+      const float share = kTexelQuality > 1 && max(p.F.r, max(p.F.g, p.F.b)) < kGlassReflectTraceF ? 0.0 : pbrRayShare(p);
+      float3 refl = float3(0.0, 0.0, 0.0);
+      if (share > 0.0) {
+        float3 L;
+        if (traceSeen(fieldSunOrigin(c, n), r, L)) refl = L * share;
+      }
+      if (share < 1.0) refl += skyIrradiance(r) * ((1.0 - share) * lerp(skyFloor, 1.0, fieldSkySeen(c, n, 4u, kGiReach)) / kGiPi);
+      value = p.F * refl;
+    }
+    if (throughLane) {
+      // Through it: in at the index its F0 gives (1.5 at 0.04).
+      const float f0 = p.f0.g;
+      const float s0 = sqrt(clamp(f0, 0.0, 0.81));
+      const float ior = (1.0 + s0) / (1.0 - s0);
+      const float3 o = fieldLocal(c);
+      const bool layers = (params.flags & 512u) != 0u;
+      // glass_dispersion: red, green and blue walked apart (one call site, as glassThrough's trace).
+      const uint walks = (params.flags & 1024u) != 0u ? 3u : 1u;
+      float3 through = float3(0.0, 0.0, 0.0);
+      [loop] for (uint c = 0u; c < walks; ++c) {
+        const float k = walks == 1u ? 1.0 : 1.0 + kGlassDispersion * (float(c) - 1.0);
+        const float3 t = glassThrough(o, n, p.n, V, p.F, ior * k, f0, skyFloor, layers);
+        if (walks == 1u) through = t;
+        else through[c] = t[c];
+      }
+      throughValue = through;
+      // glass_view (tone mapped mid grey at 0.3, as the other views): how the ray through ended (red a frame from
+      // inside, green out, blue out after reflecting inside, cyan through two panes, white trapped, grey no glass
+      // behind the face); the metres walked in glass (white at two blocks).
+      if (glassView == 1u) {
+        throughValue = gGlassEnd == kGlassFrame ? float3(1.0, 0.2, 0.2)
+              : gGlassEnd == kGlassOut ? (gGlassPanes > 1u ? float3(0.2, 1.0, 1.0) : gGlassBounced ? float3(0.2, 0.4, 1.0) : float3(0.2, 1.0, 0.2))
+              : gGlassEnd == kGlassTrapped ? float3(1.0, 1.0, 1.0) : float3(0.5, 0.5, 0.5);
+        throughValue *= 0.3;
+      } else if (glassView == 2u) {
+        throughValue = float3(1.0, 1.0, 1.0) * (0.3 * saturate(gGlassLen / float(2 * kFieldVoxels)));
+      }
+    }
   }
+#ifndef TIER_A
+  gGlassLane[lid.x] = reflectLane ? value : throughValue;
+  GroupMemoryBarrierWithGroupSync();
+#endif
+  if (!active || !reflectLane) return;
+  // Its view: the reflection plus what comes through (glass_view: through alone (3, and the path's
+  // views 1 and 2, which the odd lane wrote in its place), or the reflection alone (4)).
+#ifdef TIER_A
+  const float3 through = throughValue;
+#else
+  const float3 through = gGlassLane[lid.x + 1u];
+#endif
+  const float3 colour = glassView >= 1u && glassView <= 3u ? through : glassView == 4u ? value : value + through;
   const uint q = params.data / 4u * 17u + slot * 2u;
   table[texelRemap(q, TEXEL_SLOTS)] = halfBits(colour.r) | (halfBits(colour.g) << 16);
   table[texelRemap(q + 1u, TEXEL_SLOTS)] = halfBits(colour.b);

@@ -84,21 +84,21 @@ VertexOut vsMain(uint vid : SV_VulkanVertexID) {
 // only sky came in by a few of them (the texel cache's rays average theirs).
 static const uint kRigSkyRays = 12;
 static const float kRigSkyCone = 0.25;  // tan of each ray's half-angle
-float rigSkyAt(float3 at, float3 n, out float3 bounce) {
-  bounce = float3(0.0, 0.0, 0.0);
+// Ray i of kRigSkyRays at a point: its share of the sky seen (w; 1 out of the
+// field) and the bounce it brings back (xyz, before the gain), unnormalised.
+float4 rigSkyRay(float3 at, float3 n, uint i) {
   const float3 o = fieldLocal(at + n * 0.01);
   const int3 tiles = fieldTileCount();
   const int F = kFieldVoxels;
   const float3 D = float3(tiles * F);
-  if (any(o < 0.0) || any(o >= D)) return 1.0;  // out of the field: open
+  if (any(o < 0.0) || any(o >= D)) return float4(0.0, 0.0, 0.0, 1.0);  // out of the field: open
   const int steps = (tiles.x + tiles.y + tiles.z) * F;
   const float reach = 32.0 / asfloat(fieldTiles[3]);
   const uint tops = kFieldHeader + uint(tiles.x * tiles.y * tiles.z * fieldStride());
   const float3 t = normalize(cross(abs(n.y) < 0.99 ? float3(0.0, 1.0, 0.0) : float3(1.0, 0.0, 0.0), n));
   const float3 b = cross(n, t);
   const bool gi = giGain() > 0.0;
-  float seen = 0.0;
-  for (uint i = 0u; i < kRigSkyRays; ++i) {
+  {
     const float u = (float(i) + 0.5) / float(kRigSkyRays);
     const float r = sqrt(u), phi = float(i) * 2.3999632;
     const float3 d = t * (r * cos(phi)) + b * (r * sin(phi)) + n * sqrt(1.0 - u);
@@ -107,8 +107,7 @@ float rigSkyAt(float3 at, float3 n, out float3 bounce) {
     gPaneBlur = 0.0;
     if (h.hit) {
       float3 L;
-      if (gi && giHitEntry(o, d, h, L)) bounce += L;
-      continue;
+      return float4(gi && giHitEntry(o, d, h, L) ? L : float3(0.0, 0.0, 0.0), 0.0);
     }
     float exit = 1.0e30;
     [unroll] for (int a = 0; a < 3; ++a) {
@@ -117,11 +116,25 @@ float rigSkyAt(float3 at, float3 n, out float3 bounce) {
     const int3 v = int3(floor(o + d * reach));
     const int3 tile = v / F;
     if (exit <= reach || any(v < 0) || any(v >= tiles * F) || tile.y > int(fieldTiles[tops + uint(tile.z * tiles.x + tile.x)]))
-      seen += fieldPassOf(h) * saturate(h.vis);
+      return float4(0.0, 0.0, 0.0, fieldPassOf(h) * saturate(h.vis));
+    return float4(0.0, 0.0, 0.0, 0.0);
   }
-  bounce *= kPi / float(kRigSkyRays) * giGain();
-  return seen / float(kRigSkyRays);
 }
+// The rays' sum as the sky's share and the bounce (after the gain).
+float rigSkyOf(float4 sum, out float3 bounce) {
+  bounce = sum.xyz * (kPi / float(kRigSkyRays) * giGain());
+  return sum.w / float(kRigSkyRays);
+}
+float rigSkyAt(float3 at, float3 n, out float3 bounce) {
+  float4 sum = float4(0.0, 0.0, 0.0, 0.0);
+  for (uint i = 0u; i < kRigSkyRays; ++i) sum += rigSkyRay(at, n, i);
+  return rigSkyOf(sum, bounce);
+}
+
+// The field's sky and GI's bounce, already worked out for this texel (w the
+// sky's share, xyz the bounce; lightMain's, a face's four samples blended):
+// rigLight takes them, not its own 12 rays. w < 0: none (the fragments' own).
+static float4 gRigSky = float4(0.0, 0.0, 0.0, -1.0);
 
 // The light at a face's texel centre at (n its normal, feet the rig's): the
 // ambient, the sun and the lights, before the albedo / pi.
@@ -141,7 +154,8 @@ float3 rigLight(float3 at, float3 n, float3 feet) {
   const float3 off = at + n * 2e-3;
   const float cover = kFieldSun && cards[0].z > 0.5 ? rigSkyOcclusion(at, n) : 1.0;
   float3 bounce = float3(0.0, 0.0, 0.0);
-  if (kFieldSun) lit.sky *= rigSkyAt(at, n, bounce);  // Tier B: the field's sky and GI's bounce (Tier C: the box light's)
+  if (kFieldSun && gRigSky.w >= 0.0) lit.sky *= gRigSky.w, bounce = gRigSky.xyz;
+  else if (kFieldSun) lit.sky *= rigSkyAt(at, n, bounce);  // Tier B: the field's sky and GI's bounce (Tier C: the box light's)
   const float3 ambient = (skyIrradiance(n) * lerp(params.light.y, 1.0, lit.sky) + bounce) * (kAmbientDiffuse * cover);
   const float nl = max(dot(n, params.sun.xyz), 0.0);
   float3 sun = skyLight(params.sun.w) * lit.sun * nl;
@@ -161,6 +175,12 @@ float2 rigFaceSize(float4 f3) { return max(float2(max(abs(f3.x), abs(f3.y)), max
 // Tier B: each face's texels lit once a frame (a group a face), for the
 // fragments to read: a close rig's texel covers many pixels, and each lit it
 // again (its lights' cones, the sun's) when they share the texel's centre.
+// A face's sky: its 12 wide cones (kRigSkyCone, 32 m) at four points inside
+// it (st 0.25 and 0.75), each texel bilinear between them (clamped past
+// them). The cones blur it over far more than a face, so a texel's own 12 were
+// the same light again (most of the pass: 1.9 ms for the character at 1440p).
+groupshared float4 gFaceSky[4];
+groupshared float4 gFaceRays[4 * kRigSkyRays];
 [shader("compute")]
 [numthreads(64, 1, 1)]
 void lightMain(uint3 group : SV_GroupID, uint3 lid : SV_GroupThreadID) {
@@ -170,9 +190,30 @@ void lightMain(uint3 group : SV_GroupID, uint3 lid : SV_GroupThreadID) {
   if (f4.w < 0.5 || f4.w > 1.5) return;  // not lit here, or a light's
   const uint2 size = uint2(rigFaceSize(f3));
   const uint at = kRigLightAt + uint(f5.w);
-  for (uint k = lid.x; k < size.x * size.y; k += 64u) {
+  const uint k = group.y * 64u + lid.x;  // a group a face's 64 texels (TerrainPass::recordRigLight)
+  if (group.y * 64u >= size.x * size.y) return;  // the whole group past the face (uniform, before the barrier)
+  // A lane a ray (4 points x 12): each a long march, so one lane walking all 12 took 12 marches' time.
+  if (kFieldSun && lid.x < 4u * kRigSkyRays) {
+    const uint s = lid.x / kRigSkyRays;
+    const float2 sst = float2(float(s & 1u), float(s >> 1)) * 0.5 + 0.25;
+    gFaceRays[lid.x] = rigSkyRay(f0.xyz + f1.xyz * sst.x + f2.xyz * sst.y, f4.xyz, lid.x % kRigSkyRays);
+  }
+  GroupMemoryBarrierWithGroupSync();
+  if (kFieldSun && lid.x < 4u) {
+    float4 sum = float4(0.0, 0.0, 0.0, 0.0);
+    for (uint i = 0u; i < kRigSkyRays; ++i) sum += gFaceRays[lid.x * kRigSkyRays + i];
+    float3 bo;
+    const float seen = rigSkyOf(sum, bo);
+    gFaceSky[lid.x] = float4(bo, seen);
+  }
+  GroupMemoryBarrierWithGroupSync();
+  if (k < size.x * size.y) {
     const float2 st = (float2(float(k % size.x), float(k / size.x)) + 0.5) / float2(size);
     const float3 p = f0.xyz + f1.xyz * st.x + f2.xyz * st.y;
+    if (kFieldSun) {
+      const float2 w = saturate((st - 0.25) / 0.5);
+      gRigSky = lerp(lerp(gFaceSky[0], gFaceSky[1], w.x), lerp(gFaceSky[2], gFaceSky[3], w.x), w.y);
+    }
     float3 light = rigLight(p, f4.xyz, f5.xyz);
     // Tier B: the glare the mirrors throw (render/mirrors.h), off the face as its sun is.
     if (kFieldSun) light += mirrorLightAt(p + f4.xyz * 2e-3, f4.xyz, f4.xyz, anyCasters(), params.sun.xyz, params.sun.w);

@@ -272,19 +272,24 @@ uint skySeed(float3 c, uint face) {
   a[axis == 0u ? 1u : 0u] = 1.0;
   b[axis == 2u ? 1u : 2u] = 1.0;
   const uint level = (face >> 5) & 3u;
-  const float size = kTexelMetres * float(1u << level);
+  const float size = kTexelMetres * float(keySide(level));
   float3 cands[6];
   uint faces[6];
   cands[0] = c + a * size, cands[1] = c - a * size, cands[2] = c + b * size, cands[3] = c - b * size;
   for (uint i = 0u; i < 4u; ++i) faces[i] = face;
   // The block it's in, a level up (its centre on the coarser grid), and a level down the texel at its centre's corner.
-  const float up = size * 2.0;
+  const float up = kTexelMetres * float(keySide(min(level + 1u, 3u)));
   float3 parent = c;
   parent += a * ((floor(dot(c, a) / up) + 0.5) * up - dot(c, a));
   parent += b * ((floor(dot(c, b) / up) + 0.5) * up - dot(c, b));
   cands[4] = parent;
   faces[4] = level < 3u ? (face & ~(3u << 5)) | ((level + 1u) << 5) : 0xFFu;
-  cands[5] = c + (a + b) * (size * 0.25);
+  // The finer block at the centre's corner (low's 3-texel block: the texel at its centre).
+  const float down = kTexelMetres * float(keySide(level > 0u ? level - 1u : 0u));
+  float3 child = c + (a + b) * (kTexelMetres * 0.01);
+  child += a * ((floor(dot(child, a) / down) + 0.5) * down - dot(child, a));
+  child += b * ((floor(dot(child, b) / down) + 0.5) * down - dot(child, b));
+  cands[5] = child;
   faces[5] = level > 0u ? (face & ~(3u << 5)) | ((level - 1u) << 5) : 0xFFu;
   for (uint i = 0u; i < 6u; ++i) {
     if (faces[i] == 0xFFu) continue;
@@ -439,7 +444,7 @@ void blendMain(uint3 id: SV_DispatchThreadID) {
   // An axis face's neighbours on its plane (a model's too: its face code + 8,
   // keyed alike), so a model's top isn't each texel's own few rays.
   if ((face & 7u) < 6u && (soft > 0.0 || skyOn)) {
-    const float stride = kTexelMetres * float(1u << ((face >> 5) & 3u));  // a key's block far off (terrain.slang gCoarse)
+    const float stride = kTexelMetres * float(keySide((face >> 5) & 3u));  // a key's block (terrain.slang gCoarse, kTexelQuality)
     const uint axis = (face & 7u) >> 1;
     const float3 a = axis == 0u ? float3(0.0, 1.0, 0.0) : float3(1.0, 0.0, 0.0);
     const float3 b = axis == 2u ? float3(0.0, 1.0, 0.0) : float3(0.0, 0.0, 1.0);

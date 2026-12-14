@@ -25,12 +25,26 @@ std::filesystem::path pipelineCacheFile(const std::filesystem::path& dir, const 
   return dir / std::format("pipelines-{:04x}-{:04x}.bin", caps.vendorId, caps.deviceId);
 }
 
+// The cache keeps every pipeline a run ever built (each hot reload, quality
+// level, world scale and Tier A's twins) and a save writes them all back, so
+// it only grows: at 594 MB its load aborted the program on start (the copies
+// of it ran a machine short of memory). Past this a cache is dropped and
+// started fresh; the driver's own cache keeps the rebuild quick.
+constexpr uintmax_t kMaxCacheBytes = 256ull << 20;
+
 bool PipelineCache::create(VkDevice device, const DeviceCaps& caps, std::filesystem::path file) {
   device_ = device;
   file_ = std::move(file);
   std::vector<uint8_t> data;
-  if (std::ifstream in(file_, std::ios::binary); in) {
-    data.assign(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
+  std::error_code ec;
+  const uintmax_t bytes = std::filesystem::file_size(file_, ec);
+  if (!ec && bytes > kMaxCacheBytes) {
+    log::info("pipeline cache: {} is {} MB, over {} MB; starting fresh", file_.filename().string(), bytes >> 20,
+              kMaxCacheBytes >> 20);
+  } else if (std::ifstream in(file_, std::ios::binary); !ec && in) {
+    data.resize(static_cast<size_t>(bytes));
+    in.read(reinterpret_cast<char*>(data.data()), static_cast<std::streamsize>(bytes));
+    if (!in) data.clear();
   }
   const bool usable = !data.empty() && pipelineCacheMatches(data, caps);
   if (!data.empty() && !usable) log::info("pipeline cache: {} is from another driver; starting fresh", file_.string());

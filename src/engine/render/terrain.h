@@ -169,6 +169,9 @@ struct TerrainFrame {
   double giStrength = 1;
   double giFloor = 0.05;  // the sky's floor with GI on
   int giSlices = 2;
+  // The texel cache's relight: a texel lit within this many frames keeps its light
+  // (texelcache.slang texelFresh; render/renderer.cpp from texel_relight_ms).
+  int relightFrames = 1;
   int giView = 0;
   double giLevelPx = 16;  // gi_level_px: an entry's size on screen past which it goes a level coarser (0: no levels)
   bool giCascades = false;  // gi_cascades (experimental): each level's rays its own interval, the next level's light past it (texelgi.slang)
@@ -224,6 +227,8 @@ class TerrainPass {
   // through them; null for the box light's sun. The pipelines are built again
   // when it turns on or off.
   void setField(VkBuffer tiles, VkBuffer bricks);
+  // Tier A: the field's scene (render/rt_pass.h), binding 39 of the draws' and kernels' sets.
+  void setScene(VkAccelerationStructureKHR tlas);
   // Tier B (the fieldsun module on): no box light, a stand-in (stubBoxLight); set before update().
   void setNoBoxLight(bool on) { noBoxLight_ = on; }
   // FieldPass::changes: the lights' shadows cached in the texel cache marched again when it moves.
@@ -369,6 +374,7 @@ class TerrainPass {
   void uploadRigSkins();
   void recordRigFaces(VkCommandBuffer cmd);
   void recordRigLight(VkCommandBuffer cmd, const void* push, uint32_t pushSize);
+  void finishRigLight(VkCommandBuffer cmd);  // its light ready for the main pass's fragments and the kernels
   void sortBlend();
   void sortModelBlend();  // the translucent model faces, farthest first, into their buffer
   void writeImages();
@@ -427,6 +433,7 @@ class TerrainPass {
   uint32_t rigFaceCount_ = 0;
   VkPipeline rigPipeline_ = VK_NULL_HANDLE;
   VkPipeline rigLightPipeline_ = VK_NULL_HANDLE;  // Tier B (rig.slang lightMain)
+  uint32_t rigFaceTexelsMost_ = 0;  // the lit faces' most texels (recordRigLight's groups along y)
   bool rigLit_ = false;                          // this frame's faces have their texels' light
   // Each skin's rig's cubes' mean albedo (rigs.h rigCubeAlbedo), for their boxes; of rigGeneration_ albedoRigs_.
   std::vector<std::vector<float>> rigAlbedo_;

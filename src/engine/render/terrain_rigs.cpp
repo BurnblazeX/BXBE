@@ -110,6 +110,7 @@ void TerrainPass::recordRigFaces(VkCommandBuffer cmd) {
   // Tier B: where each face's texels' light goes (f5.w), and that it's there (f4.w), while they fit.
   rigLit_ = fieldSun_ && rigLightPipeline_;
   uint32_t texels = 0;
+  rigFaceTexelsMost_ = 0;
   for (uint32_t f = 0; rigLit_ && f < rigFaceCount_; ++f) {
     float* q = &faces[f * kRigFaceFloats];
     if (q[19] > 1.5f) continue;  // a light's: unlit
@@ -119,6 +120,7 @@ void TerrainPass::recordRigFaces(VkCommandBuffer cmd) {
     q[19] = 1.0f;
     q[23] = static_cast<float>(texels);
     texels += sx * sy;
+    rigFaceTexelsMost_ = std::max(rigFaceTexelsMost_, sx * sy);
   }
   GPU_ZONE("rig faces");
   VkBufferMemoryBarrier b{VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER};
@@ -139,7 +141,7 @@ void TerrainPass::recordRigFaces(VkCommandBuffer cmd) {
                        &b, 0, nullptr);
 }
 
-// Tier B: the rigs' texels lit (rig.slang lightMain, a group a face), with the draw's push,
+// Tier B: the rigs' texels lit (rig.slang lightMain, a group a face's 64 texels), with the draw's push,
 // after last frame's fragments read them and before this frame's do.
 void TerrainPass::recordRigLight(VkCommandBuffer cmd, const void* push, uint32_t pushSize) {
   if (!rigFaceCount_ || !rigLit_ || !rigLightPipeline_) return;
@@ -158,7 +160,18 @@ void TerrainPass::recordRigLight(VkCommandBuffer cmd, const void* push, uint32_t
   vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, leafLightLayout_, 0, 2, sets, 0, nullptr);
   vkCmdPushConstants(cmd, leafLightLayout_, VK_SHADER_STAGE_COMPUTE_BIT, 0, pushSize, push);
   vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, rigLightPipeline_);
-  vkCmdDispatch(cmd, rigFaceCount_, 1, 1);
+  // A group a face's 64 texels (y), not a group a face looping over them: a group a face kept
+  // ~100 groups busy for a whole frame's worth of serial texels (2-3.6 ms for Bob at 1440p).
+  vkCmdDispatch(cmd, rigFaceCount_, std::max((rigFaceTexelsMost_ + 63) / 64, 1u), 1);
+}
+
+void TerrainPass::finishRigLight(VkCommandBuffer cmd) {
+  if (!rigFaceCount_ || !rigLit_ || !rigLightPipeline_) return;
+  VkBufferMemoryBarrier b{VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER};
+  b.srcQueueFamilyIndex = b.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+  b.buffer = rigFaces_;
+  b.offset = kFaceBytes;
+  b.size = kLightBytes;
   b.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
   b.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
   vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,

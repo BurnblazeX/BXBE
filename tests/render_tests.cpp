@@ -25,6 +25,23 @@ TEST_CASE("the shader list parses, and refuses bad lines") {
   CHECK(error.find("geometry") != std::string::npos);
   CHECK(parseShaderList("blur blur.slang\n", &error).empty());
   CHECK(error.find("line 1") != std::string::npos);
+  CHECK(parseShaderList("blur blur.slang main compute b\n", &error).empty());
+}
+
+TEST_CASE("an entry marked a gets a Tier A twin built with ray queries") {
+  std::string error;
+  auto list = parseShaderList("sun texelsun.slang sunMain compute a\nblur blur.slang main compute\n", &error);
+  REQUIRE(list.size() == 3);
+  CHECK(!list[0].tierA);
+  CHECK(list[1].name == "sun.a");
+  CHECK(list[1].tierA);
+  CHECK(list[1].entry == "sunMain");
+  CHECK(!list[2].tierA);
+  const auto args = slangcArgs(list[1], "shaders", "out/sun.a.spv");
+  CHECK(std::find(args.begin(), args.end(), "spirv_1_4") != args.end());
+  CHECK(std::find(args.begin(), args.end(), "-DTIER_A=1") != args.end());
+  const auto base = slangcArgs(list[0], "shaders", "out/sun.spv");
+  CHECK(std::find(base.begin(), base.end(), "spirv_1_3") != base.end());
 }
 
 TEST_CASE("the repository's shader list names files that exist") {

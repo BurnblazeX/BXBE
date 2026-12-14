@@ -1,15 +1,17 @@
 # The shaders BXBE builds: name, source, entry point, stage (compute, vertex
 # or fragment). CMake compiles each to <name>.spv with slangc; the program
 # reads this list (copied next to the .spv files) to load and hot-reload them.
+# A fifth word `a`: a Tier A twin too, <name>.a.spv, with ray queries (the
+# field's march on the RT cores: fieldcommon.slang fieldRtQuery; set 0 has the TLAS at 39).
 testpattern  testpattern.slang  main    compute
 output.vert  output.slang       vsMain  vertex
 output.frag  output.slang       fsMain  fragment
 terrain.vert terrain.slang      vsMain  vertex
-terrain.frag terrain.slang      fsMain  fragment
-terrain.opaque terrain.slang    fsOpaque fragment
-terrain.blend terrain.slang     fsBlend fragment
-sprite.vert  sprite.slang       vsMain  vertex
-sprite.frag  sprite.slang       fsMain  fragment
+terrain.frag terrain.slang      fsMain  fragment a
+terrain.opaque terrain.slang    fsOpaque fragment a
+terrain.blend terrain.slang     fsBlend fragment a
+sprite.vert  sprite.slang       vsMain  vertex a
+sprite.frag  sprite.slang       fsMain  fragment a
 marker.vert  marker.slang       vsMain  vertex
 marker.frag  marker.slang       fsMain  fragment
 outline.vert outline.slang      vsMain  vertex
@@ -17,17 +19,17 @@ outline.frag outline.slang      fsMain  fragment
 path.vert    path.slang         vsMain  vertex
 path.frag    path.slang         fsMain  fragment
 model.vert   model.slang        vsMain  vertex
-model.frag   model.slang        fsMain  fragment
-model.blend  model.slang        fsBlend fragment
-rig.vert     rig.slang          vsMain  vertex
-rig.frag     rig.slang          fsMain  fragment
-rig.light    rig.slang          lightMain compute
+model.frag   model.slang        fsMain  fragment a
+model.blend  model.slang        fsBlend fragment a
+rig.vert     rig.slang          vsMain  vertex a
+rig.frag     rig.slang          fsMain  fragment a
+rig.light    rig.slang          lightMain compute a
 boxlight.sky boxlight.slang  skyMain compute
 boxlight.sun boxlight.slang  sunMain compute
 boxlight.compose boxlight.slang composeMain compute
 boxlight.card boxlight.slang    cardMain compute
 boxlight.smoke boxlight.slang smokeMain compute
-smoke.field  smokefield.slang smokeMain compute
+smoke.field  smokefield.slang smokeMain compute a
 boxlight.room boxlight.slang roomMain compute
 boxlight.roomease boxlight.slang roomEase compute
 boxlight.lamp boxlight.slang lampMain compute
@@ -35,21 +37,21 @@ boxcarry.bricks boxcarry.slang bricksMain compute
 boxcarry.runs boxcarry.slang runsMain compute
 smoke.vert   smoke.slang     vsMain  vertex
 smoke.frag   smoke.slang     fsMain  fragment
-leaves.vert  leaves.slang    vsMain  vertex
-leaves.frag  leaves.slang    fsMain  fragment
-leaves.light leaflight.slang lightMain compute
-room.field fieldroom.slang roomMain compute
+leaves.vert  leaves.slang    vsMain  vertex a
+leaves.frag  leaves.slang    fsMain  fragment a
+leaves.light leaflight.slang lightMain compute a
+room.field fieldroom.slang roomMain compute a
 room.fieldease fieldroom.slang roomEase compute
 sky.vert     sky.slang       vsMain  vertex
 sky.frag     sky.slang       fsMain  fragment
-field.view   field.slang     viewMain compute
+field.view   field.slang     viewMain compute a
 model.key    model.slang     fsKey   fragment
-model.shade  model.slang     fsShade fragment
+model.shade  model.slang     fsShade fragment a
 terrain.key  terrain.slang   fsKey   fragment
 terrain.keycut terrain.slang fsKeyCut fragment
-terrain.shade terrain.slang  fsShade fragment
-terrain.shadecut terrain.slang fsShadeCut fragment
-terrain.shadeglass terrain.slang fsShadeGlass fragment
+terrain.shade terrain.slang  fsShade fragment a
+terrain.shadecut terrain.slang fsShadeCut fragment a
+terrain.shadeglass terrain.slang fsShadeGlass fragment a
 terrain.keyglass terrain.slang fsKeyGlass fragment
 texel.insert texeltable.slang insertMain compute
 texel.evict  texeltable.slang evictMain  compute
@@ -58,24 +60,24 @@ terrain.sunmap.frag terrain.slang fsSunMap fragment
 model.sunmap.frag model.slang fsSunMap fragment
 texel.read.vert texelread.slang vsMain vertex
 texel.read.frag texelread.slang fsMain fragment
-texel.args   texelsun.slang  argsMain compute
+texel.args   texelsun.slang  argsMain compute a
 texel.pick   texelsun.slang  pickMain compute
 texel.work   texelsun.slang  workArgsMain compute
-texel.lamp   texellamp.slang lampMain compute
-texel.glasslamp texellamp.slang glassLampMain compute
-texel.sun    texelsun.slang  sunMain compute
-texel.blend  texelsun.slang  blendMain compute
-texel.sky    texelsun.slang  skyMain compute
+texel.lamp   texellamp.slang lampMain compute a
+texel.glasslamp texellamp.slang glassLampMain compute a
+texel.sun    texelsun.slang  sunMain compute a
+texel.blend  texelsun.slang  blendMain compute a
+texel.sky    texelsun.slang  skyMain compute a
 texel.gipick texelgi.slang   pickMain compute
-texel.gileaf texelgi.slang   leafAskMain compute
-texel.giargs texelgi.slang   argsMain compute
-texel.gi     texelgi.slang   updateMain compute
-texel.gilight texelgi.slang  updateLightMain compute
+texel.gileaf texelgi.slang   leafAskMain compute a
+texel.giargs texelgi.slang   argsMain compute a
+texel.gi     texelgi.slang   updateMain compute a
+texel.gilight texelgi.slang  updateLightMain compute a
 texel.caspick texelgi.slang  casPickMain compute
-texel.cas1   texelgi.slang   cas1Main compute
-texel.cas2   texelgi.slang   cas2Main compute
-texel.reflect texelgi.slang  reflectMain compute
+texel.cas1   texelgi.slang   cas1Main compute a
+texel.cas2   texelgi.slang   cas2Main compute a
+texel.reflect texelgi.slang  reflectMain compute a
 texel.reflectresolve texelgi.slang  reflectResolveMain compute
-texel.glass texelgi.slang  glassMain compute
-texel.mirror texelgi.slang  mirrorCacheMain compute
+texel.glass texelgi.slang  glassMain compute a
+texel.mirror texelgi.slang  mirrorCacheMain compute a
 exposure.meter exposure.slang meterMain compute

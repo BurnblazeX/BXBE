@@ -10,6 +10,9 @@
 //
 // Shaders target SPIR-V 1.3 (Vulkan 1.1) with no optional capabilities: give
 // storage images a format, use SV_VulkanVertexID, and keep debug info off.
+// An entry marked `a` in the list also builds a Tier A twin, <name>.a.spv:
+// TIER_A defined, SPIR-V 1.4 with ray queries (plan §2.3). A device with ray
+// queries loads the twins, and module(name) hands it the twin in its place.
 #include <volk.h>
 
 #include <cstdint>
@@ -25,9 +28,11 @@ struct ShaderEntry {
   std::string source;  // in the shader folder: "output.slang"
   std::string entry;   // "fsMain"
   VkShaderStageFlagBits stage;
+  bool tierA = false;  // the Tier A twin: <name> ends ".a"
 };
 
-// shaders/shaders.list: one "name source entry stage" a line, '#' comments.
+// shaders/shaders.list: one "name source entry stage [a]" a line, '#' comments;
+// `a` adds the Tier A twin after it.
 // CMake builds from it and copies it next to the .spv files.
 std::vector<ShaderEntry> parseShaderList(std::string_view text, std::string* error = nullptr);
 std::vector<ShaderEntry> readShaderList(const std::filesystem::path& file, std::string* error = nullptr);
@@ -44,10 +49,23 @@ class ShaderLibrary {
     std::filesystem::path slangc;
   };
 
-  bool init(VkDevice device, Paths paths, std::vector<ShaderEntry> entries);
+  // rayQuery: the device has ray queries (Tier A): the twins are loaded and
+  // module() prefers them; else they're left out.
+  bool init(VkDevice device, Paths paths, std::vector<ShaderEntry> entries, bool rayQuery = false);
   void destroy();
 
+  // The entry's module (its Tier A twin's when loaded and on).
   VkShaderModule module(std::string_view name) const;
+  // Whether module() hands out the Tier A twins (module `rt`; on by
+  // default): a change moves generation() on, so the pipelines are rebuilt.
+  void setTwins(bool on) {
+    if (rayQuery_ && on != twins_) {
+      twins_ = on;
+      ++generation_;
+    }
+  }
+  // Moves generation() on: the pipelines are rebuilt (a specialization changed).
+  void touch() { ++generation_; }
   // Counts up whenever a module is replaced, so passes know to rebuild.
   uint64_t generation() const { return generation_; }
 
@@ -67,6 +85,8 @@ class ShaderLibrary {
   void snapshotTimes();
 
   VkDevice device_ = VK_NULL_HANDLE;
+  bool rayQuery_ = false;
+  bool twins_ = true;
   Paths paths_;
   std::vector<Loaded> shaders_;
   uint64_t generation_ = 0;

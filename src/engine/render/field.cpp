@@ -831,6 +831,51 @@ FieldHit marchField(const Field& f, const Vec3& origin, const Vec3& dir, double 
   return h;
 }
 
+bool marchSeeThrough(const Field& f, const Vec3& origin, const Vec3& dir, std::span<const std::pair<double, int>> faces,
+                     double end, bool glassStops, double caustics, FieldHit& h) {
+  const double o[3] = {origin.x, origin.y, origin.z}, d[3] = {dir.x, dir.y, dir.z};
+  const double k = leafExtinction() * f.layout.voxelMetres();
+  const int F = f.layout.voxels;
+  // The kind of the voxel at t a hair past a face: 0 none, 1 leaves, 2 glass; its voxel.
+  const auto kindAt = [&](double t, std::array<int, 3>& v) {
+    for (int a = 0; a < 3; ++a) v[a] = static_cast<int>(std::floor(o[a] + d[a] * (t + 1e-4)));
+    return f.glassy(v[0], v[1], v[2]) ? 2 : f.leafy(v[0], v[1], v[2]) ? 1 : 0;
+  };
+  int kind = 0;
+  double from = 0;
+  Vec3 pane{};
+  const auto through = [&](double to) {  // the stretch from `from` to `to` in the kind it's in
+    if (kind == 2) absorb(h.tint, pane, (to - from) / F);
+    if (kind == 1) h.pass *= std::exp(-k * (to - from));
+  };
+  for (const auto& [t, axis] : faces) {
+    std::array<int, 3> v{};
+    const int next = kindAt(t, v);
+    through(t);
+    if (kind == 1 && h.pass < kPassGone) return false;
+    if (next == 2 && kind != 2) {  // a pane entered: the texel it came in by
+      const uint32_t* entry = &f.tiles[static_cast<size_t>(f.region.block(v[0] / F, v[1] / F, v[2] / F)) * f.layout.stride()];
+      const Pane p = paneEntered(f, entry[f.layout.imageAt()], v, o, d, t, axis, caustics);
+      if (p.solid && glassStops) {
+        h.hit = true;
+        h.t = t;
+        h.voxel = v;
+        h.axis = axis;
+        h.vis = 0;
+        h.visT = t;
+        return false;
+      }
+      pane = p.log;
+      h.tint = h.tint * p.surface;
+      if (p.solid) return false;
+    }
+    kind = next;
+    from = t;
+  }
+  through(end);
+  return !(kind == 1 && h.pass < kPassGone);
+}
+
 FieldHit marchFieldPlain(const Field& f, const Vec3& origin, const Vec3& dir, double maxT, int maxSteps, bool glassStops,
                          double caustics) {
   const double o[3] = {origin.x, origin.y, origin.z}, d[3] = {dir.x, dir.y, dir.z};
@@ -949,9 +994,11 @@ GlassWalk glassWalk(const Field& f, const Vec3& o, const Vec3& dir, double ior, 
 }
 
 Field buildField(const World& world, const std::vector<ModelBox>& models, const BoxRegion& region, const TerrainArt* art,
-                 const Field* reuse) {
+                 const Field* reuse, bool band) {
   const auto t0 = std::chrono::steady_clock::now();
   Field f;
+  f.band = band;
+  if (reuse && !reuse->band) reuse = nullptr;
   f.layout = fieldLayout();
   f.region = region;
   f.tiles.assign(static_cast<size_t>(region.blocks()) * f.layout.stride(), 0u);
