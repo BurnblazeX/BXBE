@@ -22,6 +22,7 @@
 #include <volk.h>
 #include <vk_mem_alloc.h>
 
+#include <array>
 #include <cstdint>
 #include <future>
 #include <optional>
@@ -107,6 +108,12 @@ class FieldPass {
     waitEdit();
     return built_ ? &field_ : nullptr;
   }
+  // The built field's box in metres (lo xyz, hi xyz), without waiting for an
+  // edit: only a whole build moves it, and that lands on the main thread.
+  std::optional<std::array<double, 6>> box() const {
+    if (!built_) return std::nullopt;
+    return box_;
+  }
 
  private:
   struct Buffer {
@@ -152,6 +159,7 @@ class FieldPass {
   void writeHeader();
 
   Field field_;
+  std::array<double, 6> box_{};  // field_'s box, kept as a build lands (box())
   bool built_ = false, dirty_ = false;
   const World* builtWorld_ = nullptr;
   uint64_t loads_ = UINT64_MAX, revision_ = 0, modelRevision_ = UINT64_MAX;

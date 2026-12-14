@@ -98,9 +98,12 @@ bool TerrainPass::createSmoke() {
 
 bool TerrainPass::growSmoke(uint32_t cubes) {
   if (cubes <= smokeCapacity_) return true;
-  if (smokeCapacity_) vkDeviceWaitIdle(gpu_->device);  // the old ones may be in a frame in flight
-  freeBuffer(*gpu_, &smokeCubes_, &smokeCubesMemory_);
-  freeBuffer(*gpu_, &smokeLight_, &smokeLightMemory_);
+  // The old ones may be in a frame in flight: retired, no wait. (Grown at the
+  // record's start, before the smoke's set is first bound: this frame's copy has the new ones.)
+  retireBuffer(smokeCubes_, smokeCubesMemory_);
+  retireBuffer(smokeLight_, smokeLightMemory_);
+  smokeCubes_ = VK_NULL_HANDLE, smokeCubesMemory_ = VK_NULL_HANDLE;
+  smokeLight_ = VK_NULL_HANDLE, smokeLightMemory_ = VK_NULL_HANDLE;
   uint32_t capacity = std::max<uint32_t>(smokeCapacity_, 1024);
   while (capacity < cubes) capacity *= 2;
   const VkDeviceSize bytes = VkDeviceSize{capacity} * kCubeFloats * sizeof(float);

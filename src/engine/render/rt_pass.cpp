@@ -14,7 +14,6 @@ namespace bxbe {
 namespace {
 
 constexpr VkDeviceSize kScratchBatch = 64ull << 20;  // the most scratch a batch of BLAS builds takes
-constexpr uint64_t kRetireFrames = 3;                 // the frames in flight and one
 constexpr uint32_t kMinInstances = 256;
 
 VkDeviceSize alignUp(VkDeviceSize v, VkDeviceSize a) { return (v + a - 1) / a * a; }
@@ -44,7 +43,7 @@ void RtPass::destroy() {
   retire(tlasScratch_);
   tlasScratch_ = {};
   for (Buffer& b : instances_) retire(b), b = {};
-  freeRetired(true);
+  gpu_->retire.flush();  // the device is idle (destroy's wait)
   pending_.clear();
   tlasCapacity_ = instanceCapacity_ = 0;
   gpu_ = nullptr;
@@ -91,24 +90,15 @@ bool RtPass::makeAccel(VkAccelerationStructureTypeKHR type, VkDeviceSize size, A
   return true;
 }
 
+// Freed once no frame in flight reads them (Gpu::retire), in order: an AS before its buffer.
 void RtPass::retire(Buffer b) {
   if (!b.buffer) return;
-  retired_.push_back({[gpu = gpu_, b] { vmaDestroyBuffer(gpu->allocator, b.buffer, b.memory); }, frame_ + kRetireFrames});
+  gpu_->retire.add([gpu = gpu_, b] { vmaDestroyBuffer(gpu->allocator, b.buffer, b.memory); });
 }
 
 void RtPass::retire(Accel a) {
-  if (a.as) {
-    retired_.push_back({[gpu = gpu_, as = a.as] { vkDestroyAccelerationStructureKHR(gpu->device, as, nullptr); },
-                        frame_ + kRetireFrames});
-  }
+  if (a.as) gpu_->retire.add([gpu = gpu_, as = a.as] { vkDestroyAccelerationStructureKHR(gpu->device, as, nullptr); });
   retire(a.buffer);
-}
-
-void RtPass::freeRetired(bool all) {
-  // In order: an AS before its buffer.
-  auto it = retired_.begin();
-  for (; it != retired_.end() && (all || it->at <= frame_); ++it) it->free();
-  retired_.erase(retired_.begin(), it);
 }
 
 void RtPass::apply(RtChange change) {
@@ -133,7 +123,6 @@ void RtPass::clear() { apply(RtChange{true, 0, 0, {}}); }
 void RtPass::record(VkCommandBuffer cmd) {
   if (!gpu_) return;
   ++frame_;
-  freeRetired(false);
   if (pending_.empty() && !tlasDirty_ && tlas_.as) return;
   HITCH_SCOPE("rt: builds");
   // The frames before may still read the TLAS this rebuilds (WAR), and the BLAS builds come first.

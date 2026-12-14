@@ -63,7 +63,6 @@ class RtPass {
   bool makeAccel(VkAccelerationStructureTypeKHR type, VkDeviceSize size, Accel& out);
   void retire(Buffer b);
   void retire(Accel a);
-  void freeRetired(bool all);
   void buildGroups(VkCommandBuffer cmd);
   bool ensureRoom(uint32_t instances);
   bool buildTlas(VkCommandBuffer cmd);
@@ -83,11 +82,6 @@ class RtPass {
   uint32_t instanceCapacity_ = 0;
   uint64_t tlasGeneration_ = 0;
   uint64_t frame_ = 0;
-  struct Retired {
-    std::function<void()> free;
-    uint64_t at = 0;
-  };
-  std::vector<Retired> retired_;
   // For the summary: the last build's groups and time on the CPU.
   uint32_t lastBuilt_ = 0;
   double lastFillMs_ = 0;

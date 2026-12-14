@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """BoxBlade's APK: builds libmain.so for arm64 Android and packs it.
 
-    python tools/android/build_apk.py [--skip-native] [--install]
+    python tools/android/build_apk.py [--skip-native] [--install] [--release]
 
 No Gradle: the SDK's own tools do it. CMake (the `android` preset, through
 vcpkg) builds libmain.so and the shaders; then SDL's Java glue (from the
@@ -13,7 +13,9 @@ aligned and signed with a debug key kept outside the repo.
 Finds: the SDK at ANDROID_HOME (else B:/Programs/Android/Sdk), its newest NDK,
 build-tools and platform; Java at JAVA_HOME (else on PATH); vcpkg at
 VCPKG_ROOT (else C:/vcpkg); Ninja on PATH or Visual Studio's. --install puts
-it on a phone over USB (adb, with USB debugging on).
+it on a phone over USB (adb, with USB debugging on). --release builds with
+BXBE_DEV off (as the .deb does): no control channel, perf graph or asset
+watching by default, for an APK that leaves the dev phones.
 """
 import argparse
 import glob
@@ -65,6 +67,7 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument('--skip-native', action='store_true', help="don't run CMake (libmain.so is already built)")
     ap.add_argument('--install', action='store_true', help='install on the phone over USB (adb)')
+    ap.add_argument('--release', action='store_true', help='BXBE_DEV off: no control channel or dev defaults')
     args = ap.parse_args()
 
     sdk = os.environ.get('ANDROID_HOME') or 'B:/Programs/Android/Sdk'
@@ -87,7 +90,7 @@ def main():
 
     # 1. libmain.so, the shaders, levels and art.
     if not args.skip_native:
-        run(['cmake', '--preset', 'android'], cwd=ROOT, env=env)
+        run(['cmake', '--preset', 'android', f"-DBXBE_DEV={'OFF' if args.release else 'ON'}"], cwd=ROOT, env=env)
         run(['cmake', '--build', '--preset', 'android'], cwd=ROOT, env=env)
     out = os.path.join(BUILD, 'Release')
     lib = os.path.join(BUILD, 'libmain.so')

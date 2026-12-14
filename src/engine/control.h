@@ -30,6 +30,11 @@ struct ControlReply {
 };
 bool parseControlReply(std::string_view json, ControlReply* reply);
 
+// Whether a line is an HTTP request's first ("POST / HTTP/1.1"): a web page
+// reaching for the port. Its connection is closed unread, so a page can't
+// run its body's lines as console commands (browsers send nothing else).
+bool isHttpRequestLine(std::string_view line);
+
 class ControlServer {
  public:
   ~ControlServer() { stop(); }

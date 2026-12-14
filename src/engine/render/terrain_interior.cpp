@@ -87,12 +87,9 @@ void TerrainPass::destroyLift() {
     *memory = VK_NULL_HANDLE;
   }
   revealedCount_ = 0;
-  for (const Retired& r : retired_) vmaDestroyBuffer(gpu_->allocator, r.buffer, r.memory);
-  retired_.clear();
-  freeRetired(true);
 }
 
-void TerrainPass::retire(std::function<void()> free) { retiredFrees_.push_back({std::move(free), retireFrame_ + kRetireFrames}); }
+void TerrainPass::retire(std::function<void()> free) { gpu_->retire.add(std::move(free)); }
 
 void TerrainPass::retireImage(VkImage image, VmaAllocation memory, VkImageView view) {
   if (!image && !view) return;
@@ -103,14 +100,7 @@ void TerrainPass::retireImage(VkImage image, VmaAllocation memory, VkImageView v
 }
 
 void TerrainPass::retireBuffer(VkBuffer buffer, VmaAllocation memory) {
-  if (buffer) retired_.push_back({buffer, memory, retireFrame_ + kRetireFrames});
-}
-
-void TerrainPass::freeRetired(bool all) {
-  // Run in order (a view before its image), and only once nothing may read them.
-  auto it = retiredFrees_.begin();
-  for (; it != retiredFrees_.end() && (all || it->at <= retireFrame_); ++it) it->free();
-  retiredFrees_.erase(retiredFrees_.begin(), it);
+  if (buffer) retire([gpu = gpu_, buffer, memory] { vmaDestroyBuffer(gpu->allocator, buffer, memory); });
 }
 
 bool TerrainPass::addSetCopies(VkDescriptorPool pool, VkDescriptorSetLayout layout, VkDescriptorSet master,
@@ -154,14 +144,6 @@ VkDescriptorSet TerrainPass::bound(VkDescriptorSet master) {
 }
 
 void TerrainPass::recordLiftUpload(VkCommandBuffer cmd) {
-  // Buffers retired long enough ago that no frame in flight still reads them.
-  ++retireFrame_;
-  freeRetired(false);
-  std::erase_if(retired_, [&](const Retired& r) {
-    if (r.at > retireFrame_) return false;
-    vmaDestroyBuffer(gpu_->allocator, r.buffer, r.memory);
-    return true;
-  });
   if (!liftBuffer_) return;
   const bool have = interior_.mask && interior_.mask->size() == kMaskBytes;
   const uint64_t revision = have ? interior_.maskRevision : 0;
@@ -193,7 +175,7 @@ void TerrainPass::buildRevealed() {
   // The old mesh may be in a frame in flight: freed a few frames on (no wait).
   for (auto [buffer, memory] : {std::pair{&revealedVertices_, &revealedVertexMemory_},
                                 std::pair{&revealedIndices_, &revealedIndexMemory_}}) {
-    if (*buffer) retired_.push_back({*buffer, *memory, retireFrame_ + kRetireFrames});
+    retireBuffer(*buffer, *memory);
     *buffer = VK_NULL_HANDLE;
     *memory = VK_NULL_HANDLE;
   }

@@ -617,24 +617,50 @@ void TerrainPass::uploadSprites() {
   writeImages();
 }
 
+// The model quads (modelQuads_ on the CPU), the translucent ones farthest
+// first, into a new buffer; the old one retired, so no frame in flight's is
+// written over and nothing waits for them (a turn drained the GPU).
 void TerrainPass::sortModelBlend() {
   modelSortedFor_ = frame_.forward;
+  std::vector<int32_t> quads = modelQuadsCpu_;
   const size_t n = modelBlendCentres_.size();
-  if (!n || !modelQuads_ || modelQuadCount_ != modelSolidCount_ + n) return;
-  const float f[3] = {static_cast<float>(modelSortedFor_.x), static_cast<float>(modelSortedFor_.y),
-                      static_cast<float>(modelSortedFor_.z)};
-  std::vector<uint32_t> order(n);
-  for (uint32_t i = 0; i < n; ++i) order[i] = i;
-  const auto depth = [&](uint32_t i) {
-    const auto& c = modelBlendCentres_[i];
-    return c[0] * f[0] + c[1] * f[1] + c[2] * f[2];
-  };
-  std::sort(order.begin(), order.end(), [&](uint32_t a, uint32_t b) { return depth(a) > depth(b); });
-  VmaAllocationInfo info{};
-  vmaGetAllocationInfo(gpu_->allocator, modelQuadsMemory_, &info);
-  auto* out = static_cast<int32_t*>(info.pMappedData) + static_cast<size_t>(modelSolidCount_) * 16;
-  for (uint32_t i = 0; i < n; ++i) std::memcpy(out + i * 16, &modelBlendQuads_[order[i] * 16], 16 * sizeof(int32_t));
-  vmaFlushAllocation(gpu_->allocator, modelQuadsMemory_, 0, VK_WHOLE_SIZE);
+  if (n && modelQuadCount_ == modelSolidCount_ + n && quads.size() >= static_cast<size_t>(modelQuadCount_) * 16) {
+    const float f[3] = {static_cast<float>(modelSortedFor_.x), static_cast<float>(modelSortedFor_.y),
+                        static_cast<float>(modelSortedFor_.z)};
+    std::vector<uint32_t> order(n);
+    for (uint32_t i = 0; i < n; ++i) order[i] = i;
+    const auto depth = [&](uint32_t i) {
+      const auto& c = modelBlendCentres_[i];
+      return c[0] * f[0] + c[1] * f[1] + c[2] * f[2];
+    };
+    std::sort(order.begin(), order.end(), [&](uint32_t a, uint32_t b) { return depth(a) > depth(b); });
+    int32_t* out = quads.data() + static_cast<size_t>(modelSolidCount_) * 16;
+    for (uint32_t i = 0; i < n; ++i) std::memcpy(out + i * 16, &modelBlendQuads_[order[i] * 16], 16 * sizeof(int32_t));
+  }
+  VkBuffer buffer = VK_NULL_HANDLE;
+  VmaAllocation memory = VK_NULL_HANDLE;
+  if (!makeBuffer(gpu_->allocator, quads.size() * sizeof(int32_t), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, quads.data(), &buffer,
+                  &memory)) {
+    log::error("models: can't allocate {} faces", modelQuadCount_);
+    if (!modelQuads_) modelQuadCount_ = modelSolidCount_ = 0;
+    return;
+  }
+  retireBuffer(modelQuads_, modelQuadsMemory_);
+  modelQuads_ = buffer, modelQuadsMemory_ = memory;
+  // The draws' set (11) and the kernels' (29: reflections' model hits), as masters.
+  const VkDescriptorBufferInfo info{modelQuads_, 0, VK_WHOLE_SIZE};
+  VkWriteDescriptorSet w[2] = {{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET}, {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET}};
+  uint32_t count = 0;
+  for (auto [set, binding] : {std::pair{drawSet_, 11u}, std::pair{sunSet_, 29u}}) {
+    if (!set || (binding == 29 && !modelHits_)) continue;  // 29 is written with the rest of its set (writeReflectSet)
+    w[count].dstSet = set;
+    w[count].dstBinding = binding;
+    w[count].descriptorCount = 1;
+    w[count].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+    w[count].pBufferInfo = &info;
+    ++count;
+  }
+  if (count) vkUpdateDescriptorSets(gpu_->device, count, w, 0, nullptr);
 }
 
 void TerrainPass::sortBlend() {
@@ -1092,8 +1118,7 @@ void TerrainPass::update() {
     if (lightStub_ && noBoxLight_ && lightBuilt_ && lightWorld_ == world_) {
       // Tier B: no box light to redo.
     } else if (!lightBuilt_ || lightWorld_ != world_ || modelCellsChanged(lightModels_, modelBoxes_, region_.n)) {
-      vkDeviceWaitIdle(gpu_->device);
-      if (!buildLight()) freeMesh();  // the cells round the models walked
+      if (!buildLight()) freeMesh();  // what it replaces retired, as an edit's (no wait)  // the cells round the models walked
     }
   }
   // The tier switched (Tier B's sun on or off): the box light built whole, or the stand-in.
@@ -1116,10 +1141,7 @@ void TerrainPass::update() {
   const bool modelsTurned =
       !modelBlendQuads_.empty() && f.x * modelSortedFor_.x + f.y * modelSortedFor_.y + f.z * modelSortedFor_.z < 0.9999;
   if (terrainTurned) sortBlend();  // the old order retired, no wait
-  if (modelsTurned) {
-    vkDeviceWaitIdle(gpu_->device);
-    sortModelBlend();
-  }
+  if (modelsTurned) sortModelBlend();  // the old order retired, no wait
   // The lights' texture, full size once there's a light (then kept till the world changes).
   if (light_ && lights_ && !lights_->empty() && !lampFull_ && !lampGrowFailed_ && cellCount_) {
     if (!makeLampImage(true)) {
@@ -2100,7 +2122,7 @@ bool TerrainPass::writeLeaves(const std::vector<float>& cubes) {
   for (uint32_t i = 0; i < count; ++i) std::memcpy(&data[orderAt + i], &i, sizeof i);
   leafCubes_ = cubes;
   leafSortedFor_ = {0, 0, 0};  // sorted again on the next frame
-  if (leafBuffer_) vmaDestroyBuffer(gpu_->allocator, leafBuffer_, leafMemory_);
+  retireBuffer(leafBuffer_, leafMemory_);  // a frame in flight may read the old ones: no wait
   leafBuffer_ = VK_NULL_HANDLE;
   leafCount_ = 0;
   if (!makeBuffer(gpu_->allocator, data.size() * sizeof(float),
@@ -2109,7 +2131,7 @@ bool TerrainPass::writeLeaves(const std::vector<float>& cubes) {
     return false;
   }
   // The light: 8 float4 a face (leaflight.slang), lit in full on the next frame.
-  if (leafLight_) vmaDestroyBuffer(gpu_->allocator, leafLight_, leafLightMemory_);
+  retireBuffer(leafLight_, leafLightMemory_);
   leafLight_ = VK_NULL_HANDLE;
   const std::vector<float> dark(std::max<size_t>(count, 1) * 8 * 4, 0.0f);
   if (!makeBuffer(gpu_->allocator, dark.size() * sizeof(float), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, dark.data(), &leafLight_,
@@ -2221,7 +2243,6 @@ void TerrainPass::buildLeaves(bool blocksChanged) {
       for (const PlacedModel& p : models_->placed) addQuads(p.leaves, p.model->leafSpecies);
     }
     addQuads(blockLeaves_.shown, kBlockLeafSpecies);
-    vkDeviceWaitIdle(gpu_->device);
     leavesFor_ = std::move(leafy);
     writeLeaves(leaves);
   }
@@ -2229,7 +2250,7 @@ void TerrainPass::buildLeaves(bool blocksChanged) {
 
 // The placed models' faces as quads (shaders/model.slang has the layout),
 // and with `atlas` every library model's texture shelf-packed into one
-// image. The device is idle. With no faces, one quad's room so the binding holds.
+// image (the device idle for that only). With no faces, one quad's room so the binding holds.
 void TerrainPass::buildModels(bool atlas) {
   if (atlas) {
     vkDeviceWaitIdle(gpu_->device);
@@ -2340,41 +2361,10 @@ void TerrainPass::buildModels(bool atlas) {
   quads.insert(quads.end(), modelBlendQuads_.begin(), modelBlendQuads_.end());  // sorted into place below
   modelQuadCount_ = static_cast<uint32_t>(quads.size() / 16);
   if (quads.empty()) quads.assign(16, 0);
-  const VkDeviceSize bytes = quads.size() * sizeof(int32_t);
-  const std::vector<int32_t> built = quads;  // the index is made of these, before the room's added
-  if (modelQuads_ && bytes <= modelQuadsBytes_) {
-    // Room in the one there: written over in place, as the sort does
-    // (sortModelBlend), so no wait for the frames in flight.
-    VmaAllocationInfo info{};
-    vmaGetAllocationInfo(gpu_->allocator, modelQuadsMemory_, &info);
-    std::memcpy(info.pMappedData, quads.data(), bytes);
-    vmaFlushAllocation(gpu_->allocator, modelQuadsMemory_, 0, bytes);
-    sortModelBlend();
-    writeModelHits(quads);
-    return;
-  }
-  vkDeviceWaitIdle(gpu_->device);
-  if (modelQuads_) vmaDestroyBuffer(gpu_->allocator, modelQuads_, modelQuadsMemory_);
-  modelQuads_ = VK_NULL_HANDLE;
-  modelQuadsBytes_ = 0;
-  quads.resize(quads.size() + quads.size() / 4 / 16 * 16);  // room for models placed later
-  if (!makeBuffer(gpu_->allocator, quads.size() * sizeof(int32_t), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, quads.data(),
-                  &modelQuads_, &modelQuadsMemory_)) {
-    log::error("models: can't allocate {} faces", modelQuadCount_);
-    modelQuadCount_ = 0;
-    return;
-  }
-  modelQuadsBytes_ = quads.size() * sizeof(int32_t);
-  const VkDescriptorBufferInfo info{modelQuads_, 0, VK_WHOLE_SIZE};
-  VkWriteDescriptorSet w{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
-  w.dstSet = drawSet_;
-  w.dstBinding = 11;
-  w.descriptorCount = 1;
-  w.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
-  w.pBufferInfo = &info;
-  vkUpdateDescriptorSets(gpu_->device, 1, &w, 0, nullptr);
+  // A new buffer (sortModelBlend), the old retired: no wait for the frames in flight.
+  modelQuadsCpu_ = std::move(quads);
   sortModelBlend();
-  writeModelHits(built);
+  writeModelHits(modelQuadsCpu_);
 }
 
 // The model hits' table's hash of a tile (texelgi.slang modelHitHash, the same).
@@ -3707,7 +3697,7 @@ void TerrainPass::destroy() {
   leafBuffer_ = VK_NULL_HANDLE;
   if (modelQuads_) vmaDestroyBuffer(gpu_->allocator, modelQuads_, modelQuadsMemory_);
   modelQuads_ = VK_NULL_HANDLE;
-  modelQuadsBytes_ = 0;
+  modelQuadsCpu_.clear();
   modelQuadsMemory_ = VK_NULL_HANDLE;
   if (modelHits_) vmaDestroyBuffer(gpu_->allocator, modelHits_, modelHitsMemory_);
   modelHits_ = VK_NULL_HANDLE;
@@ -3723,6 +3713,8 @@ void TerrainPass::destroy() {
   fieldLampsMemory_ = VK_NULL_HANDLE;
   destroySmoke();
   destroyLift();
+  vkDeviceWaitIdle(gpu_->device);
+  gpu_->retire.flush();  // what was retired, freed while the allocator's still here
   destroySky();
   destroySunMap();
   for (VkPipeline* p : {&pipeline_, &opaquePipeline_, &blendPipeline_, &glassDrawPipeline_, &spritePipeline_, &markerPipeline_, &outlinePipeline_, &pathPipeline_, &smokePipeline_, &skyPipeline_,

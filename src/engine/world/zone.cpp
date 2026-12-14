@@ -373,8 +373,9 @@ Level unpackZone(std::span<const uint8_t> bytes) {
   return level;
 }
 
+// Level 6: several times faster than 9 for nearly the same size (a save hitched).
 std::vector<uint8_t> gzipBytes(std::span<const uint8_t> raw) {
-  std::unique_ptr<libdeflate_compressor, decltype(&libdeflate_free_compressor)> c(libdeflate_alloc_compressor(9),
+  std::unique_ptr<libdeflate_compressor, decltype(&libdeflate_free_compressor)> c(libdeflate_alloc_compressor(6),
                                                                                   libdeflate_free_compressor);
   if (!c) throw std::bad_alloc();
   std::vector<uint8_t> out(libdeflate_gzip_compress_bound(c.get(), raw.size()));

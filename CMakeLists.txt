@@ -55,6 +55,7 @@ add_library(bxbe_engine STATIC
   src/engine/tier.cpp
   src/engine/store.cpp
   src/engine/gpu.cpp
+  src/engine/render_cvars.cpp
   src/engine/swapchain.cpp
   src/engine/vma.cpp
   src/engine/cvar.cpp
@@ -298,6 +299,14 @@ add_executable(bxbe_tests tests/main.cpp tests/tier_tests.cpp tests/store_tests.
 target_link_libraries(bxbe_tests PRIVATE bxbe_engine doctest::doctest)
 target_compile_definitions(bxbe_tests PRIVATE BXBE_SOURCE_DIR="${CMAKE_SOURCE_DIR}")
 add_test(NAME bxbe_tests COMMAND bxbe_tests)
+# The picture check (tools/shots.py): headless shots of fixed views, each tier
+# and turn, against tests/shots/ (needs the GPU; `ctest -LE gpu` leaves it out).
+find_package(Python3 COMPONENTS Interpreter)
+if(Python3_FOUND)
+  add_test(NAME shots COMMAND Python3::Interpreter "${CMAKE_SOURCE_DIR}/tools/shots.py" --exe $<TARGET_FILE:bxbe>
+                              --out "${CMAKE_BINARY_DIR}/shots")
+  set_tests_properties(shots PROPERTIES LABELS gpu TIMEOUT 1800)
+endif()
 
 # --- Linux: a .deb (cpack -G DEB in the build folder; tools/linux/build_deb.sh) ---
 #

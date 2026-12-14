@@ -108,6 +108,19 @@ TEST_CASE("the control channel runs console lines and holds deferred replies") {
   CHECK(r.lines[1].text == "finished");
 
   net::close(client);
+
+  // A web page posting to the port: closed before its body's lines run.
+  CHECK(isHttpRequestLine("POST / HTTP/1.1"));
+  CHECK(isHttpRequestLine("GET /x?y HTTP/1.0"));
+  CHECK_FALSE(isHttpRequestLine("gi 0"));
+  CHECK_FALSE(isHttpRequestLine("echo HTTP/1.1"));
+  const net::Socket page = net::connectLocal(server.port(), &error);
+  REQUIRE_MESSAGE(page != net::kInvalid, error);
+  REQUIRE(net::sendAll(page, "POST / HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\ngi 1\n"));
+  for (int i = 0; i < 20; ++i) server.poll(console);
+  CHECK_FALSE(cvars.find("gi")->getBool());
+  net::close(page);
+
   server.stop();
   CHECK_FALSE(server.running());
 }

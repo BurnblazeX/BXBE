@@ -117,7 +117,7 @@ bool TerrainPass::createSunMap() {
 
 bool TerrainPass::makeSunMapImage(uint32_t size) {
   VkDevice dev = gpu_->device;
-  freeSunMapImage();
+  freeSunMapImage(true);
   for (int i = 0; i < 2; ++i) {
     CacheImage& img = i == 0 ? sunMapColour_ : sunMapDepth_;
     const VkFormat format = i == 0 ? kSunMapFormat : depthFormat_;
@@ -159,15 +159,20 @@ bool TerrainPass::makeSunMapImage(uint32_t size) {
   return true;
 }
 
-void TerrainPass::freeSunMapImage() {
+void TerrainPass::freeSunMapImage(bool later) {
   VkDevice dev = gpu_->device;
-  if (sunMapFramebuffer_) vkDestroyFramebuffer(dev, sunMapFramebuffer_, nullptr);
-  sunMapFramebuffer_ = VK_NULL_HANDLE;
-  for (CacheImage* img : {&sunMapColour_, &sunMapDepth_}) {
-    if (img->view) vkDestroyImageView(dev, img->view, nullptr);
-    if (img->image) vmaDestroyImage(gpu_->allocator, img->image, img->memory);
-    *img = {};
+  if (later) {  // a frame in flight may read them: freed a few frames on
+    if (sunMapFramebuffer_) retire([dev, fb = sunMapFramebuffer_] { vkDestroyFramebuffer(dev, fb, nullptr); });
+    for (CacheImage* img : {&sunMapColour_, &sunMapDepth_}) retireImage(img->image, img->memory, img->view);
+  } else {
+    if (sunMapFramebuffer_) vkDestroyFramebuffer(dev, sunMapFramebuffer_, nullptr);
+    for (CacheImage* img : {&sunMapColour_, &sunMapDepth_}) {
+      if (img->view) vkDestroyImageView(dev, img->view, nullptr);
+      if (img->image) vmaDestroyImage(gpu_->allocator, img->image, img->memory);
+    }
   }
+  sunMapFramebuffer_ = VK_NULL_HANDLE;
+  for (CacheImage* img : {&sunMapColour_, &sunMapDepth_}) *img = {};
   sunMapSize_ = 0;
 }
 
@@ -266,8 +271,7 @@ void TerrainPass::recordSunMap(VkCommandBuffer cmd) {
   }
   if (!want && sunMapOn_) redraw = true;  // only its numbers: off
   if (size != sunMapSize_) {
-    vkDeviceWaitIdle(gpu_->device);  // the old one may be in a frame in flight
-    if (!makeSunMapImage(size)) {
+    if (!makeSunMapImage(size)) {  // the old one retired (a frame in flight may read it): no wait
       sunMapSide_ = -1;
       return;
     }

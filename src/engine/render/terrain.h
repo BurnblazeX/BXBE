@@ -69,6 +69,7 @@
 #include <vector>
 
 #include "engine/mat.h"
+#include "engine/retire.h"
 #include "engine/render/boxlight.h"
 #include "engine/render/terrain_mesh.h"
 #include "engine/render/image_array.h"
@@ -280,7 +281,7 @@ class TerrainPass {
   void freeMesh();
   bool createSunMap();
   bool makeSunMapImage(uint32_t size);
-  void freeSunMapImage();
+  void freeSunMapImage(bool later = false);  // later: retired, for a frame in flight
   void destroySunMap();
   void writeSunMap();
   void recordSunMap(VkCommandBuffer cmd);
@@ -657,28 +658,16 @@ class TerrainPass {
   VkBuffer revealedVertices_ = VK_NULL_HANDLE, revealedIndices_ = VK_NULL_HANDLE;
   VmaAllocation revealedVertexMemory_ = VK_NULL_HANDLE, revealedIndexMemory_ = VK_NULL_HANDLE;
   uint32_t revealedCount_ = 0;
-  // Buffers replaced while a frame in flight may read them, freed kRetireFrames on.
-  struct Retired {
-    VkBuffer buffer;
-    VmaAllocation memory;
-    uint64_t at;
-  };
-  static constexpr uint64_t kRetireFrames = 4;
-  std::vector<Retired> retired_;
-  uint64_t retireFrame_ = 0;
-  // Anything else (images, the box light's buffers) freed the same way: run kRetireFrames on.
-  struct RetiredFree {
-    std::function<void()> free;
-    uint64_t at;
-  };
-  std::vector<RetiredFree> retiredFrees_;
+  // Replaced while a frame in flight may read them: freed a few frames on
+  // (Gpu::retire, engine/retire.h). The texel cache's step queries keep a
+  // set for each of the last kRetireFrames frames.
+  static constexpr uint64_t kRetireFrames = RetireQueue::kFrames;
   void retire(std::function<void()> free);
  public:
   bool lightReady() const { return lightReady_ || !light_; }
  private:
   void retireImage(VkImage image, VmaAllocation memory, VkImageView view);
   void retireBuffer(VkBuffer buffer, VmaAllocation memory);
-  void freeRetired(bool all);
   // The sets the frames bind: each written as a master (never bound, so it
   // can be written whenever, with no wait for the frames in flight) and
   // copied into the copy of the frame's slot as the frame first binds it
@@ -713,7 +702,7 @@ class TerrainPass {
   ImageArray modelAtlas_;
   VkBuffer modelQuads_ = VK_NULL_HANDLE;
   VmaAllocation modelQuadsMemory_ = VK_NULL_HANDLE;
-  VkDeviceSize modelQuadsBytes_ = 0;  // its size: a rebuild that fits writes over it in place
+  std::vector<int32_t> modelQuadsCpu_;  // its quads, the solid first, the translucent as built (sortModelBlend orders them)
   uint32_t modelQuadCount_ = 0;  // all faces: the solid ones, then the translucent
   uint32_t modelSolidCount_ = 0;
   // The solid faces by tile, for reflections (writeModelHits; texelgi.slang modelHitFace).

@@ -197,6 +197,8 @@ bool Gpu::createDevice(size_t index, Tier tier) {
 }
 
 void Gpu::destroyDevice() {
+  if (device) vkDeviceWaitIdle(device);
+  retire.flush();
   if (allocator) vmaDestroyAllocator(allocator);
   if (device) vkDestroyDevice(device, nullptr);
   allocator = VK_NULL_HANDLE;

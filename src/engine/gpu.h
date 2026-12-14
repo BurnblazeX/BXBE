@@ -12,6 +12,7 @@
 #include <vector>
 
 #include "engine/caps.h"
+#include "engine/retire.h"
 #include "engine/tier.h"
 
 namespace bxbe {
@@ -36,6 +37,8 @@ class Gpu {
   VkQueue queue = VK_NULL_HANDLE;
   uint32_t queueFamily = 0;
   VmaAllocator allocator = VK_NULL_HANDLE;
+  // What frames in flight may still read, freed a few frames on (retire.h).
+  RetireQueue retire;
 
  private:
   VkDebugUtilsMessengerEXT messenger_ = VK_NULL_HANDLE;

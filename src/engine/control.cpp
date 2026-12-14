@@ -74,6 +74,16 @@ bool ControlServer::finishWaiting(Client& c) {
   return true;
 }
 
+bool isHttpRequestLine(std::string_view line) {
+  const size_t sp = line.find(' ');
+  if (sp == 0 || sp == std::string_view::npos) return false;
+  for (size_t i = 0; i < sp; ++i) {
+    if (line[i] < 'A' || line[i] > 'Z') return false;  // a method: GET, POST, OPTIONS...
+  }
+  const size_t version = line.rfind(" HTTP/");
+  return version != std::string_view::npos && version > sp;
+}
+
 void ControlServer::poll(Console& console) {
   if (listener_ == net::kInvalid) return;
   for (net::Socket s; (s = net::accept(listener_)) != net::kInvalid;) {
@@ -103,6 +113,12 @@ void ControlServer::poll(Console& console) {
       c.in.erase(0, nl + 1);
       if (!line.empty() && line.back() == '\r') line.pop_back();
       if (line.empty()) continue;
+      if (isHttpRequestLine(line)) {
+        log::warn("control channel: an HTTP request (a web page?) refused");
+        c.in.clear();
+        open = false;
+        break;
+      }
       log::info("ctl> {}", line);
       CommandOutput out = console.exec(line, false);
       if (out.deferred && !out.deferred->done) {

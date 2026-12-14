@@ -292,6 +292,12 @@ void FieldPass::update() {
       if (dropping_.valid()) dropping_.wait();
       dropping_ = std::async(std::launch::async, [old = std::move(field_)]() mutable { old = Field{}; });
       field_ = std::move(b.field);
+      {
+        const Vec3 o = field_.origin();
+        const auto d = field_.dims();
+        const double v = field_.layout.voxelMetres();
+        box_ = {o.x, o.y, o.z, o.x + d[0] * v, o.y + d[1] * v, o.z + d[2] * v};
+      }
       fieldBoxes_ = std::move(job.boxes);
       fieldModels_ = job.models;
       fieldArt_ = job.art;
@@ -491,13 +497,18 @@ bool FieldPass::makeMapped(VmaAllocator allocator, VkDeviceSize bytes, Buffer& b
 
 bool FieldPass::upload() {
   HITCH_SCOPE("field: upload");
-  // A frame in flight may be reading them.
-  vkDeviceWaitIdle(gpu_->device);
   ++changes_;
+  // Written over in place where they're big enough (as an edit's thread
+  // does); outgrown, new ones and the old retired (Gpu::retire): the terrain's
+  // frames in flight bind copies of its sets, so nothing waits for them. Only
+  // the field's own view binds its set itself.
+  if (!fits() && frames_ <= viewedAt_ + kSpareFrames) vkDeviceWaitIdle(gpu_->device);
   bool rewrite = false;
   for (auto [b, bytes] : {std::pair{&tiles_, tileBytes(field_)}, std::pair{&bricks_, brickBytes(field_)}}) {
     if (b->buffer && b->size >= bytes) continue;
-    if (b->buffer) vmaDestroyBuffer(gpu_->allocator, b->buffer, b->memory);
+    if (b->buffer) {
+      gpu_->retire.add([gpu = gpu_, buffer = b->buffer, memory = b->memory] { vmaDestroyBuffer(gpu->allocator, buffer, memory); });
+    }
     *b = Buffer{};
     if (!makeMapped(gpu_->allocator, bytes, *b)) {
       freeBuffers();
