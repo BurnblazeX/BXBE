@@ -8,6 +8,7 @@
 
 #include "engine/console.h"
 #include "engine/cvar.h"
+#include "engine/jobs.h"
 
 namespace bxbe {
 
@@ -137,11 +138,10 @@ const SkyFrame& SkyLight::update(const Vec3& sunDirIn, const Vec3& camera, doubl
   } else if (step && !job_) {
     // Off the main thread; a new atmosphere too if the art changed it.
     std::shared_ptr<const Atmosphere> base = paramsMoved ? nullptr : atmosphere_;
-    job_ = Job{std::async(std::launch::async,
-                          [base, params, lights] {
-                            auto a = base ? base : std::make_shared<const Atmosphere>(params);
-                            return std::pair{a, a->sky(lights)};
-                          }),
+    job_ = Job{jobs::async([base, params, lights] {
+                 auto a = base ? base : std::make_shared<const Atmosphere>(params);
+                 return std::pair{a, a->sky(lights)};
+               }),
                lights, params};
   }
   rebuild_ = false;

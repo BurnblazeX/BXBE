@@ -1,11 +1,10 @@
 #include "engine/render/rt_scene.h"
 
 #include <algorithm>
-#include <atomic>
 #include <bit>
 #include <cmath>
-#include <thread>
 
+#include "engine/jobs.h"
 #include "engine/world/block.h"
 
 namespace bxbe {
@@ -230,15 +229,12 @@ std::vector<RtRect> rtGroupRects(const Field& f, int gx, int gz) {
 std::vector<std::vector<RtRect>> rtFieldRects(const Field& f) {
   const int n = f.groupsX() * f.groupsZ();
   std::vector<std::vector<RtRect>> groups(static_cast<size_t>(n));
-  std::atomic<int> next{0};
-  const auto work = [&] {
-    for (int i; (i = next++) < n;) groups[static_cast<size_t>(i)] = rtGroupRects(f, i % f.groupsX(), i / f.groupsX());
-  };
-  const unsigned threads = std::clamp(std::thread::hardware_concurrency() / 2, 1u, 8u);
-  std::vector<std::thread> pool;
-  for (unsigned t = 1; t < threads; ++t) pool.emplace_back(work);
-  work();
-  for (std::thread& t : pool) t.join();
+  jobs::parallelFor(static_cast<size_t>(n), 1, [&](size_t from, size_t to) {
+    for (size_t i = from; i < to; ++i) {
+      const int g = static_cast<int>(i);
+      groups[i] = rtGroupRects(f, g % f.groupsX(), g / f.groupsX());
+    }
+  });
   return groups;
 }
 

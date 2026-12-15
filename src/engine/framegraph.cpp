@@ -96,6 +96,73 @@ ImageHandle FrameGraph::addImage(std::string name, VkFormat format, VkImageUsage
 
 void FrameGraph::addPass(PassDesc pass) { passes_.push_back(std::move(pass)); }
 
+ResourceHandle FrameGraph::addResource(std::string name) {
+  resources_.push_back(Resource{std::move(name)});
+  return ResourceHandle{static_cast<uint32_t>(resources_.size() - 1)};
+}
+
+void FrameGraph::need(Resource& r, const Sync& s, Barrier& b) {
+  if (s.write) {
+    if (s.shared && r.sharedRun) {  // beside the run's other shared uses
+      r.writeStages |= s.stages;
+      r.writeAccess |= s.access & (VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT |
+                                   VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT);
+      return;
+    }
+    // After the last writes (and what read since: an execution dependency suffices for those).
+    const VkPipelineStageFlags after = r.writeStages | r.readStages;
+    if (after) {
+      b.src |= after;
+      b.srcAccess |= r.writeAccess;
+      b.dst |= s.stages;
+      b.dstAccess |= s.access;
+    }
+    r.writeStages = s.stages;
+    r.writeAccess = s.access & (VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT);
+    r.readStages = 0;
+    r.visibleStages = 0, r.visibleAccess = 0;
+    r.sharedRun = s.shared;
+    return;
+  }
+  r.sharedRun = false;
+  if (r.writeStages && ((s.stages & ~r.visibleStages) || (s.access & ~r.visibleAccess))) {
+    b.src |= r.writeStages;
+    b.srcAccess |= r.writeAccess;
+    b.dst |= s.stages;
+    b.dstAccess |= s.access;
+    r.visibleStages |= s.stages;
+    r.visibleAccess |= s.access;
+  }
+  r.readStages |= s.stages;
+}
+
+void FrameGraph::syncPass(VkCommandBuffer cmd, size_t at) {
+  const Chosen& c = chosen_[at];
+  Barrier b;
+  if (!c.fallback) {
+    // Beside: the later passes' needs on what's recorded already, before it.
+    if (c.pass->beside) {
+      std::vector<bool> written(resources_.size(), false);  // by it or a pass between
+      for (size_t k = at; k < chosen_.size(); ++k) {
+        const Chosen& l = chosen_[k];
+        if (l.fallback || l.pass->stage != Stage::Offscreen) continue;
+        for (const auto& [h, s] : l.pass->syncs) {
+          if (k > at && !s.write && !written[h.index]) need(resources_[h.index], s, b);
+        }
+        for (const auto& [h, s] : l.pass->syncs) {
+          if (s.write) written[h.index] = true;
+        }
+      }
+    }
+    for (const auto& [h, s] : c.pass->syncs) need(resources_[h.index], s, b);
+  }
+  if (!b.src) return;
+  VkMemoryBarrier mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+  mb.srcAccessMask = b.srcAccess;
+  mb.dstAccessMask = b.dstAccess;
+  vkCmdPipelineBarrier(cmd, b.src, b.dst, 0, 1, &mb, 0, nullptr, 0, nullptr);
+}
+
 bool FrameGraph::createGpu(Gpu& gpu, uint32_t framesInFlight) {
   gpu_ = &gpu;
   queries_.clear();
@@ -296,17 +363,25 @@ void FrameGraph::recordOffscreen(VkCommandBuffer cmd, uint32_t frame, double tim
   chosen_.clear();
   for (const PassDesc& p : passes_) {
     if (p.module.empty() || modules.active(p.module)) {
-      if (p.when && !p.when()) continue;
+      // An offscreen pass's `when` is asked as it comes up (an earlier pass may decide it).
+      if (p.stage != Stage::Offscreen && p.when && !p.when()) continue;
       chosen_.push_back({&p, &p.uses, &p.record, false});
     } else if (p.fallback && (!p.fallbackWhen || p.fallbackWhen())) {
       chosen_.push_back({&p, &p.fallbackUses, &p.fallback, true});
     }
   }
 
+  // Each frame starts with its resources synced: what reads last frame's work
+  // waits for it itself (a pass's own first barrier), as the frames' order on
+  // the one queue lets it.
+  for (Resource& r : resources_) r = Resource{std::move(r.name)};
   const PassContext ctx{extent_, time, frame};
-  for (const Chosen& c : chosen_) {
+  for (size_t i = 0; i < chosen_.size(); ++i) {
+    const Chosen& c = chosen_[i];
     if (c.pass->stage != Stage::Offscreen) continue;
+    if (!c.fallback && c.pass->when && !c.pass->when()) continue;
     for (const auto& [h, a] : *c.uses) transition(cmd, h, a);
+    syncPass(cmd, i);
     HITCH_SCOPE(c.pass->name.c_str());
     runPass(cmd, c, ctx, q);
   }

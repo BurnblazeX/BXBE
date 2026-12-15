@@ -16,7 +16,7 @@ struct Params {
   uint keep, restart, lamps, lampsHi;  // frames a slot stays unseen; 1: every slot's rays forgotten; where the lights' shadows start (lanes 0-3, 4-7)
   uint full, first;  // evictMain: 1 every slot (claims emptied too), else only the slots from first (a slice)
   uint glass, missAt;  // insertMain: 1 the nearest glass's keys too (binding 3), their pixels' slots from 2 x slots;
-                       // where in pixelSlot the keys that found no slot are counted (render/terrain_cache.cpp: the table too full)
+                       // where in pixelSlot the keys that found no slot are counted (render/texel_cache.cpp: the table too full)
 };
 [[vk::push_constant]] ConstantBuffer<Params> params;
 #include "texelslot.slang"

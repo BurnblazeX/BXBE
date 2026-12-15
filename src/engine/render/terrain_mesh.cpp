@@ -6,6 +6,7 @@
 #include <tuple>
 #include <unordered_map>
 
+#include "engine/jobs.h"
 #include "engine/render/textures.h"
 #include "engine/world/faces.h"
 
@@ -417,6 +418,15 @@ void meshChunk(const World& world, int cx, int cz, TerrainMesh& out, const Terra
                                   // Smoke left out; leaves are drawn by the leaves' pass (Builder::block skips them).
                                   if (const Block* solid = world.block(x, y, z)) b.block(x, y, z, *solid);
                                 });
+}
+
+std::vector<TerrainMesh> meshChunks(const World& world, std::span<const std::pair<int, int>> chunks,
+                                    const TerrainArt* art) {
+  std::vector<TerrainMesh> out(chunks.size());
+  jobs::parallelFor(chunks.size(), 1, [&](size_t from, size_t to) {
+    for (size_t i = from; i < to; ++i) meshChunk(world, chunks[i].first, chunks[i].second, out[i], art);
+  });
+  return out;
 }
 
 TerrainMesh meshWorld(const World& world, const TerrainArt* art) {

@@ -51,6 +51,7 @@ endif()
 
 add_library(bxbe_engine STATIC
   src/engine/log.cpp
+  src/engine/jobs.cpp
   src/engine/caps.cpp
   src/engine/tier.cpp
   src/engine/store.cpp
@@ -98,16 +99,23 @@ add_library(bxbe_engine STATIC
   src/engine/world/faces.cpp
   src/engine/render/camera.cpp
   src/engine/render/terrain_mesh.cpp
+  src/engine/render/set_copies.cpp
+  src/engine/render/field_lights.cpp
+  src/engine/render/world_mesh.cpp
   src/engine/render/terrain.cpp
-  src/engine/render/terrain_smoke.cpp
-  src/engine/render/terrain_rigs.cpp
-  src/engine/render/terrain_mirrors.cpp
+  src/engine/render/light_volume.cpp
+  src/engine/render/room_meter.cpp
+  src/engine/render/world_leaves.cpp
+  src/engine/render/world_models.cpp
+  src/engine/render/world_smoke.cpp
+  src/engine/render/world_rigs.cpp
+  src/engine/render/mirror_light.cpp
   src/engine/render/rigs.cpp
   src/engine/render/mirrors.cpp
-  src/engine/render/terrain_interior.cpp
-  src/engine/render/terrain_cache.cpp
-  src/engine/render/terrain_sunmap.cpp
-  src/engine/render/terrain_sky.cpp
+  src/engine/render/lift_mask.cpp
+  src/engine/render/texel_cache.cpp
+  src/engine/render/sun_map.cpp
+  src/engine/render/world_sky.cpp
   src/engine/render/atmosphere.cpp
   src/engine/render/skylight.cpp
   src/engine/render/boxlight.cpp
@@ -295,7 +303,7 @@ add_executable(bxbe_tests tests/main.cpp tests/tier_tests.cpp tests/store_tests.
                           tests/perf_tests.cpp tests/smoke_tests.cpp tests/model_tests.cpp
                           tests/interior_tests.cpp tests/edit_tests.cpp tests/icon_tests.cpp
                           tests/tree_tests.cpp tests/field_tests.cpp tests/sky_tests.cpp tests/rig_tests.cpp tests/gait_tests.cpp tests/mirror_tests.cpp
-                          tests/rt_tests.cpp)
+                          tests/rt_tests.cpp tests/job_tests.cpp)
 target_link_libraries(bxbe_tests PRIVATE bxbe_engine doctest::doctest)
 target_compile_definitions(bxbe_tests PRIVATE BXBE_SOURCE_DIR="${CMAKE_SOURCE_DIR}")
 add_test(NAME bxbe_tests COMMAND bxbe_tests)

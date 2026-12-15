@@ -138,7 +138,7 @@ VertexOut vsMain(VertexIn in) {
   return out;
 }
 
-// --- The sun map (render/terrain_sunmap.cpp): how far along the sun the first surface it meets is ---
+// --- The sun map (render/sun_map.cpp): how far along the sun the first surface it meets is ---
 // The rows its view from the sun, sun.xyz toward the sun and sun.w the base
 // (under every s, so 0, the cleared value, is "nothing"). No lifting: a roof
 // lifted for the camera still shadows.
@@ -587,7 +587,7 @@ void fsShadeCut(VertexOut in) {
 
 // The nearest glass's texel a pixel (the glass key pass: after the key pass,
 // its depth tested not written, the faces farthest first so the nearest's is
-// the one left); their pixels' slots after 2 x slots (render/terrain_cache.cpp).
+// the one left); their pixels' slots after 2 x slots (render/texel_cache.cpp).
 uint glassSlotAt(float2 frag) { return uint(params.misc.z) / 2u + uint(frag.y) * (uint(params.misc.y) & 8191u) + uint(frag.x); }
 
 [shader("fragment")]

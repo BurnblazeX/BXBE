@@ -50,8 +50,8 @@ class Renderer {
   // Parts of the terrain's shading left out, for profiling (terrain.slang's kSkip*).
   void setTerrainSkip(uint32_t mask) { terrain_.setSkip(mask); }
   void setGlassGlare(int glare) { terrain_.setGlassGlare(glare); }
-  void setGlassView(int layers, bool dispersion) { terrain_.setGlassView(layers, dispersion); }
-  void setReflectRough(bool on) { terrain_.setReflectRough(on); }
+  void setGlassView(int layers, bool dispersion) { terrain_.texels().setGlassView(layers, dispersion); }
+  void setReflectRough(bool on) { terrain_.texels().setReflectRough(on); }
   // Once a frame, before recording: shader watching and pipeline rebuilds.
   void update(bool watchShaders);
   bool reloadShaders();
@@ -74,10 +74,10 @@ class Renderer {
   void setFieldView(FieldView view) { field_.setView(view); }
   void setSun(SunShadow mode, double angular, double glassAngular) { field_.setSun(mode, angular, glassAngular); }
   void setGlassCaustics(double strength) { field_.setCaustics(strength); }
-  std::string texelCacheSummary() const { return terrain_.cacheSummary(); }
-  // Tier B's far sun shadow (render/terrain_sunmap.cpp): side -1 off, 0 hard, else 4, 6, 8.
+  std::string texelCacheSummary() const { return terrain_.texels().summary(); }
+  // Tier B's far sun shadow (render/sun_map.cpp): side -1 off, 0 hard, else 4, 6, 8.
   void setSunMap(int side) { terrain_.setSunMap(side); }
-  void setTexelSlices(int sun, int sky) { terrain_.setTexelSlices(sun, sky); }
+  void setTexelSlices(int sun, int sky) { terrain_.texels().setSlices(sun, sky); }
   // Tier B's GI (the `gi` module): a gain a bounce, its entries lit a frame in
   // so many, the debug view (0 off, 1 the bounce, 2 the entries' light).
   // hz > 0: an entry is lit about that many times a second, so a fast frame
@@ -100,7 +100,7 @@ class Renderer {
   // The last frame's length (the frame loop's), for the work spread by rate (GI's slices).
   void noteFrameMs(double ms);
   int giSlicesNow() const { return giSlicesNow_; }
-  std::string giSummary() const { return terrain_.giSummary(); }
+  std::string giSummary() const { return terrain_.texels().giSummary(); }
   // Tier B's PBR (the `pbr` module): its debug view (0 off, 1 the normals, 2 the specular, 3 what it adds alone).
   void setPbrView(int view) { pbrView_ = view; }
   void setGlassDebugView(int view) { glassDebugView_ = view; }

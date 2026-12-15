@@ -213,17 +213,72 @@ Renderer::Renderer(ModuleRegistry& modules, RecordFn uiPass)
   pattern.fallbackWhen = [this] { return !modules_.active("terrain"); };
   graph_.addPass(std::move(pattern));
 
-  // Over whatever came before: it clears to the sky. Off, nothing is drawn
-  // and the pattern's pass (or its clear) is what's seen.
+  // The world (TerrainPass), as passes in this order. The graph syncs the
+  // texel cache's buffers (its table, pixel slots and lists, one resource)
+  // and the rigs' light between them; each pass's own barriers stay inside it.
+  // Off, nothing is drawn and the pattern's pass (or its clear) is what's seen.
+  const ResourceHandle cache = graph_.addResource("texel cache");
+  const ResourceHandle rigLight = graph_.addResource("rig light");
+  auto world = [&](const char* name, std::function<void(VkCommandBuffer, const PassContext&)> record,
+                   std::function<bool()> when = {}, Syncs syncs = {}, bool beside = false) {
+    PassDesc p;
+    p.name = name;
+    p.module = "terrain";
+    p.stage = Stage::Offscreen;
+    p.record = std::move(record);
+    p.when = std::move(when);
+    p.syncs = std::move(syncs);
+    p.beside = beside;
+    graph_.addPass(std::move(p));
+  };
+  world("rt build", [this](VkCommandBuffer cmd, const PassContext&) {  // Tier A: the scene's builds, before anything reads it
+    terrain_.recordBegin(cmd);  // the world's frame begins here (its sets' copies, step timers)
+    if (gpu_ && gpu_->rayQuery) rt_.record(cmd);
+  });
+  world("sun map", [this](VkCommandBuffer cmd, const PassContext&) { terrain_.recordSunMap(cmd); });
+  world("art uploads", [this](VkCommandBuffer cmd, const PassContext&) { terrain_.recordArtUploads(cmd); });
+  world("world light", [this](VkCommandBuffer cmd, const PassContext&) { terrain_.recordLight(cmd); });
+  world("leaves and smoke", [this](VkCommandBuffer cmd, const PassContext&) { terrain_.recordLeavesSmoke(cmd); });
+  world("room", [this](VkCommandBuffer cmd, const PassContext&) { terrain_.recordRoomPass(cmd); });
+  world("cards", [this](VkCommandBuffer cmd, const PassContext&) { terrain_.recordCards(cmd); });
+  world("frame", [this](VkCommandBuffer cmd, const PassContext& ctx) { terrain_.recordFrame(cmd, ctx.extent); });
+  world("rig light", [this](VkCommandBuffer cmd, const PassContext&) { terrain_.recordRigLightPass(cmd); },
+        [this] { return terrain_.drawing(); }, {{rigLight, sync::computeWrite}});
+  const auto cached = [this] { return terrain_.texels().runs(); };
+  const auto field = [this] { return terrain_.texels().fieldRuns(); };
+  world("texel keys", [this](VkCommandBuffer cmd, const PassContext&) { terrain_.texels().recordKeys(cmd); }, cached);
+  world("texel insert", [this](VkCommandBuffer cmd, const PassContext&) { terrain_.texels().recordInsert(cmd); }, cached,
+        {{cache, sync::computeWrite}});
+  world("texel shade", [this](VkCommandBuffer cmd, const PassContext&) { terrain_.texels().recordShade(cmd); }, cached,
+        {{cache, sync::fragmentWrite}});
+  world("texel lists", [this](VkCommandBuffer cmd, const PassContext&) { terrain_.texels().recordLists(cmd); }, field,
+        {{cache, sync::computeWrite}});
+  // The rays: each its own words of a slot, beside each other (shared); the
+  // reflections and glass's trace read what they hit where it was last frame.
+  const Syncs rays{{cache, sync::computeIndirect}};
+  // The rig light's wait where it's read, though it splits the run: in the
+  // run's first barrier instead it was 0.2-1 ms slower (Tier B, 1440p).
+  const Syncs raysRig{{cache, sync::computeIndirect}, {rigLight, sync::computeRead}};
+  world("texel sun", [this](VkCommandBuffer cmd, const PassContext&) { terrain_.texels().recordSun(cmd); }, field, rays);
+  world("texel sky", [this](VkCommandBuffer cmd, const PassContext&) { terrain_.texels().recordSky(cmd); }, field, rays);
+  world("texel lamps", [this](VkCommandBuffer cmd, const PassContext&) { terrain_.texels().recordLamps(cmd); }, field, rays);
+  world("texel glass lamps", [this](VkCommandBuffer cmd, const PassContext&) { terrain_.texels().recordGlassLamps(cmd); }, field,
+        rays);
+  world("texel reflections", [this](VkCommandBuffer cmd, const PassContext&) { terrain_.texels().recordReflect(cmd); }, field,
+        raysRig);
+  world("texel glass", [this](VkCommandBuffer cmd, const PassContext&) { terrain_.texels().recordGlass(cmd); }, field, raysRig);
+  world("texel blend", [this](VkCommandBuffer cmd, const PassContext&) { terrain_.texels().recordBlend(cmd); }, field,
+        {{cache, sync::computeWrite}});
+  // GI beside the main pass: the graph puts the main pass's barriers in before it.
+  world("gi", [this](VkCommandBuffer cmd, const PassContext&) { terrain_.texels().recordGi(cmd); }, field,
+        {{cache, sync::computeRead}, {rigLight, sync::computeRead}}, true);
   PassDesc terrain;
   terrain.name = "terrain";
   terrain.module = "terrain";
   terrain.stage = Stage::Offscreen;
   terrain.uses = {{scene_, Access::ColourWrite}};
-  terrain.record = [this](VkCommandBuffer cmd, const PassContext& ctx) {
-    if (gpu_ && gpu_->rayQuery) rt_.record(cmd);  // Tier A: the scene's builds, before anything reads it
-    terrain_.record(cmd, ctx.extent);
-  };
+  terrain.syncs = {{cache, sync::drawRead}, {rigLight, sync::drawRead}};
+  terrain.record = [this](VkCommandBuffer cmd, const PassContext& ctx) { terrain_.recordDraw(cmd, ctx.extent); };
   graph_.addPass(std::move(terrain));
 
   // The field's debug view, over the terrain, only while it's on.
@@ -660,7 +715,7 @@ void Renderer::update(bool watchShaders) {
     if (const auto box = field_.box()) terrain_.setFieldBox(*box);  // never waits for an edit's thread
   }
   const FieldPass::Edits edits = field_.takeEdits();
-  terrain_.addFieldEdits(edits.whole, edits.boxes);
+  terrain_.texels().addFieldEdits(edits.whole, edits.boxes);
   if (watchShaders) shaders_.poll();
   if (shaders_.generation() != shaderGeneration_) {
     vkDeviceWaitIdle(gpu_->device);

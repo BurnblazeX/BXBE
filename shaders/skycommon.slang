@@ -1,6 +1,6 @@
 #pragma once
 
-// --- The sky's light (render/skylight.h SkyFrame, render/terrain_sky.cpp) ---
+// --- The sky's light (render/skylight.h SkyFrame, render/world_sky.cpp) ---
 //
 // The light slot's colour (the sun, or the moon at night), the ambient as the
 // sky's irradiance in L2 SH, and the aerial perspective: a homogeneous medium

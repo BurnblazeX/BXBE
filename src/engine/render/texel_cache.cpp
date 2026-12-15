@@ -1,7 +1,10 @@
-// --- The texel cache: the visible-texel table (Tier B; terrain.h, shaders/texelcache.slang) ---
+// --- The texel cache: the visible-texel table, and GI (Tier B; texel_cache.h, shaders/texelcache.slang) ---
+#include "engine/render/texel_cache.h"
+
 #include <algorithm>
 #include <bit>
 #include <cmath>
+#include <cstring>
 #include <format>
 
 #include "engine/gpu.h"
@@ -9,7 +12,14 @@
 #include "engine/log.h"
 #include "engine/pipecache.h"
 #include "engine/render/scale_spec.h"
-#include "engine/render/terrain.h"
+#include "engine/render/field_lights.h"
+#include "engine/render/mirror_light.h"
+#include "engine/render/sun_map.h"
+#include "engine/render/world_frame.h"
+#include "engine/render/world_leaves.h"
+#include "engine/render/world_mesh.h"
+#include "engine/render/world_models.h"
+#include "engine/render/world_sets.h"
 #include "engine/shaders.h"
 
 namespace bxbe {
@@ -86,7 +96,10 @@ VkRenderPass makeRenderPass(VkDevice dev, std::span<const VkAttachmentDescriptio
 
 // The key pass (keys, the art's far filtering, depth), the shade pass (no targets), the main pass
 // loading the key pass's depth; the insert kernel's layout.
-bool TerrainPass::createCachePass() {
+bool TexelCache::create(Gpu& gpu, WorldSets& sets, const Pieces& pieces, VkDescriptorSetLayout smokeLayout, VkFormat depthFormat) {
+  gpu_ = &gpu;
+  sets_ = &sets;
+  p_ = pieces;
   VkDevice dev = gpu_->device;
   VkAttachmentDescription a[3] = {};
   for (VkAttachmentDescription& d : a) {
@@ -102,7 +115,7 @@ bool TerrainPass::createCachePass() {
   a[1].format = kFarFormat;
   a[1].loadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;  // read only where a key was written
   a[1].finalLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
-  a[2].format = depthFormat_;
+  a[2].format = depthFormat;
   a[2].finalLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
   VkSubpassDependency deps[2] = {};
   deps[0].srcSubpass = VK_SUBPASS_EXTERNAL;  // last frame's insert read the keys, its read the far filtering, its passes the depth
@@ -148,7 +161,7 @@ bool TerrainPass::createCachePass() {
   m[0].loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
   m[0].storeOp = VK_ATTACHMENT_STORE_OP_STORE;
   m[0].initialLayout = m[0].finalLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
-  m[1].format = depthFormat_;
+  m[1].format = depthFormat;
   m[1].loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
   m[1].storeOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
   m[1].initialLayout = m[1].finalLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
@@ -177,8 +190,8 @@ bool TerrainPass::createCachePass() {
   pl.pPushConstantRanges = &push;
   if (vkCreatePipelineLayout(dev, &pl, nullptr, &insertLayout_) != VK_SUCCESS) return false;
   // The sun kernel: the table, the list, the field's tiles and bricks.
-  // And the sun map (terrain_sunmap.cpp): 21 the map, 22 its numbers; the
-  // sky's (19, terrain_sky.cpp) for the sky's share; the lamp kernel's
+  // And the sun map (sun_map.cpp): 21 the map, 22 its numbers; the
+  // sky's (19, world_sky.cpp) for the sky's share; the lamp kernel's
   // lights (24), cards (25) and the sheets' distances (26: writeLampSet);
   // GI's surface cache (27, gicommon.slang); the sheets (28: GI's rays that hit a card, writeLampSet);
   // the leaf quads (13: GI's leaf asks, writeLeaves); the sky's view (20: PBR's reflections that get out, texelgi.slang reflectMain);
@@ -214,12 +227,12 @@ bool TerrainPass::createCachePass() {
   if (vkCreateDescriptorSetLayout(dev, &dsl, nullptr, &sunSetLayout_) != VK_SUCCESS) return false;
   const VkPushConstantRange sunPush{VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(SunPush)};
   // Set 1 the smoke's (smokecommon.slang): the blend takes the clouds' shadow.
-  const VkDescriptorSetLayout sunLayouts[2] = {sunSetLayout_, smokeSetLayout_};
+  const VkDescriptorSetLayout sunLayouts[2] = {sunSetLayout_, smokeLayout};
   pl.setLayoutCount = 2;
   pl.pSetLayouts = sunLayouts;
   pl.pPushConstantRanges = &sunPush;
   if (vkCreatePipelineLayout(dev, &pl, nullptr, &sunLayout_) != VK_SUCCESS) return false;
-  constexpr uint32_t kAllCopies = 1 + kSetCopies;  // each set and its frames' copies
+  constexpr uint32_t kAllCopies = 1 + DescriptorCopies::kCopies;  // each set and its frames' copies
   const VkDescriptorPoolSize sizes[] = {{VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 9 * kAllCopies},
                                         {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 16 * kAllCopies},
                                         {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 2 * kAllCopies},
@@ -238,11 +251,11 @@ bool TerrainPass::createCachePass() {
     return false;
   }
   da.pSetLayouts = &sunSetLayout_;
-  return vkAllocateDescriptorSets(dev, &da, &sunSet_) == VK_SUCCESS && addSetCopies(insertPool_, insertSetLayout_, insertSet_, b, 4) &&
-         addSetCopies(insertPool_, sunSetLayout_, sunSet_, sb, sunBindings);
+  return vkAllocateDescriptorSets(dev, &da, &sets_->kernel) == VK_SUCCESS && sets_->copies.add(dev, insertPool_, insertSetLayout_, insertSet_, b, 4) &&
+         sets_->copies.add(dev, insertPool_, sunSetLayout_, sets_->kernel, sb, sunBindings);
 }
 
-bool TerrainPass::buildInsertPipeline(const ShaderLibrary& shaders, const PipelineCache& cache) {
+bool TexelCache::buildKernels(const ShaderLibrary& shaders, const PipelineCache& cache) {
   VkComputePipelineCreateInfo cp{VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO};
   cp.stage = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO};
   cp.stage.stage = VK_SHADER_STAGE_COMPUTE_BIT;
@@ -294,8 +307,8 @@ bool TerrainPass::buildInsertPipeline(const ShaderLibrary& shaders, const Pipeli
 
 // The key target, the table and the pixels' slots, for a picture this big
 // (a texel of each until the cache is on: bindings 16 and 17 are always written).
-bool TerrainPass::makeCacheTarget(VkExtent2D extent) {
-  freeCacheTarget();
+bool TexelCache::makeTarget(VkExtent2D extent) {
+  freeTarget();
   VkDevice dev = gpu_->device;
   VkImageCreateInfo ci{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
   ci.imageType = VK_IMAGE_TYPE_2D;
@@ -366,14 +379,11 @@ bool TerrainPass::makeCacheTarget(VkExtent2D extent) {
     log::error("texel cache: no memory for GI's {} slots", giSlots_);
     return false;
   }
-  // The mirror light's list and its mirror texels' cache (render/mirrors.h).
-  if (!buffer(VkDeviceSize{4 * 4} * (kMirrorHeader + kMaxMirrors * kMirrorRectFloat4s), VK_BUFFER_USAGE_TRANSFER_DST_BIT, &mirrorList_,
-              &mirrorListMemory_) ||
-      !buffer(VkDeviceSize{4} * kMirrorTexels * kMirrorWords, 0, &mirrorCache_, &mirrorCacheMemory_)) {
+  // The mirror light's list and its mirror texels' cache (render/mirror_light.h).
+  if (!p_.mirrors->createBuffers(*gpu_, sets_->draw, sets_->kernel)) {
     log::error("texel cache: no memory for the mirror light");
     return false;
   }
-  mirrorPacked_.clear(), mirrorKept_.clear();  // the new list goes up, and every mirror texel is worked out
   {
     VkBufferCreateInfo bi{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
     bi.size = 4 * kGiHeader + 4;  // GI's counters, then the insert's misses
@@ -397,9 +407,9 @@ bool TerrainPass::makeCacheTarget(VkExtent2D extent) {
       listInfo{list_, 0, VK_WHOLE_SIZE};
   const VkDescriptorImageInfo keyInfo{VK_NULL_HANDLE, keyImage_.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
   VkWriteDescriptorSet w[8] = {};
-  const std::pair<VkDescriptorSet, uint32_t> where[8] = {{drawSet_, 16}, {drawSet_, 17}, {drawSet_, 18},
+  const std::pair<VkDescriptorSet, uint32_t> where[8] = {{sets_->draw, 16}, {sets_->draw, 17}, {sets_->draw, 18},
                                                          {insertSet_, 0}, {insertSet_, 1}, {insertSet_, 2},
-                                                         {sunSet_, 0},    {sunSet_, 1}};
+                                                         {sets_->kernel, 0},    {sets_->kernel, 1}};
   const VkDescriptorBufferInfo* infos[8] = {&tableInfo, &slotInfo, &listInfo, nullptr, &tableInfo, &slotInfo, &tableInfo, &listInfo};
   for (int i = 0; i < 8; ++i) {
     w[i].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
@@ -422,7 +432,7 @@ bool TerrainPass::makeCacheTarget(VkExtent2D extent) {
   // The draws' 27: the far filtering, for the read.
   const VkDescriptorImageInfo farInfo{VK_NULL_HANDLE, farImage_.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
   VkWriteDescriptorSet fw{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
-  fw.dstSet = drawSet_, fw.dstBinding = 27, fw.descriptorCount = 1;
+  fw.dstSet = sets_->draw, fw.dstBinding = 27, fw.descriptorCount = 1;
   fw.descriptorType = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, fw.pImageInfo = &farInfo;
   vkUpdateDescriptorSets(dev, 1, &fw, 0, nullptr);
   // GI's cache: the kernels' 27, and the draws' 25 (read: a texel the cache has no slot for takes its bounce).
@@ -430,34 +440,18 @@ bool TerrainPass::makeCacheTarget(VkExtent2D extent) {
   VkWriteDescriptorSet gw[2] = {};
   for (int i = 0; i < 2; ++i) {
     gw[i].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
-    gw[i].dstSet = i == 0 ? sunSet_ : drawSet_;
+    gw[i].dstSet = i == 0 ? sets_->kernel : sets_->draw;
     gw[i].dstBinding = i == 0 ? 27 : 25;
     gw[i].descriptorCount = 1;
     gw[i].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
     gw[i].pBufferInfo = &giInfo;
   }
   vkUpdateDescriptorSets(dev, 2, gw, 0, nullptr);
-  // The mirror light's list and cache: the kernels' 37, 38, and the draws' (rig.slang lightMain).
-  const VkDescriptorBufferInfo mirrorInfos[2] = {{mirrorList_, 0, VK_WHOLE_SIZE}, {mirrorCache_, 0, VK_WHOLE_SIZE}};
-  VkWriteDescriptorSet mw[4] = {};
-  for (int i = 0; i < 4; ++i) {
-    mw[i].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
-    mw[i].dstSet = i < 2 ? sunSet_ : drawSet_;
-    mw[i].dstBinding = 37 + static_cast<uint32_t>(i % 2);
-    mw[i].descriptorCount = 1;
-    mw[i].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
-    mw[i].pBufferInfo = &mirrorInfos[i % 2];
-  }
-  vkUpdateDescriptorSets(dev, 4, mw, 0, nullptr);
-  writeField();  // the sun kernel's field
-  writeSunMap();  // and the sun map
-  writeLampSet();  // and the lamp kernel's lights and cards
-  writeReflectSet();  // and the reflections' art and model faces
   return makeKeyFramebuffer();
 }
 
 // The key pass's framebuffer: the keys and the scene's depth (made again when either is).
-bool TerrainPass::makeKeyFramebuffer() {
+bool TexelCache::makeKeyFramebuffer() {
   if (keyFramebuffer_) vkDestroyFramebuffer(gpu_->device, keyFramebuffer_, nullptr);
   if (shadeFramebuffer_) vkDestroyFramebuffer(gpu_->device, shadeFramebuffer_, nullptr);
   if (glassKeyFramebuffer_) vkDestroyFramebuffer(gpu_->device, glassKeyFramebuffer_, nullptr);
@@ -489,7 +483,7 @@ bool TerrainPass::makeKeyFramebuffer() {
   return vkCreateFramebuffer(gpu_->device, &fb, nullptr, &shadeFramebuffer_) == VK_SUCCESS;
 }
 
-void TerrainPass::freeCacheTarget() {
+void TexelCache::freeTarget() {
   if (!gpu_) return;
   VkDevice dev = gpu_->device;
   for (VkFramebuffer* f : {&keyFramebuffer_, &shadeFramebuffer_, &glassKeyFramebuffer_}) {
@@ -498,13 +492,13 @@ void TerrainPass::freeCacheTarget() {
   }
   if (glassKeyImage_.view) vkDestroyImageView(dev, glassKeyImage_.view, nullptr);
   if (glassKeyImage_.image) vmaDestroyImage(gpu_->allocator, glassKeyImage_.image, glassKeyImage_.memory);
-  glassKeyImage_ = CacheImage{};
+  glassKeyImage_ = GpuImage{};
   if (keyImage_.view) vkDestroyImageView(dev, keyImage_.view, nullptr);
   if (keyImage_.image) vmaDestroyImage(gpu_->allocator, keyImage_.image, keyImage_.memory);
-  keyImage_ = CacheImage{};
+  keyImage_ = GpuImage{};
   if (farImage_.view) vkDestroyImageView(dev, farImage_.view, nullptr);
   if (farImage_.image) vmaDestroyImage(gpu_->allocator, farImage_.image, farImage_.memory);
-  farImage_ = CacheImage{};
+  farImage_ = GpuImage{};
   if (table_) vmaDestroyBuffer(gpu_->allocator, table_, tableMemory_);
   if (pixelSlots_) vmaDestroyBuffer(gpu_->allocator, pixelSlots_, pixelSlotMemory_);
   if (list_) vmaDestroyBuffer(gpu_->allocator, list_, listMemory_);
@@ -512,10 +506,7 @@ void TerrainPass::freeCacheTarget() {
   if (gi_) vmaDestroyBuffer(gpu_->allocator, gi_, giMemory_);
   if (giRead_) vmaDestroyBuffer(gpu_->allocator, giRead_, giReadMemory_);
   gi_ = giRead_ = VK_NULL_HANDLE, giMemory_ = giReadMemory_ = VK_NULL_HANDLE;
-  if (mirrorList_) vmaDestroyBuffer(gpu_->allocator, mirrorList_, mirrorListMemory_);
-  if (mirrorCache_) vmaDestroyBuffer(gpu_->allocator, mirrorCache_, mirrorCacheMemory_);
-  mirrorList_ = mirrorCache_ = VK_NULL_HANDLE, mirrorListMemory_ = mirrorCacheMemory_ = VK_NULL_HANDLE;
-  mirrorCount_ = mirrorTexels_ = 0;
+  p_.mirrors->destroyBuffers();
   giReadMapped_ = nullptr;
   giSlots_ = 0;
   table_ = pixelSlots_ = VK_NULL_HANDLE;
@@ -523,8 +514,9 @@ void TerrainPass::freeCacheTarget() {
   cacheExtent_ = {};
 }
 
-void TerrainPass::destroyCache() {
-  freeCacheTarget();
+void TexelCache::destroy() {
+  if (!gpu_) return;
+  freeTarget();
   VkDevice dev = gpu_->device;
   if (stepQueries_) vkDestroyQueryPool(dev, stepQueries_, nullptr);
   stepQueries_ = VK_NULL_HANDLE;
@@ -542,89 +534,147 @@ void TerrainPass::destroyCache() {
   }
   if (sunLayout_) vkDestroyPipelineLayout(dev, sunLayout_, nullptr);
   if (sunSetLayout_) vkDestroyDescriptorSetLayout(dev, sunSetLayout_, nullptr);
-  sunLayout_ = VK_NULL_HANDLE, sunSetLayout_ = VK_NULL_HANDLE, sunSet_ = VK_NULL_HANDLE;
+  sunLayout_ = VK_NULL_HANDLE, sunSetLayout_ = VK_NULL_HANDLE, sets_->kernel = VK_NULL_HANDLE;
   if (insertLayout_) vkDestroyPipelineLayout(dev, insertLayout_, nullptr);
   if (insertSetLayout_) vkDestroyDescriptorSetLayout(dev, insertSetLayout_, nullptr);
   if (insertPool_) vkDestroyDescriptorPool(dev, insertPool_, nullptr);
   insertPipeline_ = VK_NULL_HANDLE, insertLayout_ = VK_NULL_HANDLE;
   insertSetLayout_ = VK_NULL_HANDLE, insertPool_ = VK_NULL_HANDLE, insertSet_ = VK_NULL_HANDLE;
-  cacheWanted_ = builtCache_ = false;
-}
-
-void TerrainPass::setTexelCache(bool on) {
-  if (on == cacheWanted_) return;
-  vkDeviceWaitIdle(gpu_->device);
-  cacheWanted_ = on;
-  if (on && !builtCache_ && shaders_ && cache_) buildPipeline(*shaders_, *cache_);
+  for (VkPipeline* p : {&keyPipeline, &keyCutPipeline, &keyModelPipeline, &shadePipeline, &shadeCutPipeline, &shadeModelPipeline,
+                        &readPipeline, &glassKeyPipeline, &glassShadePipeline}) {
+    if (*p) vkDestroyPipeline(dev, *p, nullptr);
+    *p = VK_NULL_HANDLE;
+  }
+  wanted_ = built_ = false;
+  cached_ = false;
+  gpu_ = nullptr;
 }
 
 // The table sized for this picture (a texel's worth while off).
-void TerrainPass::updateCacheTarget() {
-  const VkExtent2D want = cacheWanted_ && sceneExtent_.width ? sceneExtent_ : VkExtent2D{1, 1};
-  if (want.width != cacheExtent_.width || want.height != cacheExtent_.height) {
-    vkDeviceWaitIdle(gpu_->device);
-    if (!makeCacheTarget(want)) {
-      freeCacheTarget();
-      cacheExtent_ = want;  // don't retry the same unsupported size every frame
+bool TexelCache::fit(VkExtent2D scene, VkImageView depth) {
+  const bool newDepth = depth != depthView_;
+  sceneExtent_ = scene, depthView_ = depth;
+  const VkExtent2D want = wanted_ && scene.width ? scene : VkExtent2D{1, 1};
+  if (want.width == cacheExtent_.width && want.height == cacheExtent_.height) {
+    if (newDepth && table_) makeKeyFramebuffer();
+    return false;
+  }
+  vkDeviceWaitIdle(gpu_->device);
+  if (!makeTarget(want)) {
+    freeTarget();
+    cacheExtent_ = want;  // don't retry the same unsupported size every frame
+  }
+  return true;
+}
+
+// The scene's depth is going (a resize): the framebuffers on it first.
+void TexelCache::dropDepth() {
+  if (!gpu_) return;
+  for (VkFramebuffer* f : {&keyFramebuffer_, &shadeFramebuffer_, &glassKeyFramebuffer_}) {
+    if (*f) vkDestroyFramebuffer(gpu_->device, *f, nullptr);
+    *f = VK_NULL_HANDLE;
+  }
+  depthView_ = VK_NULL_HANDLE;
+}
+
+void TexelCache::beginFrame(VkCommandBuffer cmd) {
+  cached_ = cf_.field = false;  // till begin and the shade pass say
+  if (wanted_) beginSteps(cmd);
+}
+
+// Whether it runs this frame: on, and built for this picture; and whether the glass's texels are claimed.
+void TexelCache::begin(const Frame& in) {
+  in_ = in;
+  cached_ = in.drawing && wanted_ && built_ && keyPipeline && shadePipeline && shadeCutPipeline && insertPipeline_ && readPipeline &&
+            keyFramebuffer_ && shadeFramebuffer_ && table_ && pixelSlots_ && cacheExtent_.width == in.extent.width &&
+            cacheExtent_.height == in.extent.height;
+  // The glass's, while the picture fits the claims' 2^23 (a glass pixel claims by its own index,
+  // texeltable.slang insertBlock: offsetting it by 2 x slots lost the glass past ~2 M pixels).
+  glassClaimed_ = cached_ && (in.skip & 32768u) == 0 && p_.mesh->blendCount() && p_.mesh->blendVertices() && glassKeyPipeline &&
+                  glassShadePipeline && glassKeyFramebuffer_ && uint64_t{in.extent.width} * in.extent.height < (uint64_t{1} << 23);
+  glassTraced_ = false;  // recordGlass sets it
+}
+
+// The draws' misc.y: the picture's width, and over it (from bit 13) the frame's tag the insert
+// claims slots with (texeltable.slang texelClaim; recordInsert counts the frame on, hence the + 1).
+// Bit 22: this frame's glass texels are claimed, their sun and lights worked out once (terrain.slang fsShadeGlass).
+// Bit 23: the table has a slot a pixel (terrain.slang kKeyPixels: blocks only past a texel a pixel).
+float TexelCache::widthWord() const {
+  const VkExtent2D& e = in_.extent;
+  return static_cast<float>(e.width + (((cacheFrame_ + 1) & kClaimTagMask) << 13) + (glassClaimed_ ? 1u << 22 : 0u) +
+                            (uint64_t{slots_} >= uint64_t{e.width} * e.height ? 1u << 23 : 0u));
+}
+
+// The texel cache's steps, each a pass of the frame graph (renderer.cpp): the
+// graph puts in the barriers between them (each names the cache's buffers
+// and how it uses them); a step's own barriers, inside it, stay here.
+
+void TexelCache::drawFaces(VkCommandBuffer cmd, VkPipeline terrain, VkPipeline cut, VkPipeline model) {
+  constexpr VkShaderStageFlags kStages = VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT;
+  const VkDeviceSize zero = 0;
+  const VkExtent2D extent = in_.extent;
+  const VkDescriptorSet sets[2] = {sets_->bound(sets_->draw), sets_->bound(sets_->smoke)};
+  const VkViewport viewport{0, 0, static_cast<float>(extent.width), static_cast<float>(extent.height), 0, 1};
+  const VkRect2D scissor{{0, 0}, extent};
+  const WorldPush* push = in_.push;
+  vkCmdSetViewport(cmd, 0, 1, &viewport);
+  vkCmdSetScissor(cmd, 0, 1, &scissor);
+  vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, sets_->drawLayout, 0, 2, sets, 0, nullptr);
+  const VkBuffer bound0 = p_.mesh->anyVertices();
+  vkCmdBindVertexBuffers(cmd, 0, 1, &bound0, &zero);
+  if (p_.mesh->indexCount()) {
+    vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, terrain);
+    vkCmdPushConstants(cmd, sets_->drawLayout, kStages, 0, sizeof(WorldPush), push);
+    for (const auto& [key, g] : p_.mesh->groups()) {
+      if (!g.opaqueCount) continue;
+      vkCmdBindVertexBuffers(cmd, 0, 1, &g.vertices, &zero);
+      vkCmdBindIndexBuffer(cmd, g.indices, 0, VK_INDEX_TYPE_UINT32);
+      vkCmdDrawIndexed(cmd, g.opaqueCount, 1, 0, 0, 0);
     }
+    vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, cut);
+    vkCmdPushConstants(cmd, sets_->drawLayout, kStages, 0, sizeof(WorldPush), push);
+    for (const auto& [key, g] : p_.mesh->groups()) {
+      if (g.indexCount <= g.opaqueCount) continue;
+      vkCmdBindVertexBuffers(cmd, 0, 1, &g.vertices, &zero);
+      vkCmdBindIndexBuffer(cmd, g.indices, 0, VK_INDEX_TYPE_UINT32);
+      vkCmdDrawIndexed(cmd, g.indexCount - g.opaqueCount, 1, g.opaqueCount, 0, 0);
+    }
+    vkCmdBindVertexBuffers(cmd, 0, 1, &bound0, &zero);
+  }
+  if (p_.models->solidCount()) {
+    vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, model);
+    vkCmdPushConstants(cmd, sets_->drawLayout, kStages, 0, sizeof(WorldPush), push);
+    vkCmdDraw(cmd, 6 * p_.models->solidCount(), 1, 0, 0);
   }
 }
 
-// Before the main pass: the keys, the table, the texels shaded. pushed: the
-// draws' push constants (pushStages), already filled in.
-void TerrainPass::recordCache(VkCommandBuffer cmd, VkExtent2D extent, const void* push, uint32_t pushSize,
-                              VkShaderStageFlags pushStages) {
+// The translucent faces (farthest first): the glass's key and shade passes.
+void TexelCache::drawGlass(VkCommandBuffer cmd, VkPipeline pipeline) {
+  constexpr VkShaderStageFlags kStages = VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT;
   const VkDeviceSize zero = 0;
-  const VkDescriptorSet sets[2] = {bound(drawSet_), bound(smokeSet_)};
+  const VkExtent2D extent = in_.extent;
+  const VkDescriptorSet sets[2] = {sets_->bound(sets_->draw), sets_->bound(sets_->smoke)};
   const VkViewport viewport{0, 0, static_cast<float>(extent.width), static_cast<float>(extent.height), 0, 1};
   const VkRect2D scissor{{0, 0}, extent};
-  auto drawFaces = [&](VkPipeline terrain, VkPipeline cut, VkPipeline model) {
-    vkCmdSetViewport(cmd, 0, 1, &viewport);
-    vkCmdSetScissor(cmd, 0, 1, &scissor);
-    vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, layout_, 0, 2, sets, 0, nullptr);
-    const VkBuffer bound0 = anyVertices();
-    vkCmdBindVertexBuffers(cmd, 0, 1, &bound0, &zero);
-    if (indexCount_) {
-      vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, terrain);
-      vkCmdPushConstants(cmd, layout_, pushStages, 0, pushSize, push);
-      for (const auto& [key, g] : meshGroups_) {
-        if (!g.opaqueCount) continue;
-        vkCmdBindVertexBuffers(cmd, 0, 1, &g.vertices, &zero);
-        vkCmdBindIndexBuffer(cmd, g.indices, 0, VK_INDEX_TYPE_UINT32);
-        vkCmdDrawIndexed(cmd, g.opaqueCount, 1, 0, 0, 0);
-      }
-      vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, cut);
-      vkCmdPushConstants(cmd, layout_, pushStages, 0, pushSize, push);
-      for (const auto& [key, g] : meshGroups_) {
-        if (g.indexCount <= g.opaqueCount) continue;
-        vkCmdBindVertexBuffers(cmd, 0, 1, &g.vertices, &zero);
-        vkCmdBindIndexBuffer(cmd, g.indices, 0, VK_INDEX_TYPE_UINT32);
-        vkCmdDrawIndexed(cmd, g.indexCount - g.opaqueCount, 1, g.opaqueCount, 0, 0);
-      }
-      vkCmdBindVertexBuffers(cmd, 0, 1, &bound0, &zero);
-    }
-    if (modelSolidCount_) {
-      vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, model);
-      vkCmdPushConstants(cmd, layout_, pushStages, 0, pushSize, push);
-      vkCmdDraw(cmd, 6 * modelSolidCount_, 1, 0, 0);
-    }
-  };
-  // The translucent faces (farthest first): the glass's key and shade passes.
-  auto drawGlass = [&](VkPipeline pipeline) {
-    vkCmdSetViewport(cmd, 0, 1, &viewport);
-    vkCmdSetScissor(cmd, 0, 1, &scissor);
-    vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, layout_, 0, 2, sets, 0, nullptr);
-    vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline);
-    vkCmdPushConstants(cmd, layout_, pushStages, 0, pushSize, push);
-    vkCmdBindVertexBuffers(cmd, 0, 1, &blendVertices_, &zero);
-    vkCmdBindIndexBuffer(cmd, blendBuffer_, 0, VK_INDEX_TYPE_UINT32);
-    vkCmdDrawIndexed(cmd, blendCount_, 1, 0, 0, 0);
-    const VkBuffer bound0 = anyVertices();
-    vkCmdBindVertexBuffers(cmd, 0, 1, &bound0, &zero);
-  };
+  vkCmdSetViewport(cmd, 0, 1, &viewport);
+  vkCmdSetScissor(cmd, 0, 1, &scissor);
+  vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, sets_->drawLayout, 0, 2, sets, 0, nullptr);
+  vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline);
+  vkCmdPushConstants(cmd, sets_->drawLayout, kStages, 0, sizeof(WorldPush), in_.push);
+  const VkBuffer blendVertices = p_.mesh->blendVertices();
+  vkCmdBindVertexBuffers(cmd, 0, 1, &blendVertices, &zero);
+  vkCmdBindIndexBuffer(cmd, p_.mesh->blendIndices(), 0, VK_INDEX_TYPE_UINT32);
+  vkCmdDrawIndexed(cmd, p_.mesh->blendCount(), 1, 0, 0, 0);
+  const VkBuffer bound0 = p_.mesh->anyVertices();
+  vkCmdBindVertexBuffers(cmd, 0, 1, &bound0, &zero);
+}
+
+// 1. The keys and depth.
+void TexelCache::recordKeys(VkCommandBuffer cmd) {
+  if (!cached_) return;
+  const VkExtent2D extent = in_.extent;
   // Timestamps a step (texelcache prints the last ones read; beginSteps): profiling.
   vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, stepQueries_, stepBase_ + 0);
-  // 1. The keys and depth.
   VkClearValue clears[3]{};
   clears[2].depthStencil = {0.0f, 0};  // reversed Z
   VkRenderPassBeginInfo rb{VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO};
@@ -633,30 +683,32 @@ void TerrainPass::recordCache(VkCommandBuffer cmd, VkExtent2D extent, const void
   rb.renderArea = {{0, 0}, extent};
   rb.clearValueCount = 3;
   rb.pClearValues = clears;
-  {
-    GPU_ZONE("texel: keys");
-    vkCmdBeginRenderPass(cmd, &rb, VK_SUBPASS_CONTENTS_INLINE);
-    if ((skip_ & 512u) == 0) drawFaces(keyPipeline_, keyCutPipeline_, keyModelPipeline_);  // terrain_skip 512: no keys
+  vkCmdBeginRenderPass(cmd, &rb, VK_SUBPASS_CONTENTS_INLINE);
+  if ((in_.skip & 512u) == 0) drawFaces(cmd, keyPipeline, keyCutPipeline, keyModelPipeline);  // terrain_skip 512: no keys
+  vkCmdEndRenderPass(cmd);
+  // ... and the nearest glass's.
+  if (glassClaimed_) {
+    VkClearValue glassClear[2]{};
+    VkRenderPassBeginInfo gb = rb;
+    gb.renderPass = glassKeyRenderPass_;
+    gb.framebuffer = glassKeyFramebuffer_;
+    gb.clearValueCount = 2;
+    gb.pClearValues = glassClear;
+    vkCmdBeginRenderPass(cmd, &gb, VK_SUBPASS_CONTENTS_INLINE);
+    drawGlass(cmd, glassKeyPipeline);
     vkCmdEndRenderPass(cmd);
-    // ... and the nearest glass's.
-    if (glassClaimed_) {
-      VkClearValue glassClear[2]{};
-      VkRenderPassBeginInfo gb = rb;
-      gb.renderPass = glassKeyRenderPass_;
-      gb.framebuffer = glassKeyFramebuffer_;
-      gb.clearValueCount = 2;
-      gb.pClearValues = glassClear;
-      vkCmdBeginRenderPass(cmd, &gb, VK_SUBPASS_CONTENTS_INLINE);
-      drawGlass(glassKeyPipeline_);
-      vkCmdEndRenderPass(cmd);
-    }
   }
   vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, stepQueries_, stepBase_ + 1);
-  // 2. The table's claims emptied (after last frame's read), and slots long
-  // unseen; the pixels put in it. The sun's rays restart when it jumps.
-  const Vec3 &s = frame_.sunDir, &l = lastSun_;
+}
+
+// 2. The table's claims emptied (after last frame's read), and slots long
+// unseen; the pixels put in it. The sun's rays restart when it jumps.
+void TexelCache::recordInsert(VkCommandBuffer cmd) {
+  if (!cached_) return;
+  const VkExtent2D extent = in_.extent;
+  const Vec3 &s = p_.frame->sunDir, &l = lastSun_;
   const bool sunJumped = sunSeen_ && s.x * l.x + s.y * l.y + s.z * l.z < kSunJumpCos;
-  lastSun_ = frame_.sunDir;
+  lastSun_ = p_.frame->sunDir;
   sunSeen_ = true;
   ++cacheFrame_;
   VkMemoryBarrier mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
@@ -675,41 +727,41 @@ void TerrainPass::recordCache(VkCommandBuffer cmd, VkExtent2D extent, const void
     vkCmdCopyBuffer(cmd, gi_, giRead_, 1, &copy);
     const VkBufferCopy misses{missAt() * 4, 4 * kGiHeader, 4};  // the insert's misses, last frame's
     vkCmdCopyBuffer(cmd, pixelSlots_, giRead_, 1, &misses);
-    VkBufferMemoryBarrier rb{VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER};
-    rb.srcAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
-    rb.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
-    rb.srcQueueFamilyIndex = rb.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-    rb.buffer = pixelSlots_;
-    rb.offset = missAt() * 4;
-    rb.size = 4;
-    vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 1, &rb, 0, nullptr);
   }
+  // The copies (and a fresh table's zeros) in before the fills over them.
+  mb.srcAccessMask = VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
+  mb.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+  vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 1, &mb, 0, nullptr, 0, nullptr);
   vkCmdFillBuffer(cmd, pixelSlots_, missAt() * 4, 4, 0u);
   tableFresh_ = false;
   vkCmdFillBuffer(cmd, gi_, 0, 4 * kGiHeader, 0u);  // GI's update list and counters
+  vkCmdFillBuffer(cmd, list_, 0, 16, 0u);
+  // The zeros in before the words written over them (transfers may run in any order).
+  mb.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+  mb.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+  vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 1, &mb, 0, nullptr, 0, nullptr);
   {
     // The bounce's gain the draws give it (gicommon.slang giGain, header
     // word 12): gi_strength while GI runs this frame (as below), else 0.
-    const bool giNow = fieldSun_ && frame_.gi && argsPipeline_ && texelPickPipeline_ && workArgsPipeline_ &&
+    const bool giNow = in_.fieldSun && p_.frame->gi && argsPipeline_ && texelPickPipeline_ && workArgsPipeline_ &&
                        texelSunPipeline_ && texelBlendPipeline_ && texelSkyPipeline_ && giPickPipeline_ &&
                        giArgsPipeline_ && giPipeline_;
-    const float gain = giNow ? static_cast<float>(frame_.giStrength) : 0.0f;
+    const float gain = giNow ? static_cast<float>(p_.frame->giStrength) : 0.0f;
     vkCmdFillBuffer(cmd, gi_, 48, 4, std::bit_cast<uint32_t>(gain));
     // GI's levels (gicommon.slang giLevelAt): where level 1 starts, metres from the camera (word
     // 7): where a Grid cell shows gi_level_px pixels high (the projection's y row over its w row:
     // a cell of g metres d off is g x py / (pw d) x height / 2 pixels); 0, no levels, without a
     // perspective or with gi_level_px 0. The camera at 13-15.
-    const auto& m = frame_.viewProjection.m;
+    const auto& m = p_.frame->viewProjection.m;
     const double py = std::hypot(m[1][0], m[1][1], m[1][2]), pw = std::hypot(m[3][0], m[3][1], m[3][2]);
-    const double d1 = frame_.giLevelPx > 0 && pw > 0.5 && py > 0
-                          ? kGridMetres * py * cacheExtent_.height / (2 * frame_.giLevelPx * pw)
+    const double d1 = p_.frame->giLevelPx > 0 && pw > 0.5 && py > 0
+                          ? kGridMetres * py * cacheExtent_.height / (2 * p_.frame->giLevelPx * pw)
                           : 0.0;
     vkCmdFillBuffer(cmd, gi_, 28, 4, std::bit_cast<uint32_t>(static_cast<float>(d1)));
-    const float eye[3] = {static_cast<float>(frame_.eye.x), static_cast<float>(frame_.eye.y), static_cast<float>(frame_.eye.z)};
+    const float eye[3] = {static_cast<float>(p_.frame->eye.x), static_cast<float>(p_.frame->eye.y), static_cast<float>(p_.frame->eye.z)};
     for (int i = 0; i < 3; ++i) vkCmdFillBuffer(cmd, gi_, 52 + 4 * i, 4, std::bit_cast<uint32_t>(eye[i]));
   }
-  vkCmdFillBuffer(cmd, list_, 0, 16, 0u);
-  vkCmdFillBuffer(cmd, list_, 4, 4, static_cast<uint32_t>(std::clamp(frame_.relightFrames, 1, 8)));  // texelcache.slang texelFresh
+  vkCmdFillBuffer(cmd, list_, 4, 4, static_cast<uint32_t>(std::clamp(p_.frame->relightFrames, 1, 8)));  // texelcache.slang texelFresh
   vkCmdFillBuffer(cmd, list_, VkDeviceSize{workAt()} * 4, 16, 0u);              // the sun's work list
   vkCmdFillBuffer(cmd, list_, (VkDeviceSize{workAt()} + 8 + slots_) * 4, 16, 0u);  // the sky's
   vkCmdFillBuffer(cmd, list_, VkDeviceSize{glassAt()} * 4, 16, 0u);                // the glass's
@@ -722,8 +774,8 @@ void TerrainPass::recordCache(VkCommandBuffer cmd, VkExtent2D extent, const void
   // A slot out of view is kept kKeepFrames (a turn back, a roof put back, finds it lit), but
   // not past a change to the world: what it kept may have changed there, and only the texels
   // in view hear of it (the sun's edit boxes, the sky's cut).
-  const std::array<uint64_t, 3> worldNow{fieldChanges_, world_ ? world_->blocks().revision() : 0,
-                                         models_ ? models_->revision : 0};
+  const std::array<uint64_t, 3> worldNow{in_.fieldChanges, in_.blocks,
+                                         p_.models->revision()};
   // The insert's misses a frame or two back (giRead_ after GI's counters): the table too full.
   lastMisses_ = giReadMapped_ ? giReadMapped_[kGiHeader] : 0u;
   const bool pressed = lastMisses_ > 0;
@@ -738,7 +790,7 @@ void TerrainPass::recordCache(VkCommandBuffer cmd, VkExtent2D extent, const void
                       {8 * slots_, 24 * slots_}, fullEvict ? 1u : 0u,
                       fullEvict ? 0u : (cacheFrame_ % kEvictSlices) * sliceSlots, glassClaimed_ ? 1u : 0u,
                       static_cast<uint32_t>(missAt())};
-  const VkDescriptorSet insertSet = bound(insertSet_);
+  const VkDescriptorSet insertSet = sets_->bound(insertSet_);
   vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, insertLayout_, 0, 1, &insertSet, 0, nullptr);
   vkCmdPushConstants(cmd, insertLayout_, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof ip, &ip);
   vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, evictPipeline_);
@@ -751,223 +803,243 @@ void TerrainPass::recordCache(VkCommandBuffer cmd, VkExtent2D extent, const void
   vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &mb, 0, nullptr,
                        0, nullptr);
   vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, insertPipeline_);
-  if ((skip_ & 1024u) == 0) {
+  if ((in_.skip & 1024u) == 0) {
     GPU_ZONE("texel: insert");
     vkCmdDispatch(cmd, (extent.width + 15) / 16, (extent.height + 15) / 16, 1);
   }  // a thread a 2 x 2 block; terrain_skip 1024: none
-  mb.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
-  mb.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
-  vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, 0, 1, &mb, 0,
-                       nullptr, 0, nullptr);
   vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, stepQueries_, stepBase_ + 2);
-  // 3. Each texel shaded by the pixel that claimed it.
+}
+
+// 3. Each texel shaded by the pixel that claimed it; then, for the field's
+// steps, what they share worked out (their push constants, which run).
+void TexelCache::recordShade(VkCommandBuffer cmd) {
+  if (!cached_) return;
+  const VkExtent2D extent = in_.extent;
+  VkRenderPassBeginInfo rb{VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO};
   rb.renderPass = shadeRenderPass_;
   rb.framebuffer = shadeFramebuffer_;
-  rb.clearValueCount = 0;
-  rb.pClearValues = nullptr;
-  {
-    GPU_ZONE("texel: shade");
-    vkCmdBeginRenderPass(cmd, &rb, VK_SUBPASS_CONTENTS_INLINE);
-    if ((skip_ & 2048u) == 0) drawFaces(shadePipeline_, shadeCutPipeline_, shadeModelPipeline_);  // terrain_skip 2048: no shading
-    if (glassClaimed_) drawGlass(glassShadePipeline_);  // the glass's claiming pixels: its sun and lights
-    vkCmdEndRenderPass(cmd);
-  }
+  rb.renderArea = {{0, 0}, extent};
+  vkCmdBeginRenderPass(cmd, &rb, VK_SUBPASS_CONTENTS_INLINE);
+  if ((in_.skip & 2048u) == 0) drawFaces(cmd, shadePipeline, shadeCutPipeline, shadeModelPipeline);  // terrain_skip 2048: no shading
+  if (glassClaimed_) drawGlass(cmd, glassShadePipeline);  // the glass's claiming pixels: its sun and lights
+  vkCmdEndRenderPass(cmd);
   vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, stepQueries_, stepBase_ + 3);
-  // 4. The field's sun, a thread a listed texel (Tier B's field sun only).
-  VkPipelineStageFlags readers = VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT;
-  if (fieldSun_ && argsPipeline_ && texelPickPipeline_ && workArgsPipeline_ && texelSunPipeline_ && texelBlendPipeline_ &&
-      texelSkyPipeline_) {
-    mb.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
-    mb.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
-    vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &mb, 0,
-                         nullptr, 0, nullptr);
-    SunPush sp{};
-    sp.sun[0] = static_cast<float>(frame_.sunDir.x);
-    sp.sun[1] = static_cast<float>(frame_.sunDir.y);
-    sp.sun[2] = static_cast<float>(frame_.sunDir.z);
-    sp.sun[3] = static_cast<float>(frame_.skyFloor);
-    sp.data = 4 * slots_;
-    // The sun store's epoch: on when what the stored sun depends on changed
-    // (texelsun.slang sunMain): the field, the sun map, the sun's way.
-    // An edit's tiles also go to the pass, so the texels whose way to the
-    // sun goes by them are marched again at once (the rest in their slice).
-    const Vec3& es = epochSun_;
-    if (fieldWhole_ || !fieldBoxes_.empty() || sunMapCentre_ != epochMapCentre_ || sunMapSide_ != epochMapSide_ ||
-        s.x * es.x + s.y * es.y + s.z * es.z < kSunStoreCos) {
-      sunEpoch_ = (sunEpoch_ + 1) & 0x7FFFu;
-      if (fieldWhole_) fieldEpoch_ = sunEpoch_;
-      epochMapCentre_ = sunMapCentre_, epochMapSide_ = sunMapSide_, epochSun_ = s;
-    }
-    if (fieldBoxes_.size() > kSunEditBoxes) {
-      std::array<int, 6> all = fieldBoxes_[0];
-      for (const auto& b : fieldBoxes_) {
-        for (int a = 0; a < 3; ++a) all[a] = std::min(all[a], b[a]), all[3 + a] = std::max(all[3 + a], b[3 + a]);
-      }
-      fieldBoxes_ = {all};
-    }
-    const auto pack = [](int x, int y, int z) {
-      return static_cast<uint32_t>(std::clamp(x + 1024, 0, 2047)) | (static_cast<uint32_t>(std::clamp(y + 512, 0, 1023)) << 11) |
-             (static_cast<uint32_t>(std::clamp(z + 1024, 0, 2047)) << 21);
-    };
-    sp.boxCount = static_cast<uint32_t>(fieldBoxes_.size());
-    sp.workAt = workAt();
-    for (size_t i = 0; i < fieldBoxes_.size(); ++i) {
-      const auto& b = fieldBoxes_[i];
-      sp.boxes[i][0] = pack(b[0], b[1], b[2]);
-      sp.boxes[i][1] = pack(b[3], b[4], b[5]);
-    }
-    fieldWhole_ = false;
-    fieldBoxes_.clear();
-    sp.frame = cacheFrame_;
-    sp.mask = slots_ - 1;
-    sp.epoch = sunEpoch_;
-    sp.fieldEpoch = fieldEpoch_;
-    sp.skyAt = 12 * slots_;
-    sp.tintAt = 16 * slots_;
-    sp.lampAt = 17 * slots_;
-    sp.slices = static_cast<uint32_t>(sunSlices_) | (static_cast<uint32_t>(skySlices_) << 8);
-    const bool gi = frame_.gi && giPickPipeline_ && giArgsPipeline_ && giPipeline_ && gi_;
-    sp.sunLight = static_cast<float>(frame_.sun);
-    sp.giMask = giSlots_ - 1;
-    sp.giFlags = gi ? 1u | (frame_.giView == 1 ? 2u : frame_.giView == 2 ? 4u : 0u) |
-                          (static_cast<uint32_t>(std::clamp(frame_.giSlices, 1, 255)) << 8) | (cascadesNow() ? 8u : 0u)
-                    : 0u;
-    sp.giStrength = static_cast<float>(frame_.giStrength);
-    sp.giFloor = static_cast<float>(frame_.giFloor);
-    sp.giPad = glassAt();
-    const bool pbr = frame_.pbr && (skip_ & 8192u) == 0;  // terrain_skip 8192: PBR's maps and highlights
-    sp.flags = (frame_.skyOcclusion ? 1u : 0u) | (fieldChanges_ != skyChanges_ ? 2u : 0u) |
-               (frame_.skyView == 1 ? 4u : frame_.skyView == 2 ? 8u : frame_.skyView == 3 ? 16u : 0u) |
-               (pbr ? 32u | (static_cast<uint32_t>(frame_.pbrView <= 3 ? std::max(frame_.pbrView, 0) : 0) << 6) : 0u) |
-               (pbr && frame_.pbrView == 4 ? 256u : 0u) |  // pbr_view mirror (mirrorcommon.slang kMirrorViewFlag)
-               (glassLayers_ > 1 ? 512u : 0u) | (glassDispersion_ ? 1024u : 0u) |  // texelgi.slang glassMain
-               (static_cast<uint32_t>(std::clamp(frame_.glassView, 0, 5)) << 11) |  // glass_view
-               (reflectLobe_ && texelReflectResolvePipeline_ ? 16384u : 0u);         // reflect_rough
-    skyChanges_ = fieldChanges_;
-    const VkDescriptorSet sunSets[2] = {bound(sunSet_), bound(smokeSet_)};
-    vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, sunLayout_, 0, 2, sunSets, 0, nullptr);
-    vkCmdPushConstants(cmd, sunLayout_, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof sp, &sp);
-    // The mirror texels' own terms (texelgi.slang mirrorCacheMain), before the lamp pass gathers them;
-    // the barriers after the lists order them.
-    const bool mirrors = pbr && mirrorTexels_ > 0 && texelMirrorPipeline_;
-    if (mirrors) {
-      GPU_ZONE("texel: mirrors");
-      vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, texelMirrorPipeline_);
-      vkCmdDispatch(cmd, (mirrorTexels_ + 63) / 64, 1, 1);
-    }
-    {
-      GPU_ZONE("texel: lists");
-      vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, argsPipeline_);
-      vkCmdDispatch(cmd, 1, 1, 1);
-      mb.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
-      mb.dstAccessMask = VK_ACCESS_INDIRECT_COMMAND_READ_BIT | VK_ACCESS_SHADER_READ_BIT;
-      vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-                           VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &mb, 0, nullptr,
-                           0, nullptr);
-      // The texels with sun or sky work onto their lists, then those marched
-      // (the sun's and the sky's: other words of the slots, no barrier between them).
-      vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, texelPickPipeline_);
-      vkCmdDispatchIndirect(cmd, list_, 16);
-      mb.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
-      mb.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
-      vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &mb, 0,
-                           nullptr, 0, nullptr);
-      vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, workArgsPipeline_);
-      vkCmdDispatch(cmd, 1, 1, 1);
-    }
-    mb.dstAccessMask = VK_ACCESS_INDIRECT_COMMAND_READ_BIT | VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
-    vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-                         VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &mb, 0, nullptr,
-                         0, nullptr);
-    {
-      GPU_ZONE("texel: sun rays");
-      vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, texelSunPipeline_);
-      vkCmdDispatchIndirect(cmd, list_, (VkDeviceSize{workAt()} + 4) * 4);
-    }
-    {
-      GPU_ZONE("texel: sky rays");
-      vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, texelSkyPipeline_);
-      vkCmdDispatchIndirect(cmd, list_, (VkDeviceSize{workAt()} + 8 + slots_ + 4) * 4);
-    }
-    // The lights (texellamp.slang), every listed texel, while there are any, and the mirror light (or its view).
-    if ((!fieldLamps_.empty() || mirrors || (sp.flags & 256u) != 0u) && texelLampPipeline_) {
-      GPU_ZONE("texel: lamps");
-      vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, texelLampPipeline_);
-      vkCmdDispatchIndirect(cmd, list_, 16);
-    }
-    // ... and the glass's listed texels' lights and sun (texellamp.slang glassLampMain), for its draw.
-    if (glassClaimed_ && texelGlassLampPipeline_) {
-      GPU_ZONE("texel: glass lamps");
-      vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, texelGlassLampPipeline_);
-      vkCmdDispatch(cmd, kGlassMost / 64, 1, 1);
-    }
-    // PBR's reflection rays (texelgi.slang reflectMain) and glass's traced view
-    // (glassMain): beside the sun's, sky's and lights' rays, not after the
-    // blend. Each is a few long serial chains (a march, the hit lit, a second
-    // surface; a pane walked), so its time was its latency, stacked after the
-    // rest; here it overlaps them. What they read where they hit (the texels'
-    // light words, GI's entries) is then last frame's. With reflect_rough off a
-    // ray adds itself to the texel's light, which the blend writes: after it.
-    const bool reflect = pbr && texelReflectPipeline_ && (skip_ & 16384u) == 0;
-    const bool lobe = (sp.flags & 16384u) != 0u;
-    if (reflect && lobe) {
-      GPU_ZONE("texel: reflections");
-      vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, texelReflectPipeline_);
-      vkCmdDispatchIndirect(cmd, list_, 16);
-    }
-    if (pbr && glassClaimed_ && texelGlassPipeline_ && (skip_ & (16384u | 131072u)) == 0) {
-      GPU_ZONE("texel: glass");
-      vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, texelGlassPipeline_);
-      vkCmdDispatch(cmd, 2 * kGlassMost / 64, 1, 1);  // two lanes a texel (texelgi.slang glassMain)
-      glassTraced_ = glassDrawPipeline_ != VK_NULL_HANDLE;
-    }
-    // Each texel's shadow blended with its neighbours' (all marched first).
-    mb.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
-    mb.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
-    vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &mb, 0,
-                         nullptr, 0, nullptr);
-    {
-      GPU_ZONE("texel: blend");
-      vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, texelBlendPipeline_);
-      vkCmdDispatchIndirect(cmd, list_, 16);
-    }
-    // reflect_rough: the rays taken with their neighbours' into the kept
-    // reflection, after the blend (it adds to the light the blend wrote); off,
-    // the rays themselves, which add theirs.
-    if (reflect) {
-      GPU_ZONE("texel: reflect resolve");
-      vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &mb, 0,
-                           nullptr, 0, nullptr);
-      vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, lobe ? texelReflectResolvePipeline_ : texelReflectPipeline_);
-      vkCmdDispatchIndirect(cmd, list_, 16);
-    }
-    readers = VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT;
+  // The field's sun, a thread a listed texel (Tier B's field sun only).
+  cf_ = CacheFrame{};
+  cf_.field = in_.fieldSun && argsPipeline_ && texelPickPipeline_ && workArgsPipeline_ && texelSunPipeline_ && texelBlendPipeline_ &&
+              texelSkyPipeline_;
+  if (!cf_.field) {
     vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, stepQueries_, stepBase_ + 8);
-    giRan_ = gi;
-  } else {
-    vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, stepQueries_, stepBase_ + 8);
+    vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, stepQueries_, stepBase_ + 4);
+    vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, stepQueries_, stepBase_ + 5);
     giRan_ = false;
+    return;
   }
+  const Vec3& s = p_.frame->sunDir;
+  SunPush sp{};
+  sp.sun[0] = static_cast<float>(p_.frame->sunDir.x);
+  sp.sun[1] = static_cast<float>(p_.frame->sunDir.y);
+  sp.sun[2] = static_cast<float>(p_.frame->sunDir.z);
+  sp.sun[3] = static_cast<float>(p_.frame->skyFloor);
+  sp.data = 4 * slots_;
+  // The sun store's epoch: on when what the stored sun depends on changed
+  // (texelsun.slang sunMain): the field, the sun map, the sun's way.
+  // An edit's tiles also go to the pass, so the texels whose way to the
+  // sun goes by them are marched again at once (the rest in their slice).
+  const Vec3& es = epochSun_;
+  if (fieldWhole_ || !fieldBoxes_.empty() || p_.sunMap->centre() != epochMapCentre_ || p_.sunMap->side() != epochMapSide_ ||
+      s.x * es.x + s.y * es.y + s.z * es.z < kSunStoreCos) {
+    sunEpoch_ = (sunEpoch_ + 1) & 0x7FFFu;
+    if (fieldWhole_) fieldEpoch_ = sunEpoch_;
+    epochMapCentre_ = p_.sunMap->centre(), epochMapSide_ = p_.sunMap->side(), epochSun_ = s;
+  }
+  if (fieldBoxes_.size() > kSunEditBoxes) {
+    std::array<int, 6> all = fieldBoxes_[0];
+    for (const auto& b : fieldBoxes_) {
+      for (int a = 0; a < 3; ++a) all[a] = std::min(all[a], b[a]), all[3 + a] = std::max(all[3 + a], b[3 + a]);
+    }
+    fieldBoxes_ = {all};
+  }
+  const auto pack = [](int x, int y, int z) {
+    return static_cast<uint32_t>(std::clamp(x + 1024, 0, 2047)) | (static_cast<uint32_t>(std::clamp(y + 512, 0, 1023)) << 11) |
+           (static_cast<uint32_t>(std::clamp(z + 1024, 0, 2047)) << 21);
+  };
+  sp.boxCount = static_cast<uint32_t>(fieldBoxes_.size());
+  sp.workAt = workAt();
+  for (size_t i = 0; i < fieldBoxes_.size(); ++i) {
+    const auto& b = fieldBoxes_[i];
+    sp.boxes[i][0] = pack(b[0], b[1], b[2]);
+    sp.boxes[i][1] = pack(b[3], b[4], b[5]);
+  }
+  fieldWhole_ = false;
+  fieldBoxes_.clear();
+  sp.frame = cacheFrame_;
+  sp.mask = slots_ - 1;
+  sp.epoch = sunEpoch_;
+  sp.fieldEpoch = fieldEpoch_;
+  sp.skyAt = 12 * slots_;
+  sp.tintAt = 16 * slots_;
+  sp.lampAt = 17 * slots_;
+  sp.slices = static_cast<uint32_t>(sunSlices_) | (static_cast<uint32_t>(skySlices_) << 8);
+  const bool gi = p_.frame->gi && giPickPipeline_ && giArgsPipeline_ && giPipeline_ && gi_;
+  sp.sunLight = static_cast<float>(p_.frame->sun);
+  sp.giMask = giSlots_ - 1;
+  sp.giFlags = gi ? 1u | (p_.frame->giView == 1 ? 2u : p_.frame->giView == 2 ? 4u : 0u) |
+                        (static_cast<uint32_t>(std::clamp(p_.frame->giSlices, 1, 255)) << 8) | (cascadesNow() ? 8u : 0u)
+                  : 0u;
+  sp.giStrength = static_cast<float>(p_.frame->giStrength);
+  sp.giFloor = static_cast<float>(p_.frame->giFloor);
+  sp.giPad = glassAt();
+  const bool pbr = p_.frame->pbr && (in_.skip & 8192u) == 0;  // terrain_skip 8192: PBR's maps and highlights
+  sp.flags = (p_.frame->skyOcclusion ? 1u : 0u) | (in_.fieldChanges != skyChanges_ ? 2u : 0u) |
+             (p_.frame->skyView == 1 ? 4u : p_.frame->skyView == 2 ? 8u : p_.frame->skyView == 3 ? 16u : 0u) |
+             (pbr ? 32u | (static_cast<uint32_t>(p_.frame->pbrView <= 3 ? std::max(p_.frame->pbrView, 0) : 0) << 6) : 0u) |
+             (pbr && p_.frame->pbrView == 4 ? 256u : 0u) |  // pbr_view mirror (mirrorcommon.slang kMirrorViewFlag)
+             (glassLayers_ > 1 ? 512u : 0u) | (glassDispersion_ ? 1024u : 0u) |  // texelgi.slang glassMain
+             (static_cast<uint32_t>(std::clamp(p_.frame->glassView, 0, 5)) << 11) |  // glass_view
+             (reflectLobe_ && texelReflectResolvePipeline_ ? 16384u : 0u);         // reflect_rough
+  skyChanges_ = in_.fieldChanges;
+  cf_.pbr = pbr;
+  cf_.gi = gi;
+  cf_.mirrors = pbr && p_.mirrors->texels() > 0 && texelMirrorPipeline_;
+  cf_.reflect = pbr && texelReflectPipeline_ && (in_.skip & 16384u) == 0;
+  cf_.lobe = (sp.flags & 16384u) != 0u;
+  std::memcpy(cf_.sunPush.data(), &sp, sizeof sp);
+}
+
+// The field's steps bind the kernels' sets and the frame's push constants.
+namespace {
+void bindSun(VkCommandBuffer cmd, VkPipelineLayout layout, const VkDescriptorSet* sets, const void* push, VkPipeline pipeline) {
+  vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, layout, 0, 2, sets, 0, nullptr);
+  vkCmdPushConstants(cmd, layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(SunPush), push);
+  vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline);
+}
+}  // namespace
+
+// The mirror texels' own terms (texelgi.slang mirrorCacheMain), before the lamp
+// pass gathers them; then the texels with sun or sky work onto their lists.
+void TexelCache::recordLists(VkCommandBuffer cmd) {
+  if (!cached_ || !cf_.field) return;
+  const VkDescriptorSet sunSets[2] = {sets_->bound(sets_->kernel), sets_->bound(sets_->smoke)};
+  if (cf_.mirrors) {
+    bindSun(cmd, sunLayout_, sunSets, cf_.sunPush.data(), texelMirrorPipeline_);
+    vkCmdDispatch(cmd, (p_.mirrors->texels() + 63) / 64, 1, 1);
+  }
+  bindSun(cmd, sunLayout_, sunSets, cf_.sunPush.data(), argsPipeline_);
+  vkCmdDispatch(cmd, 1, 1, 1);
+  VkMemoryBarrier mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
   mb.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
-  mb.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
-  vkCmdPipelineBarrier(cmd, readers, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, 0, 1, &mb, 0, nullptr, 0, nullptr);
-  vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, stepQueries_, stepBase_ + 4);
-  // GI's surface cache (texelgi.slang): the entries due listed, then lit,
-  // after the blend asked for them and wrote the texels' light. After the
-  // barrier above, so the main pass doesn't wait for it: a few of its
-  // threads march far, and they'd hold the frame up; it runs beside the
-  // main pass, and the next frame's blend reads it. (Its time can't be
-  // stamped apart: texelcache's GI is ~0, the frame's total says.)
-  if (giRan_) {
-    GPU_ZONE("gi");
+  mb.dstAccessMask = VK_ACCESS_INDIRECT_COMMAND_READ_BIT | VK_ACCESS_SHADER_READ_BIT;
+  vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                       VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &mb, 0, nullptr, 0,
+                       nullptr);
+  // The texels with sun or sky work onto their lists, then those marched
+  // (the sun's and the sky's: other words of the slots, no barrier between them).
+  vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, texelPickPipeline_);
+  vkCmdDispatchIndirect(cmd, list_, 16);
+  mb.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
+  vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &mb, 0, nullptr, 0,
+                       nullptr);
+  vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, workArgsPipeline_);
+  vkCmdDispatch(cmd, 1, 1, 1);
+}
+
+void TexelCache::recordSun(VkCommandBuffer cmd) {
+  if (!cached_ || !cf_.field) return;
+  const VkDescriptorSet sunSets[2] = {sets_->bound(sets_->kernel), sets_->bound(sets_->smoke)};
+  bindSun(cmd, sunLayout_, sunSets, cf_.sunPush.data(), texelSunPipeline_);
+  vkCmdDispatchIndirect(cmd, list_, (VkDeviceSize{workAt()} + 4) * 4);
+}
+
+void TexelCache::recordSky(VkCommandBuffer cmd) {
+  if (!cached_ || !cf_.field) return;
+  const VkDescriptorSet sunSets[2] = {sets_->bound(sets_->kernel), sets_->bound(sets_->smoke)};
+  bindSun(cmd, sunLayout_, sunSets, cf_.sunPush.data(), texelSkyPipeline_);
+  vkCmdDispatchIndirect(cmd, list_, (VkDeviceSize{workAt()} + 8 + slots_ + 4) * 4);
+}
+
+// The lights (texellamp.slang), every listed texel, while there are any, and the mirror light (or its view).
+void TexelCache::recordLamps(VkCommandBuffer cmd) {
+  if (!cached_ || !cf_.field) return;
+  SunPush sp;
+  std::memcpy(&sp, cf_.sunPush.data(), sizeof sp);
+  if (!((!p_.lights->list().empty() || cf_.mirrors || (sp.flags & 256u) != 0u) && texelLampPipeline_)) return;
+  const VkDescriptorSet sunSets[2] = {sets_->bound(sets_->kernel), sets_->bound(sets_->smoke)};
+  bindSun(cmd, sunLayout_, sunSets, cf_.sunPush.data(), texelLampPipeline_);
+  vkCmdDispatchIndirect(cmd, list_, 16);
+}
+
+// ... and the glass's listed texels' lights and sun (texellamp.slang glassLampMain), for its draw.
+void TexelCache::recordGlassLamps(VkCommandBuffer cmd) {
+  if (!cached_ || !cf_.field || !glassClaimed_ || !texelGlassLampPipeline_) return;
+  const VkDescriptorSet sunSets[2] = {sets_->bound(sets_->kernel), sets_->bound(sets_->smoke)};
+  bindSun(cmd, sunLayout_, sunSets, cf_.sunPush.data(), texelGlassLampPipeline_);
+  vkCmdDispatch(cmd, kGlassMost / 64, 1, 1);
+}
+
+// PBR's reflection rays (texelgi.slang reflectMain) and glass's traced view
+// (glassMain): beside the sun's, sky's and lights' rays, not after the
+// blend. Each is a few long serial chains (a march, the hit lit, a second
+// surface; a pane walked), so its time was its latency, stacked after the
+// rest; here it overlaps them. What they read where they hit (the texels'
+// light words, GI's entries) is then last frame's. With reflect_rough off a
+// ray adds itself to the texel's light, which the blend writes: after it.
+void TexelCache::recordReflect(VkCommandBuffer cmd) {
+  if (!cached_ || !cf_.field || !cf_.reflect || !cf_.lobe) return;
+  const VkDescriptorSet sunSets[2] = {sets_->bound(sets_->kernel), sets_->bound(sets_->smoke)};
+  bindSun(cmd, sunLayout_, sunSets, cf_.sunPush.data(), texelReflectPipeline_);
+  vkCmdDispatchIndirect(cmd, list_, 16);
+}
+
+void TexelCache::recordGlass(VkCommandBuffer cmd) {
+  if (!cached_ || !cf_.field || !cf_.pbr || !glassClaimed_ || !texelGlassPipeline_ || (in_.skip & (16384u | 131072u)) != 0) return;
+  const VkDescriptorSet sunSets[2] = {sets_->bound(sets_->kernel), sets_->bound(sets_->smoke)};
+  bindSun(cmd, sunLayout_, sunSets, cf_.sunPush.data(), texelGlassPipeline_);
+  vkCmdDispatch(cmd, 2 * kGlassMost / 64, 1, 1);  // two lanes a texel (texelgi.slang glassMain)
+  glassTraced_ = true;
+}
+
+// Each texel's shadow blended with its neighbours' (all marched first); then
+// reflect_rough's rays taken with their neighbours' into the kept reflection,
+// after the blend (it adds to the light the blend wrote); off, the rays
+// themselves, which add theirs.
+void TexelCache::recordBlend(VkCommandBuffer cmd) {
+  if (!cached_ || !cf_.field) return;
+  const VkDescriptorSet sunSets[2] = {sets_->bound(sets_->kernel), sets_->bound(sets_->smoke)};
+  bindSun(cmd, sunLayout_, sunSets, cf_.sunPush.data(), texelBlendPipeline_);
+  vkCmdDispatchIndirect(cmd, list_, 16);
+  if (cf_.reflect) {
+    VkMemoryBarrier mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
     mb.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
     mb.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
-    vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &mb, 0,
-                         nullptr, 0, nullptr);
-    if (giLeafPipeline_ && leafCount_ > 0 && leafAskSet_) {
+    vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &mb, 0, nullptr,
+                         0, nullptr);
+    vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, cf_.lobe ? texelReflectResolvePipeline_ : texelReflectPipeline_);
+    vkCmdDispatchIndirect(cmd, list_, 16);
+  }
+  vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, stepQueries_, stepBase_ + 8);
+  giRan_ = cf_.gi;
+  vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, stepQueries_, stepBase_ + 4);
+}
+
+// GI's surface cache (texelgi.slang): the entries due listed, then lit,
+// after the blend asked for them and wrote the texels' light. Beside the
+// main pass (the graph puts the main pass's barrier in before it), so the
+// main pass doesn't wait for it: a few of its threads march far, and they'd
+// hold the frame up; the next frame's blend reads it. (Its time can't be
+// stamped apart: texelcache's GI is ~0, the frame's total says.)
+void TexelCache::recordGi(VkCommandBuffer cmd) {
+  if (!cached_ || !cf_.field) return;
+  if (giRan_) {
+    VkMemoryBarrier mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+    mb.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+    mb.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
+    const VkDescriptorSet sunSets[2] = {sets_->bound(sets_->kernel), sets_->bound(sets_->smoke)};
+    bindSun(cmd, sunLayout_, sunSets, cf_.sunPush.data(), giPickPipeline_);
+    if (giLeafPipeline_ && p_.leaves->count() > 0 && p_.leaves->asks()) {
       // The leaves near the player ask for their faces' entries (leaves.slang reads them).
       vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, giLeafPipeline_);
-      vkCmdDispatch(cmd, (leafCount_ + 63) / 64, 1, 1);
+      vkCmdDispatch(cmd, (p_.leaves->count() + 63) / 64, 1, 1);
       vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &mb, 0,
                            nullptr, 0, nullptr);
     }
@@ -1013,7 +1085,7 @@ void TerrainPass::recordCache(VkCommandBuffer cmd, VkExtent2D extent, const void
 // Profiling the terrain's steps: the last frame's times read, the queries
 // reset, the frame's start stamped (6; the cache's steps 0-5, the main
 // pass's end 7, the blend's end 8). texelcache prints them.
-void TerrainPass::beginSteps(VkCommandBuffer cmd) {
+void TexelCache::beginSteps(VkCommandBuffer cmd) {
   // A set of queries for each of the last kRetireFrames frames: the set
   // written that many frames ago is done with, so read before it's reused.
   if (!stepQueries_) {
@@ -1043,19 +1115,21 @@ void TerrainPass::beginSteps(VkCommandBuffer cmd) {
   stepsWritten_ |= 1u << (stepBase_ / 9);
 }
 
-void TerrainPass::endSteps(VkCommandBuffer cmd) {
+void TexelCache::endSteps(VkCommandBuffer cmd) {
   if (stepQueries_) vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, stepQueries_, stepBase_ + 7);
 }
 
-std::string TerrainPass::cacheSummary() const {
-  if (!cacheWanted_) return "texel cache: off (Tier B and A: the `texelcache` module)";
+bool TexelCache::cascadesOn() const { return p_.frame->giCascades; }
+
+std::string TexelCache::summary() const {
+  if (!wanted_) return "texel cache: off (Tier B and A: the `texelcache` module)";
   return std::format("texel cache: before it {:.2f} ms; keys {:.2f}, insert {:.2f}, shade {:.2f}, sun {:.2f}; the main pass {:.2f}; the visible-texel table, {} slots for {} x {} pixels; {} pixels without a slot lately", stepMs_[0], stepMs_[1], stepMs_[2], stepMs_[3], stepMs_[4], stepMs_[5], slots_, cacheExtent_.width,
                      cacheExtent_.height, lastMisses_);
 }
 
-std::string TerrainPass::giSummary() const {
-  if (!cacheWanted_ || !gi_) return "gi: off (Tier B and A: the `gi` module, with the texel cache and the field's sun)";
-  if (!frame_.gi) return "gi: off (`gi 0` or a module it needs is off)";
+std::string TexelCache::giSummary() const {
+  if (!wanted_ || !gi_) return "gi: off (Tier B and A: the `gi` module, with the texel cache and the field's sun)";
+  if (!p_.frame->gi) return "gi: off (`gi 0` or a module it needs is off)";
   if (!giRan_ || !giReadMapped_) return std::format("gi: starting ({} slots)", giSlots_);
   vmaInvalidateAllocation(gpu_->allocator, giReadMemory_, 0, 64);
   const uint32_t* c = giReadMapped_;
@@ -1067,7 +1141,7 @@ std::string TerrainPass::giSummary() const {
                      "{} asks out of probes; {} (it runs beside the main pass: `gi 0` against `gi 1` in perf stats is its cost); gi_strength {:.2f}, "
                      "gi_floor {:.2f}, gi_slices {}, gi_level_px {:.0f}",
                      c[8], giSlots_, 100.0 * c[8] / giSlots_, c[1], c[2], c[3], std::bit_cast<float>(c[7]), c[9], c[28], c[10], cascades,
-                     frame_.giStrength, frame_.giFloor, frame_.giSlices, frame_.giLevelPx);
+                     p_.frame->giStrength, p_.frame->giFloor, p_.frame->giSlices, p_.frame->giLevelPx);
 }
 
 }  // namespace bxbe

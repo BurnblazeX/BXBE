@@ -1806,7 +1806,7 @@ void mirrorCacheMain(uint3 id: SV_DispatchThreadID) {
   h[m.va] = m.uv.y + (float(iv) + 0.5) * kTexelMetres;
   uint words[kMirrorWords];
   for (uint k = 0u; k < kMirrorWords; ++k) words[k] = 0u;
-  // The sun's terms in this texel's slice of the list's (render/terrain_mirrors.cpp: 1 all of them, the list
+  // The sun's terms in this texel's slice of the list's (render/mirror_light.cpp: 1 all of them, the list
   // changed or the field did); else kept as they were. The lights' every frame (they move).
   const uint slices = max(uint(mirrors[0].z), 1u);
   const bool sunNow = id.x % slices == params.frame % slices;

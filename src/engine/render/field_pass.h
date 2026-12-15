@@ -50,6 +50,10 @@ enum class SunShadow : uint32_t { Hard = 0, Cone = 1, Rays = 2 };
 
 class FieldPass {
  public:
+  FieldPass() = default;
+  FieldPass(const FieldPass&) = delete;
+  FieldPass& operator=(const FieldPass&) = delete;
+  ~FieldPass();
   bool create(Gpu& gpu);
   void destroy();
   bool buildPipeline(const ShaderLibrary& shaders, const PipelineCache& cache);
@@ -202,7 +206,7 @@ class FieldPass {
   // Frames updated; the spare (the last field's buffers) may be read by the
   // frames in flight (the terrain's sets' copies) until spareFreeAt_.
   uint64_t frames_ = 0, spareFreeAt_ = 0, viewedAt_ = 0;
-  std::future<void> dropping_;  // the last field's memory freed off the main thread (~150 MB took 7 ms)
+  std::future<void> dropping_;  // (jobs::async) the last field's memory freed off the main thread (~150 MB took 7 ms)
   static constexpr uint64_t kSpareFrames = 5;
 };
 

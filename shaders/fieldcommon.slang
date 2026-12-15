@@ -934,7 +934,7 @@ float3 fieldSunOrigin(float3 p, float3 n) {
   return fieldLocal(p) + n * (axial ? 0.5 : 1.0);
 }
 
-// --- The sun map: the far half of the sun's shadow (render/terrain_sunmap.cpp; WebBXB core/sunmap.js) ---
+// --- The sun map: the far half of the sun's shadow (render/sun_map.cpp; WebBXB core/sunmap.js) ---
 //
 // A depth map from the sun: each texel how far along the sun (s, metres over
 // a base) the first surface it meets is, 0 nothing; its texels two field
@@ -948,7 +948,7 @@ float3 fieldSunOrigin(float3 p, float3 n) {
 // a nearest sampler for gathers) and 22 (its numbers below), declared here:
 // only the shaders that call fieldSun read them.
 [[vk::binding(21, 0)]] Sampler2D<float> sunMapDepth;
-[[vk::binding(22, 0)]] StructuredBuffer<uint> sunMapParams;  // terrain_sunmap.cpp kSunMapWords
+[[vk::binding(22, 0)]] StructuredBuffer<uint> sunMapParams;  // sun_map.cpp kSunMapWords
 
 // The words: 0-15 the view's rows; 16-18 the sun it was drawn for; 19 the
 // base; 20 its size, texels; 21 a texel, metres; 22 half its side, metres;

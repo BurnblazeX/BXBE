@@ -190,7 +190,7 @@ void lightMain(uint3 group : SV_GroupID, uint3 lid : SV_GroupThreadID) {
   if (f4.w < 0.5 || f4.w > 1.5) return;  // not lit here, or a light's
   const uint2 size = uint2(rigFaceSize(f3));
   const uint at = kRigLightAt + uint(f5.w);
-  const uint k = group.y * 64u + lid.x;  // a group a face's 64 texels (TerrainPass::recordRigLight)
+  const uint k = group.y * 64u + lid.x;  // a group a face's 64 texels (WorldRigs::recordLight)
   if (group.y * 64u >= size.x * size.y) return;  // the whole group past the face (uniform, before the barrier)
   // A lane a ray (4 points x 12): each a long march, so one lane walking all 12 took 12 marches' time.
   if (kFieldSun && lid.x < 4u * kRigSkyRays) {

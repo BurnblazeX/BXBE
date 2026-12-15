@@ -1,11 +1,13 @@
-// --- TerrainPass: the sky (plan §3.5, render/skylight.h, shaders/skycommon.slang) ---
+// --- The sky on the GPU (plan §3.5, render/skylight.h, shaders/skycommon.slang) ---
 // Its parameters each frame (binding 19), its view when a build lands (20),
 // and its draw: a full-screen triangle where the depth is still far.
+#include <cmath>
 #include <cstring>
 
 #include "engine/gpu.h"
 #include "engine/log.h"
-#include "engine/render/terrain.h"
+#include "engine/render/skylight.h"
+#include "engine/render/world_sky.h"
 
 namespace bxbe {
 
@@ -44,22 +46,24 @@ void put(float* to, const Vec3& v, double w = 0) {
 
 }  // namespace
 
-bool TerrainPass::createSky() {
+bool WorldSky::create(Gpu& gpu, VkSampler linear) {
+  gpu_ = &gpu;
+  linear_ = linear;
   VkBufferCreateInfo bi{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
   bi.size = sizeof(SkyParams);
   bi.usage = VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
   VmaAllocationCreateInfo ai{};
   ai.usage = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE;
-  if (vmaCreateBuffer(gpu_->allocator, &bi, &ai, &skyParams_, &skyParamsMemory_, nullptr) != VK_SUCCESS) return false;
+  if (vmaCreateBuffer(gpu_->allocator, &bi, &ai, &params_, &paramsMemory_, nullptr) != VK_SUCCESS) return false;
 
-  bi.size = kSkyViewBytes * kSkyStagingSlots;
+  bi.size = kSkyViewBytes * kStagingSlots;
   bi.usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT;
   VmaAllocationCreateInfo si{};
   si.usage = VMA_MEMORY_USAGE_AUTO;
   si.flags = VMA_ALLOCATION_CREATE_HOST_ACCESS_SEQUENTIAL_WRITE_BIT | VMA_ALLOCATION_CREATE_MAPPED_BIT;
   VmaAllocationInfo info{};
-  if (vmaCreateBuffer(gpu_->allocator, &bi, &si, &skyStaging_, &skyStagingMemory_, &info) != VK_SUCCESS) return false;
-  skyStagingMapped_ = info.pMappedData;
+  if (vmaCreateBuffer(gpu_->allocator, &bi, &si, &staging_, &stagingMemory_, &info) != VK_SUCCESS) return false;
+  stagingMapped_ = info.pMappedData;
 
   VkImageCreateInfo ci{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
   ci.imageType = VK_IMAGE_TYPE_2D;
@@ -70,63 +74,62 @@ bool TerrainPass::createSky() {
   ci.samples = VK_SAMPLE_COUNT_1_BIT;
   ci.tiling = VK_IMAGE_TILING_OPTIMAL;
   ci.usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
-  if (vmaCreateImage(gpu_->allocator, &ci, &ai, &skyView_, &skyViewMemory_, nullptr) != VK_SUCCESS) {
+  if (vmaCreateImage(gpu_->allocator, &ci, &ai, &view_, &viewMemory_, nullptr) != VK_SUCCESS) {
     log::error("sky: can't allocate its view");
     return false;
   }
   VkImageViewCreateInfo vi{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
-  vi.image = skyView_;
+  vi.image = view_;
   vi.viewType = VK_IMAGE_VIEW_TYPE_2D;
   vi.format = kSkyViewFormat;
   vi.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
-  if (vkCreateImageView(gpu_->device, &vi, nullptr, &skyViewView_) != VK_SUCCESS) return false;
-  skyViewReady_ = false;
-  skyViewGeneration_ = UINT64_MAX;
+  if (vkCreateImageView(gpu_->device, &vi, nullptr, &viewView_) != VK_SUCCESS) return false;
+  viewReady_ = false;
+  viewGeneration_ = UINT64_MAX;
+  return true;
+}
 
-  const VkDescriptorBufferInfo bufferInfo{skyParams_, 0, VK_WHOLE_SIZE};
-  const VkDescriptorImageInfo imageInfo{linear_, skyViewView_, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+// The draws' set; the texel cache's kernels' (its blend adds the sky's share, its reflections see the view).
+void WorldSky::write(VkDescriptorSet set) {
+  if (!set) return;
+  const VkDescriptorBufferInfo bufferInfo{params_, 0, VK_WHOLE_SIZE};
+  const VkDescriptorImageInfo imageInfo{linear_, viewView_, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
   VkWriteDescriptorSet w[2] = {{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET}, {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET}};
-  w[0].dstSet = drawSet_;
+  w[0].dstSet = set;
   w[0].dstBinding = 19;
   w[0].descriptorCount = 1;
   w[0].descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
   w[0].pBufferInfo = &bufferInfo;
-  w[1].dstSet = drawSet_;
+  w[1].dstSet = set;
   w[1].dstBinding = 20;
   w[1].descriptorCount = 1;
   w[1].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
   w[1].pImageInfo = &imageInfo;
   vkUpdateDescriptorSets(gpu_->device, 2, w, 0, nullptr);
-  if (sunSet_) {  // the texel cache's blend adds the sky's share (texelsun.slang); its reflections see the view
-    w[0].dstSet = w[1].dstSet = sunSet_;
-    vkUpdateDescriptorSets(gpu_->device, 2, w, 0, nullptr);
-  }
-  return true;
 }
 
-void TerrainPass::destroySky() {
+void WorldSky::destroy() {
   if (!gpu_) return;
-  if (skyDrawPipeline_) vkDestroyPipeline(gpu_->device, skyDrawPipeline_, nullptr);
-  if (skyViewView_) vkDestroyImageView(gpu_->device, skyViewView_, nullptr);
-  if (skyView_) vmaDestroyImage(gpu_->allocator, skyView_, skyViewMemory_);
-  if (skyStaging_) vmaDestroyBuffer(gpu_->allocator, skyStaging_, skyStagingMemory_);
-  if (skyParams_) vmaDestroyBuffer(gpu_->allocator, skyParams_, skyParamsMemory_);
-  skyDrawPipeline_ = VK_NULL_HANDLE;
-  skyViewView_ = VK_NULL_HANDLE;
-  skyView_ = VK_NULL_HANDLE;
-  skyStaging_ = skyParams_ = VK_NULL_HANDLE;
-  skyStagingMapped_ = nullptr;
-  skyViewReady_ = false;
-  skyViewGeneration_ = UINT64_MAX;
+  if (pipeline) vkDestroyPipeline(gpu_->device, pipeline, nullptr);
+  if (viewView_) vkDestroyImageView(gpu_->device, viewView_, nullptr);
+  if (view_) vmaDestroyImage(gpu_->allocator, view_, viewMemory_);
+  if (staging_) vmaDestroyBuffer(gpu_->allocator, staging_, stagingMemory_);
+  if (params_) vmaDestroyBuffer(gpu_->allocator, params_, paramsMemory_);
+  pipeline = VK_NULL_HANDLE;
+  viewView_ = VK_NULL_HANDLE;
+  view_ = VK_NULL_HANDLE;
+  staging_ = params_ = VK_NULL_HANDLE;
+  stagingMapped_ = nullptr;
+  viewReady_ = false;
+  viewGeneration_ = UINT64_MAX;
 }
 
-void TerrainPass::recordSkyUploads(VkCommandBuffer cmd) {
-  if (!skyParams_) return;
-  const SkyFrame& f = frame_.sky;
+void WorldSky::recordUploads(VkCommandBuffer cmd, const SkyFrame& f, const Vec3& eye, const Mat4& viewProjection) {
+  if (!params_) return;
   SkyParams p{};
   put(p.tint, f.lightTint, f.aerial ? 1 : 0);
   for (int k = 0; k < 9; ++k) put(p.sh[k], f.irradiance[k]);
-  put(p.camera, frame_.eye, f.aerialFrom);
+  put(p.camera, eye, f.aerialFrom);
   put(p.extinction, f.aerialExtinction, f.aerialG);
   put(p.rayleigh, f.aerialRayleigh);
   put(p.mie, f.aerialMie);
@@ -139,7 +142,7 @@ void TerrainPass::recordSkyUploads(VkCommandBuffer cmd) {
   put(p.moonDir, f.moonDir);
   put(p.night, f.nightSky, f.skyGain);
   put(p.ground, f.groundLights);
-  const Mat4 inv = inverse(frame_.viewProjection);
+  const Mat4 inv = inverse(viewProjection);
   for (int r = 0; r < 4; ++r) {
     for (int c = 0; c < 4; ++c) p.inverse[r][c] = inv.m[r][c];
   }
@@ -149,54 +152,54 @@ void TerrainPass::recordSkyUploads(VkCommandBuffer cmd) {
   b.srcAccessMask = VK_ACCESS_UNIFORM_READ_BIT;
   b.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
   b.srcQueueFamilyIndex = b.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-  b.buffer = skyParams_;
+  b.buffer = params_;
   b.size = VK_WHOLE_SIZE;
   vkCmdPipelineBarrier(cmd, kReaders, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 1, &b, 0, nullptr);
-  vkCmdUpdateBuffer(cmd, skyParams_, 0, sizeof p, &p);
+  vkCmdUpdateBuffer(cmd, params_, 0, sizeof p, &p);
   b.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
   b.dstAccessMask = VK_ACCESS_UNIFORM_READ_BIT;
   vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, kReaders, 0, 0, nullptr, 1, &b, 0, nullptr);
 
   // The view, when a build landed (or zeros, before the first).
   const uint64_t generation = f.view ? f.viewGeneration : 0;
-  if (skyViewReady_ && generation == skyViewGeneration_) return;
-  const VkDeviceSize at = kSkyViewBytes * skyStagingSlot_;
-  skyStagingSlot_ = (skyStagingSlot_ + 1) % kSkyStagingSlots;
-  uint8_t* to = static_cast<uint8_t*>(skyStagingMapped_) + at;
+  if (viewReady_ && generation == viewGeneration_) return;
+  const VkDeviceSize at = kSkyViewBytes * stagingSlot_;
+  stagingSlot_ = (stagingSlot_ + 1) % kStagingSlots;
+  uint8_t* to = static_cast<uint8_t*>(stagingMapped_) + at;
   if (f.view && f.view->size() * sizeof(uint16_t) == kSkyViewBytes) {
     std::memcpy(to, f.view->data(), kSkyViewBytes);
   } else {
     std::memset(to, 0, kSkyViewBytes);
   }
-  vmaFlushAllocation(gpu_->allocator, skyStagingMemory_, at, kSkyViewBytes);
+  vmaFlushAllocation(gpu_->allocator, stagingMemory_, at, kSkyViewBytes);
   VkImageMemoryBarrier ib{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
-  ib.srcAccessMask = skyViewReady_ ? VK_ACCESS_SHADER_READ_BIT : 0;
+  ib.srcAccessMask = viewReady_ ? VK_ACCESS_SHADER_READ_BIT : 0;
   ib.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
-  ib.oldLayout = skyViewReady_ ? VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL : VK_IMAGE_LAYOUT_UNDEFINED;
+  ib.oldLayout = viewReady_ ? VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL : VK_IMAGE_LAYOUT_UNDEFINED;
   ib.newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
   ib.srcQueueFamilyIndex = ib.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-  ib.image = skyView_;
+  ib.image = view_;
   ib.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
-  vkCmdPipelineBarrier(cmd, skyViewReady_ ? VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT : VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
+  vkCmdPipelineBarrier(cmd, viewReady_ ? VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT : VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
                        VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0, nullptr, 1, &ib);
   VkBufferImageCopy copy{};
   copy.bufferOffset = at;
   copy.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
   copy.imageExtent = {static_cast<uint32_t>(Atmosphere::kViewW), static_cast<uint32_t>(Atmosphere::kViewH), 1};
-  vkCmdCopyBufferToImage(cmd, skyStaging_, skyView_, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &copy);
+  vkCmdCopyBufferToImage(cmd, staging_, view_, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &copy);
   ib.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
   ib.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
   ib.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
   ib.newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
   vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, 0, 0, nullptr, 0,
                        nullptr, 1, &ib);
-  skyViewReady_ = true;
-  skyViewGeneration_ = generation;
+  viewReady_ = true;
+  viewGeneration_ = generation;
 }
 
-void TerrainPass::recordSkyDraw(VkCommandBuffer cmd) {
-  if (!skyDrawPipeline_ || !skyViewReady_) return;
-  vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, skyDrawPipeline_);
+void WorldSky::recordDraw(VkCommandBuffer cmd) {
+  if (!pipeline || !viewReady_) return;
+  vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline);
   vkCmdDraw(cmd, 3, 1, 0, 0);
 }
 

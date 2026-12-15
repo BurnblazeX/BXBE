@@ -2,9 +2,9 @@
 #include <algorithm>
 #include <bit>
 #include <cmath>
-#include <thread>
 #include <vector>
 
+#include "engine/jobs.h"
 #include "engine/render/field.h"
 
 namespace bxbe {
@@ -163,7 +163,7 @@ void Field::buildBand(const std::array<int, 3>& lo, const std::array<int, 3>& hi
       }
     }
   }
-  // 3. The distances, a tile at a time with a halo of the band, across threads.
+  // 3. The distances, a tile at a time with a halo of the band, on the job system.
   const int H = kFieldBand, N = F + 2 * H;
   const auto D = dims();
   auto job = [&](size_t from, size_t to) {
@@ -261,15 +261,7 @@ void Field::buildBand(const std::array<int, 3>& lo, const std::array<int, 3>& hi
       }
     }
   };
-  const size_t threads = std::clamp<size_t>(std::thread::hardware_concurrency(), 1, 16);
-  if (work.size() < 8 || threads == 1) {
-    job(0, work.size());
-  } else {
-    std::vector<std::thread> pool;
-    const size_t per = (work.size() + threads - 1) / threads;
-    for (size_t i = 0; i < work.size(); i += per) pool.emplace_back(job, i, std::min(work.size(), i + per));
-    for (auto& t : pool) t.join();
-  }
+  jobs::parallelFor(work.size(), 0, job);
 }
 
 }  // namespace bxbe

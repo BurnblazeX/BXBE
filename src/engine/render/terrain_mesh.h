@@ -28,6 +28,8 @@
 //
 // Positions are world metres: block (x, y, z) is centred on (x, y, z) x 1.5 m.
 #include <cstdint>
+#include <span>
+#include <utility>
 #include <vector>
 
 #include "engine/world/world.h"
@@ -42,7 +44,7 @@ struct TerrainVertex {
   float pos[3];
   float ab[2];      // along the face's tangent axes, 0..1 across the block's face
   uint32_t packed;  // normal xyz as snorm8
-  uint32_t look;    // the texture layer (bits 0-11), the face d (bits 12-14), lifted (15, terrain_interior.cpp), glass (16)
+  uint32_t look;    // the texture layer (bits 0-11), the face d (bits 12-14), lifted (15, lift_mask.cpp), glass (16)
   uint32_t ao[4];   // the face's Grid AO (FaceAO)
 };
 static_assert(sizeof(TerrainVertex) == 44);
@@ -96,6 +98,9 @@ inline int aoCorner(const FaceAO& ao, int i, int j) {
 // Appends the chunk's terrain to the mesh. art: the layers and looks; null
 // for none (every face white and solid).
 void meshChunk(const World& world, int cx, int cz, TerrainMesh& out, const TerrainArt* art = nullptr);
+// Each chunk's own mesh (as meshChunk into an empty one), on the job system.
+std::vector<TerrainMesh> meshChunks(const World& world, std::span<const std::pair<int, int>> chunks,
+                                    const TerrainArt* art = nullptr);
 // The whole world's.
 TerrainMesh meshWorld(const World& world, const TerrainArt* art = nullptr);
 

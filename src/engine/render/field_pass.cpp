@@ -11,6 +11,7 @@
 
 #include "engine/gpu.h"
 #include "engine/hitch.h"
+#include "engine/jobs.h"
 #include "engine/log.h"
 #include "engine/pipecache.h"
 #include "engine/render/scale_spec.h"
@@ -71,11 +72,29 @@ bool FieldPass::create(Gpu& gpu) {
   return vkAllocateDescriptorSets(dev, &da, &set_) == VK_SUCCESS;
 }
 
+namespace {
+// jobs::async's futures don't wait as they go (std::async's did): waited for
+// where the old code's would have.
+template <class T>
+void waitFor(const std::future<T>& f) {
+  if (f.valid()) f.wait();
+}
+}  // namespace
+
+// The jobs read field_ (an edit writes it, through this; a moved window's
+// build reads its band) or hold the last one: done before the members go.
+FieldPass::~FieldPass() {
+  waitEdit();
+  if (job_) waitFor(job_->result);
+  waitFor(dropping_);
+}
+
 void FieldPass::destroy() {
   if (!gpu_) return;
   waitEdit();
   edit_.reset();
   dropJob();
+  waitFor(dropping_);
   VkDevice dev = gpu_->device;
   vkDeviceWaitIdle(dev);
   freeBuffers();
@@ -207,8 +226,8 @@ void FieldPass::rebuild(const std::array<int, 2>* centre) {
   const bool spareFree = frames_ >= spareFreeAt_;
   Buffer spareTiles = spareFree ? std::exchange(spareTiles_, Buffer{}) : Buffer{};
   Buffer spareBricks = spareFree ? std::exchange(spareBricks_, Buffer{}) : Buffer{};
-  job.result = std::async(std::launch::async, [copy, boxes = boxes_, region, art = art_, allocator = gpu_->allocator, load,
-                                               spareTiles, spareBricks, reuse, rt = rt_]() mutable {
+  job.result = jobs::async([copy, boxes = boxes_, region, art = art_, allocator = gpu_->allocator, load,
+                                 spareTiles, spareBricks, reuse, rt = rt_]() mutable {
     Built b{buildField(*copy, boxes, region, art, reuse, !rt), {}, {}, {}, {}, {}, false};
     if (rt) {
       HITCH_SCOPE("field thread: rt rectangles");
@@ -289,8 +308,8 @@ void FieldPass::update() {
     job_.reset();
     Built b = job.result.get();
     if (job.world == world_ && job.loads == world_->loads()) {
-      if (dropping_.valid()) dropping_.wait();
-      dropping_ = std::async(std::launch::async, [old = std::move(field_)]() mutable { old = Field{}; });
+      waitFor(dropping_);
+      dropping_ = jobs::async([old = std::move(field_)]() mutable { old = Field{}; });
       field_ = std::move(b.field);
       {
         const Vec3 o = field_.origin();
@@ -396,8 +415,8 @@ void FieldPass::update() {
     // lands may see any of it, so it's an edit from now (and again as it lands).
     editsSince_.boxes.push_back(editBox_);
     rtEdited_.clear();
-    edit_ = std::async(std::launch::async, [this, copy = copyChunks(*world_, x0, x1, z0, z1), boxes = boxes_,
-                                            tiles = std::move(tiles), upload = dirty_, art = art_, rt = rt_ && rtReady_]() {
+    edit_ = jobs::async([this, copy = copyChunks(*world_, x0, x1, z0, z1), boxes = boxes_,
+                         tiles = std::move(tiles), upload = dirty_, art = art_, rt = rt_ && rtReady_]() {
       if (!updateField(field_, *copy, boxes, tiles, art)) return Edited::Whole;
       if (rt) {  // Tier A: the edit's groups' rectangles made again
         const auto& lo = field_.region.lo;

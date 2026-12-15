@@ -28,7 +28,7 @@
 // of probes, [11] the slots' mask (for the draws, which read it with GI_READ:
 // binding 25 of theirs), [12] the bounce's gain the draws give it (float:
 // gi_strength, 0 while GI doesn't run; the CPU writes it each frame,
-// terrain_cache.cpp), [13..15] the camera (levels), [16..27] the cascades'
+// texel_cache.cpp), [13..15] the camera (levels), [16..27] the cascades'
 // (texelgi.slang: their lists' counts, live counts, dispatches); the update
 // list from kGiHeader (giMask + 1 words); then kGiWords a slot:
 //   [0] its check (0 empty), [1] the frame a texel last asked, [2] the frame a

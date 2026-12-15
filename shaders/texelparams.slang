@@ -22,7 +22,7 @@ struct Params {
                  // 16384 reflect_rough (texelgi.slang reflectMain / reflectResolveMain: the lobe's rays)
   uint tintAt;   // where the slots' glass tints start (16 x slots)
   uint fieldEpoch;  // the epoch the field was last built in (the glass's tint: its disc rays again)
-  uint boxCount;   // the edits this frame (render/terrain_cache.cpp kSunEditBoxes at most)
+  uint boxCount;   // the edits this frame (render/texel_cache.cpp kSunEditBoxes at most)
   uint workAt;     // where in the list the sun's work list starts (the sky's after it: 8 + slots on)
   uint lampAt;   // where the slots' lamp parts start (17 x slots: texellamp.slang)
   float sunLight;  // the sun's (or moon's) luminance: skyLight's (GI's entries, texelgi.slang)
