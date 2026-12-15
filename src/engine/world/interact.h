@@ -14,6 +14,7 @@
 #include <vector>
 
 #include "engine/vec.h"
+#include "engine/world/character.h"
 #include "engine/world/grid.h"
 #include "engine/world/model.h"
 
@@ -35,8 +36,13 @@ struct InteractTarget {
 // The usable model nearest the chest (metres), if one is in reach.
 std::optional<InteractTarget> usableNear(const ModelPlacements& placements, const ModelLibrary& library, const Vec3& chest,
                                          double reach = kInteractReach);
-// The usable model on a block (its zone row's), if there's one.
-std::optional<InteractTarget> usableOn(const ModelPlacements& placements, const ModelLibrary& library, const Cell& block);
+// The usable model on a block (its zone row's), if there's one; its distance only with a chest.
+std::optional<InteractTarget> usableOn(const ModelPlacements& placements, const ModelLibrary& library, const Cell& block,
+                                       const Vec3* chest = nullptr);
+// Where to stand to use it: the spot whose chest is nearest it, in reach, free and one the
+// character can get to (character.h reach); the nearest to the character of those alike.
+std::optional<GridSpot> spotToUse(const World& world, const ModelPlacements& placements, const ModelLibrary& library,
+                                  const Cell& block, const Character& c);
 // Makes its row the model it becomes; false when the row isn't that model
 // any more. Place the models again after.
 bool useModel(World& world, const InteractTarget& target);

@@ -1,0 +1,81 @@
+{
+  "abilities": [
+    {"id": "str", "name": "Strength", "short": "STR", "colour": "#ff3737", "skills": [
+      {"id": "might", "name": "Might", "short": "MGT"},
+      {"id": "athletics", "name": "Athletics", "short": "ATH"},
+      {"id": "intimidation", "name": "Intimidation", "short": "ITD"}
+    ]},
+    {"id": "dex", "name": "Dexterity", "short": "DEX", "colour": "#ffcb60", "labelColour": "#ffe35e", "skills": [
+      {"id": "acrobatics", "name": "Acrobatics", "short": "ACR"},
+      {"id": "sleight_of_hand", "name": "Sleight of Hand", "short": "SOH"},
+      {"id": "stealth", "name": "Stealth", "short": "STL"}
+    ]},
+    {"id": "con", "name": "Constitution", "short": "CON", "colour": "#89ec60", "skills": [
+      {"id": "endurance", "name": "Endurance", "short": "END"},
+      {"id": "fortitude", "name": "Fortitude", "short": "FRT"},
+      {"id": "concentration", "name": "Concentration", "short": "CNT"}
+    ]},
+    {"id": "int", "name": "Intelligence", "short": "INT", "colour": "#62c8ff", "skills": [
+      {"id": "arcana", "name": "Arcana", "short": "ARC"},
+      {"id": "history_religion", "name": "History & Religion", "short": "HNR"},
+      {"id": "investigation", "name": "Investigation", "short": "INV"}
+    ]},
+    {"id": "wis", "name": "Wisdom", "short": "WIS", "colour": "#e0e0e0", "skills": [
+      {"id": "insight", "name": "Insight", "short": "INS"},
+      {"id": "medicine", "name": "Medicine", "short": "MED"},
+      {"id": "survival", "name": "Survival", "short": "SRV"},
+      {"id": "perception", "name": "Perception", "short": "PRC", "passive": true}
+    ]},
+    {"id": "cha", "name": "Charisma", "short": "CHA", "colour": "#dd76fa", "skills": [
+      {"id": "deception", "name": "Deception", "short": "DCP"},
+      {"id": "performance", "name": "Performance", "short": "PRF"},
+      {"id": "persuasion", "name": "Persuasion", "short": "PRS"}
+    ]}
+  ],
+  "score": {"min": 1, "max": 30, "default": 10},
+  "modifier": {"zeroAt": 10, "pointsPer": 2},
+  "rollScores": {"dice": 3, "sides": 20, "keepFrom": 3, "keepTo": 18, "placeFreely": true, "rerollSetUnder": 0},
+  "buildScores": {"points": 27, "start": 8, "costs": [0, 1, 2, 3, 4, 5, 7, 9]},
+  "increases": {"atLevels": [3, 5, 7, 9, 11], "amount": 1, "upTo": 20},
+  "passiveBase": 10,
+  "armour": {"base": 10, "ability": "dex"},
+  "skillPoints": {
+    "atLevelOne": 8,
+    "perLevel": 1,
+    "bonusPerPoint": 1,
+    "mostInOneByLevel": [3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5]
+  },
+  "backgrounds": [
+    {"id": "acolyte", "name": "Acolyte", "skills": {"insight": 1, "history_religion": 1}},
+    {"id": "charlatan", "name": "Charlatan", "skills": {"deception": 1, "sleight_of_hand": 1}},
+    {"id": "criminal", "name": "Criminal", "skills": {"deception": 1, "stealth": 1}},
+    {"id": "entertainer", "name": "Entertainer", "skills": {"acrobatics": 1, "performance": 1}},
+    {"id": "folk_hero", "name": "Folk Hero", "skills": {"endurance": 1, "survival": 1}},
+    {"id": "guild_artisan", "name": "Guild Artisan", "skills": {"insight": 1, "persuasion": 1}},
+    {"id": "noble", "name": "Noble", "skills": {"history_religion": 1, "persuasion": 1}},
+    {"id": "outlander", "name": "Outlander", "skills": {"athletics": 1, "survival": 1}},
+    {"id": "sage", "name": "Sage", "skills": {"arcana": 1, "history_religion": 1}},
+    {"id": "soldier", "name": "Soldier", "skills": {"athletics": 1, "intimidation": 1}},
+    {"id": "urchin", "name": "Urchin", "skills": {"sleight_of_hand": 1, "stealth": 1}}
+  ],
+  "proficiencyByLevel": [2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4],
+  "ranks": [
+    {"id": "none", "name": "Not proficient", "times": 0},
+    {"id": "half", "name": "Half proficiency", "times": 0.5},
+    {"id": "proficient", "name": "Proficient", "times": 1},
+    {"id": "expertise", "name": "Expertise", "times": 2}
+  ],
+  "naturals": {
+    "check": {"oneFails": true, "twentySucceeds": true},
+    "save": {"oneFails": false, "twentySucceeds": false},
+    "attack": {"oneFails": true, "twentySucceeds": true}
+  },
+  "difficulties": {
+    "very_easy": 5,
+    "easy": 10,
+    "medium": 15,
+    "hard": 20,
+    "very_hard": 25,
+    "nearly_impossible": 30
+  }
+}

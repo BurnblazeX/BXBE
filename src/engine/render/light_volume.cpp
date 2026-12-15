@@ -683,7 +683,7 @@ bool LightVolume::installLight(BoxLightBuild build, uint64_t revision, bool carr
   stubCleared_ = VK_NULL_HANDLE;  // its images new (a handle may come round again)
   if (!carry_) {
     sunWalks_ = 0;
-    cardBox_.reset();  // the cards' cells start unshaded
+    cardBoxes_.clear();  // the cards' cells start unshaded
   }
   // The lights' texture: full size when there are lights (and cells to light), a texel until then.
   if (!makeLampImage(!open && cellCount_ && scene_.lights && !scene_.lights->empty(), &made) && !makeLampImage(false)) {
@@ -1281,84 +1281,88 @@ void LightVolume::recordCards(VkCommandBuffer cmd, const std::vector<float>& car
   if (cardsDirty_ || moved != lastCards_) cardsMovedAt_ = now;
   // Every cell while they move and for the fade after (the shadows easing).
   const bool cardsAll = cardsDirty_ || moved != lastCards_ || now - cardsMovedAt_ <= kCardFade + 0.05;
-  // Only the cells the shadows can reach: each card swept away from the sun
-  // to the floor (boxlight.h cardShadowBox), however long the shadow, with
-  // the last pass's box so a shadow moved off its cells clears. Global light
-  // cells, so a moved window keeps it.
-  using CellBox = std::array<std::array<int, 3>, 2>;
-  std::optional<CellBox> shadows;
-  const auto grow = [](std::optional<CellBox>& box, const std::array<int, 3>& lo, const std::array<int, 3>& hi) {
-    if (!box) {
-      box = CellBox{lo, hi};
-      return;
-    }
-    for (int a = 0; a < 3; ++a) (*box)[0][a] = std::min((*box)[0][a], lo[a]), (*box)[1][a] = std::max((*box)[1][a], hi[a]);
+  // Only the cells the shadows can reach: each caster swept away from the sun
+  // to the floor (boxlight.h cardShadowBox, rigShadowBox), however long the
+  // shadow, with the last pass's boxes so a shadow moved off its cells clears.
+  // Global light cells, so a moved window keeps them. Casters apart are boxes
+  // apart: an NPC across the zone doesn't take in the cells between.
+  std::vector<CellBox> shadows;
+  const auto take = [&](std::array<int, 3> lo, std::array<int, 3> hi) {
+    for (int a = 0; a < 3; ++a) lo[a] += region_.box0[a], hi[a] += region_.box0[a];
+    shadows.push_back({lo, hi});
   };
   if (light_) {
-    // Every sprite, a rig's hidden one too: its frame is as tall and wide as the rig.
-    for (size_t i = 0; i < std::min<size_t>(scene_.frame->sprites.size(), kMaxSpriteCards); ++i) {
-      std::array<int, 3> lo{}, hi{};
-      if (!cardShadowBox(region_, scene_.frame->sprites[i].feet, feetRow, kCardFramePixels, scene_.frame->sunDir, lo, hi)) continue;
-      for (int a = 0; a < 3; ++a) lo[a] += region_.box0[a], hi[a] += region_.box0[a];
-      grow(shadows, lo, hi);
+    std::array<int, 3> lo{}, hi{};
+    const Vec3& sun = scene_.frame->sunDir;
+    for (size_t i = 0; i < count; ++i) {
+      const float* c = &cards[4 * (1 + 2 * i)];
+      if (cardShadowBox(region_, {c[0], c[1], c[2]}, feetRow, kCardFramePixels, sun, lo, hi)) take(lo, hi);
+    }
+    // The rigs' spheres, two float4 each (shaders/rigshadow.slang).
+    const size_t rigs = static_cast<size_t>(cards[2]), rigAt = static_cast<size_t>(cards[3]);
+    for (size_t i = 0; i < rigs; ++i) {
+      const float* c = &cards[4 * (rigAt + 2 * i)];
+      if (rigShadowBox(region_, {c[0], c[1], c[2]}, c[3], sun, lo, hi)) take(lo, hi);
     }
   }
-  std::optional<CellBox> box = shadows;
-  if (cardBox_) grow(box, (*cardBox_)[0], (*cardBox_)[1]);
-  if (cardPipeline && light_ && lightReady_ && cellCount_ && (cardsAll || rollCount_)) {
+  std::vector<CellBox> boxes = shadows;
+  boxes.insert(boxes.end(), cardBoxes_.begin(), cardBoxes_.end());
+  boxes = mergeByRows(std::move(boxes));
+  if (!cardPipeline || !light_ || !lightReady_ || !cellCount_ || !(cardsAll || rollCount_)) return;
+  // The cells left shaded: this pass's boxes when it went over all of the
+  // last one's, else (a rolled slice) both.
+  cardBoxes_ = cardsAll ? mergeByRows(std::move(shadows)) : boxes;
+  lastCards_ = moved;
+  cardsDirty_ = false;
+  // The fade's share this frame (cardMain; room0 isn't read there otherwise). A
+  // rolled slice (the sun's walks laid again) shades at once.
+  const float fade = cardsAll ? static_cast<float>(std::clamp(now - cardPassAt_, 0.0, kCardFade / 2) / kCardFade) : 1.0f;
+  VkMemoryBarrier mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+  bool any = false;
+  for (const CellBox& box : boxes) {
     // The box's z rows are one run of the cells (they ascend by z): that run,
     // or its share of a rolled slice; the shader skips the rest of the box's outside.
     std::array<int, 3> lo{}, hi{};
-    uint32_t from = 0, n = 0;
-    if (box) {
-      bool any = true;
-      for (int a = 0; a < 3; ++a) {
-        lo[a] = std::max(0, (*box)[0][a] - region_.box0[a]);
-        hi[a] = std::min(region_.dims[a] - 1, (*box)[1][a] - region_.box0[a]);
-        any = any && lo[a] <= hi[a];
-      }
-      if (any && zStarts_.size() == static_cast<size_t>(region_.dims[2]) + 1) {
-        from = zStarts_[lo[2]];
-        uint32_t to = zStarts_[hi[2] + 1];
-        if (!cardsAll) from = std::max(from, rollFrom_), to = std::min(to, rollFrom_ + rollCount_);
-        n = to > from ? to - from : 0;
-      }
+    bool inside = zStarts_.size() == static_cast<size_t>(region_.dims[2]) + 1;
+    for (int a = 0; a < 3; ++a) {
+      lo[a] = std::max(0, box[0][a] - region_.box0[a]);
+      hi[a] = std::min(region_.dims[a] - 1, box[1][a] - region_.box0[a]);
+      inside = inside && lo[a] <= hi[a];
     }
-    // The cells left shaded: this pass's box when it went over all of the
-    // last one's, else (a rolled slice) both.
-    cardBox_ = cardsAll ? shadows : box;
-    lastCards_ = moved;
-    cardsDirty_ = false;
-    if (n) {
-      VkMemoryBarrier mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+    if (!inside) continue;
+    uint32_t from = zStarts_[lo[2]], to = zStarts_[hi[2] + 1];
+    if (!cardsAll) from = std::max(from, rollFrom_), to = std::min(to, rollFrom_ + rollCount_);
+    if (to <= from) continue;
+    const uint32_t n = to - from;
+    if (!any) {  // no cell is in two boxes: one barrier for them all
+      any = true;
+      cardPassAt_ = now;
+      ++cardPasses_;
       mb.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
       mb.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
       vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
                            VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &mb, 0, nullptr, 0, nullptr);
-      WalkPush push = walkPush(scene_.frame->sunDir, scene_.smoke->count());
-      ++cardPasses_;
-      cardCells_ += n;
-      push.glass[2] = static_cast<int32_t>(from);
-      push.glass[3] = static_cast<int32_t>(n);
-      for (int a = 0; a < 3; ++a) {
-        push.room0[1 + a] = static_cast<float>(lo[a]);
-        push.room1[a] = static_cast<float>(hi[a]);
+      const VkDescriptorSet walkSets[2] = {sets_->bound(sets_->walk), sets_->bound(sets_->smoke)};
+      vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, sets_->walkLayout, 0, 2, walkSets, 0, nullptr);
+      vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, cardPipeline);
     }
-    // The fade's share this frame (cardMain; room0 isn't read there otherwise). A
-    // rolled slice (the sun's walks laid again) shades at once.
-    push.room0[0] = cardsAll ? static_cast<float>(std::clamp(now - cardPassAt_, 0.0, kCardFade / 2) / kCardFade) : 1.0f;
-    cardPassAt_ = now;
-    const VkDescriptorSet walkSets[2] = {sets_->bound(sets_->walk), sets_->bound(sets_->smoke)};
-    vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, sets_->walkLayout, 0, 2, walkSets, 0, nullptr);
+    cardCells_ += n;
+    WalkPush push = walkPush(scene_.frame->sunDir, scene_.smoke->count());
+    push.glass[2] = static_cast<int32_t>(from);
+    push.glass[3] = static_cast<int32_t>(n);
+    for (int a = 0; a < 3; ++a) {
+      push.room0[1 + a] = static_cast<float>(lo[a]);
+      push.room1[a] = static_cast<float>(hi[a]);
+    }
+    push.room0[0] = fade;
     vkCmdPushConstants(cmd, sets_->walkLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(push), &push);
-    vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, cardPipeline);
     vkCmdDispatch(cmd, (n + kWalkGroup - 1) / kWalkGroup, 1, 1);
-    mb.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
-    mb.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
-    vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, 0, 1, &mb, 0,
-                         nullptr, 0, nullptr);
-    }
   }
+  if (!any) return;
+  mb.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+  mb.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+  vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, 0, 1, &mb, 0,
+                       nullptr, 0, nullptr);
 }
 
 void LightVolume::freeLight() {

@@ -38,6 +38,11 @@ class Interactions {
   // Interactions the one in reach; what it did, or empty when there was none.
   std::string useTarget();
 
+  // --- An NPC's: no outline, no pulse ---
+  std::optional<InteractTarget> on(const Cell& block, const Vec3* chest = nullptr) const;
+  std::optional<GridSpot> spotFor(const Cell& block, const Character& c) const;
+  bool useAs(const InteractTarget& t);  // false when it isn't there any more
+
  private:
   std::string use(InteractTarget t);  // a copy: using it finds the target again
 

@@ -46,9 +46,11 @@ Game::Game(Host& host)
       torches_(world_, host.console, pick_),
       smoke_(world_, host.renderer, host.console, ticks_, pick_),
       player_(world_, art_, ticks_, host.console, pick_),
+      sheets_(host.assetsDir, host.console),
       body_(world_, host.cvars),
       models_(host.assetsDir, world_, torches_.lights, host.renderer, host.console, pick_),
       interactions_(world_, models_, host.cvars, host.console, pick_),
+      npcs_(host.assetsDir, world_, sheets_, body_, interactions_, ticks_, host.cvars, host.console),
       editor_(host, world_, models_, rig_),
       icons_(host.assetsDir),
       panel_(host, editor_, touchButtons_),
@@ -346,6 +348,11 @@ void Game::handleEvent(const SDL_Event& e) {
       if (e.key.scancode == SDL_SCANCODE_E) rig_.turn(-1);
       // T lights or puts out the player's torch.
       if (e.key.scancode == SDL_SCANCODE_T) torches_.holding = !torches_.holding;
+      // C opens and closes the character screen, Shift+C the sheet that rolls.
+      if (e.key.scancode == SDL_SCANCODE_C) {
+        bool& open = e.key.mod & SDL_KMOD_SHIFT ? sheets_.window : sheets_.screen;
+        open = !open;
+      }
       // F uses what's in reach (the prompt over it), else casts the chosen
       // cloud spell on the tile under the pointer; Shift+F clears the smoke.
       if (e.key.scancode == SDL_SCANCODE_F) {
@@ -371,9 +378,10 @@ void Game::drawUi() {
     const auto [w, h] = host_.targetSize();
     const double aspect = h ? static_cast<double>(w) / h : 1.0;
     const Mat4 vp = editor_.on() ? editor_.fly.viewProjection(aspect) : rig_.viewProjection(aspect);
-    const Character* shown[] = {&player_.character};
-    views_.draw(devui, vp, static_cast<float>(ww), static_cast<float>(wh),
-                std::span<const Character* const>(shown, player_.present ? 1 : 0));
+    std::vector<const Character*> shown;
+    if (player_.present) shown.push_back(&player_.character);
+    npcs_.show(shown);
+    views_.draw(devui, vp, static_cast<float>(ww), static_cast<float>(wh), shown);
   }
   // On phones the Use button, while there's something in reach (outlined).
   // Standing on an exit: the way on, offered (F; the Use button reads Exit on phones).
@@ -389,6 +397,10 @@ void Game::drawUi() {
   }
   panel_.draw([this] { editor_.drawPanel(icons_, art_.terrain(), art_.terrainGeneration()); });
   editor_.drawUi();
+  if (!editor_.on()) {
+    sheets_.drawScreen(devui);
+    sheets_.draw();
+  }
   if (touchButtons_.getBool()) {
     const char tapped = devui.drawTouchButtons(smoke_.armed(), torches_.holding, panel_.open() ? panel_.right() : 0);
     if (tapped == 't') torches_.holding = !torches_.holding;
@@ -463,6 +475,7 @@ void Game::update(double frameSeconds) {
   }
   const bool follow = following();
   player_.begin(keys, rig_.settledHeading(), follow && !editor_.on());  // the editor holds the player still
+  npcs_.begin(!editor_.on());
   ticks_.advance(frameSeconds * timeScale_.getFloat());
   player_.end(ticks_.alpha());
   lastDt_ = dt * timeScale_.getFloat();
@@ -470,6 +483,7 @@ void Game::update(double frameSeconds) {
     body_.setHolding(torches_.holding && art_.torch());
     body_.update(player_.character, lastDt_, art_.rig());
   }
+  npcs_.end(ticks_.alpha(), lastDt_, art_);
   // Following, the pivot eases after the player as WebBXB's does; free cam, WASD flies it.
   rig_.close = {camClose_[0]->getFloat(), camClose_[1]->getFloat(), camClose_[2]->getFloat(), camClose_[3]->getFloat(),
                 camClose_[4]->getFloat()};
@@ -622,6 +636,7 @@ void Game::scene(double frameSeconds) {
       }
     }
   }
+  npcs_.draw(art_, view.rigs);
   // The interior round the player: found again when it moves a Grid column or the world changes.
   const bool interiors = interiorsOn_.getBool() && player_.present && !player_.freeCam && !editor_.on();
   const std::optional<Cell> cell = interiors ? std::optional<Cell>(interiorCell(bob.walker.position)) : std::nullopt;

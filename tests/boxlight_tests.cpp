@@ -624,6 +624,46 @@ TEST_CASE("a card's shadow box holds every cell it shades, however low the sun")
   CHECK_FALSE(cardShadowBox(r, feet, feetRow, frame, Vec3{0, 1, 0}, lo, hi));
 }
 
+TEST_CASE("a rig's shadow box holds every cell it shades, the sun overhead too") {
+  const World w = strip(0, 24, 0, 24);
+  const BoxRegion r = boxLightRegion(w, kLightCells);
+  const Vec3 centre{12 * kBlockMetres, 1.7, 12 * kBlockMetres};
+  const double radius = 1.1, cell = r.cellMetres();
+  for (const double elevation : {90.0, 45.0, 10.0, 2.0}) {
+    for (const double heading : {0.0, 2.0, 3.9}) {
+      const double e = elevation * std::numbers::pi / 180;
+      const Vec3 L{std::cos(e) * std::cos(heading), std::sin(e), std::cos(e) * std::sin(heading)};
+      std::array<int, 3> lo{}, hi{};
+      REQUIRE(rigShadowBox(r, centre, radius, L, lo, hi));
+      int outside = 0, inside = 0;
+      for (int z = 0; z < r.dims[2]; ++z)
+        for (int y = 0; y < r.dims[1]; ++y)
+          for (int x = 0; x < r.dims[0]; ++x) {
+            const Vec3 p{(x + r.box0[0] + r.offset()) * cell, (y + r.box0[1] + r.offset()) * cell,
+                         (z + r.box0[2] + r.offset()) * cell};
+            const Vec3 to = centre - p;
+            const double along = std::max(0.0, to.x * L.x + to.y * L.y + to.z * L.z);
+            if ((to - L * along).length() > radius) continue;  // the sun's ray from it misses the sphere
+            const bool in = x >= lo[0] && x <= hi[0] && y >= lo[1] && y <= hi[1] && z >= lo[2] && z <= hi[2];
+            (in ? inside : outside)++;
+          }
+      CHECK_MESSAGE(outside == 0, "elevation ", elevation, " heading ", heading);
+      CHECK(inside > 0);
+    }
+  }
+  std::array<int, 3> lo{}, hi{};
+  CHECK_FALSE(rigShadowBox(r, centre, radius, Vec3{0.3, -0.5, 0.2}, lo, hi));
+}
+
+TEST_CASE("shadow boxes on the same rows are one, those apart stay apart") {
+  const CellBox a{{{0, 0, 0}, {4, 4, 4}}}, b{{{50, 1, 4}, {60, 2, 9}}}, c{{{2, 0, 20}, {3, 1, 22}}};
+  const std::vector<CellBox> out = mergeByRows({c, b, a});
+  REQUIRE(out.size() == 2);
+  CHECK(out[0] == CellBox{{{0, 0, 0}, {60, 4, 9}}});
+  CHECK(out[1] == c);
+  CHECK(mergeByRows({}).empty());
+}
+
 TEST_CASE("leaves placed as blocks let light through as a tree's, smoke isn't there") {
   World w;
   w.setBlock(0, 0, 0, Block(Part{materialId(kLeavesMaterial)}));

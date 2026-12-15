@@ -720,6 +720,46 @@ int run(const Args& args, const Store& store) {
                        for (size_t i = 3; i < a.size(); ++i) line += " " + quoteForConsole(a[i]);
                        scheduled.emplace_back(drawn + frames, std::move(line));
                      });
+  console.addCommand("press", "press <x> <y>", "a left click at a pixel of the window, through SDL (the dev UI's buttons)",
+                     [&](const CommandArgs& a, CommandOutput& out) {
+                       int x = 0, y = 0;
+                       if (!windowed) return out.fail("there's no window (headless)");
+                       if (a.size() != 3 || !parseInt(a[1], &x) || !parseInt(a[2], &y)) return out.fail("usage: press <x> <y>");
+                       SDL_Event move{};
+                       move.motion.type = SDL_EVENT_MOUSE_MOTION;
+                       move.motion.windowID = SDL_GetWindowID(window);
+                       move.motion.x = static_cast<float>(x);
+                       move.motion.y = static_cast<float>(y);
+                       SDL_PushEvent(&move);
+                       for (const bool down : {true, false}) {
+                         SDL_Event b{};
+                         b.button.type = down ? SDL_EVENT_MOUSE_BUTTON_DOWN : SDL_EVENT_MOUSE_BUTTON_UP;
+                         b.button.windowID = SDL_GetWindowID(window);
+                         b.button.button = SDL_BUTTON_LEFT;
+                         b.button.down = down;
+                         b.button.clicks = 1;
+                         b.button.x = move.motion.x;
+                         b.button.y = move.motion.y;
+                         SDL_PushEvent(&b);
+                       }
+                     });
+  console.addCommand("key", "key <name> [shift]", "a key pressed and let go in the window, through SDL: key C shift",
+                     [&](const CommandArgs& a, CommandOutput& out) {
+                       if (!windowed) return out.fail("there's no window (headless)");
+                       const SDL_Scancode code = a.size() > 1 ? SDL_GetScancodeFromName(a[1].c_str()) : SDL_SCANCODE_UNKNOWN;
+                       const bool shift = a.size() == 3 && a[2] == "shift";
+                       if (code == SDL_SCANCODE_UNKNOWN || a.size() > (shift ? 3u : 2u)) return out.fail("usage: key <name> [shift]");
+                       for (const bool down : {true, false}) {
+                         SDL_Event key{};
+                         key.key.type = down ? SDL_EVENT_KEY_DOWN : SDL_EVENT_KEY_UP;
+                         key.key.windowID = SDL_GetWindowID(window);
+                         key.key.scancode = code;
+                         key.key.mod = shift ? SDL_KMOD_LSHIFT : SDL_KMOD_NONE;
+                         key.key.key = SDL_GetKeyFromScancode(code, key.key.mod, true);
+                         key.key.down = down;
+                         SDL_PushEvent(&key);
+                       }
+                     });
   console.addCommand("type", "type <text>", "types text and Enter into the window, through SDL",
                      [&](const CommandArgs& a, CommandOutput& out) {
                        if (!windowed) return out.fail("there's no window (headless)");

@@ -94,6 +94,7 @@ add_library(bxbe_engine STATIC
   src/engine/world/path.cpp
   src/engine/world/movement.cpp
   src/engine/world/gridwalk.cpp
+  src/engine/world/orders.cpp
   src/engine/sim/clock.cpp
   src/engine/sim/rng.cpp
   src/engine/world/faces.cpp
@@ -163,7 +164,12 @@ set(BXBE_GAME_SOURCES
   src/game/game.cpp
   src/game/art.cpp
   src/game/body.cpp
+  src/game/npcs.cpp
   src/game/player.cpp
+  src/game/rules.cpp
+  src/game/sheets.cpp
+  src/game/sheet_window.cpp
+  src/game/character_screen.cpp
   src/game/debug_panel.cpp
   src/game/spells.cpp
   src/game/torches.cpp
@@ -303,7 +309,8 @@ add_executable(bxbe_tests tests/main.cpp tests/tier_tests.cpp tests/store_tests.
                           tests/perf_tests.cpp tests/smoke_tests.cpp tests/model_tests.cpp
                           tests/interior_tests.cpp tests/edit_tests.cpp tests/icon_tests.cpp
                           tests/tree_tests.cpp tests/field_tests.cpp tests/sky_tests.cpp tests/rig_tests.cpp tests/gait_tests.cpp tests/mirror_tests.cpp
-                          tests/rt_tests.cpp tests/job_tests.cpp)
+                          tests/rt_tests.cpp tests/job_tests.cpp
+                          tests/rules_tests.cpp src/game/rules.cpp)
 target_link_libraries(bxbe_tests PRIVATE bxbe_engine doctest::doctest)
 target_compile_definitions(bxbe_tests PRIVATE BXBE_SOURCE_DIR="${CMAKE_SOURCE_DIR}")
 add_test(NAME bxbe_tests COMMAND bxbe_tests)

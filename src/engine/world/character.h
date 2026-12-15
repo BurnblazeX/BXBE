@@ -40,14 +40,14 @@ struct Character {
   std::deque<GridSpot> path;  // spots still to walk to, from a click
   bool pathRun = false;       // the path is sprinted (a double click), whatever the keys
   int extends = 0;            // extendWalk's in a row since the last whole search
-  GridReach reach;            // where clicks can take it from here (gridwalk.h)
+  GridReach reach;            // where it can get to from here, the others aside: they move (gridwalk.h)
 };
 
 // Onto the tile (it stands on it, as its occupant), at its middle Grid
 // column, or the first of its columns it can stand on.
 void spawnCharacter(World& world, Character& c, const Cell& at, EntityId id);
 void updateCharacter(World& world, Character& c, const WalkKeys& keys, double heading, double dt);
-// A path to the spot, sprinted if run; false (and the old path kept) when there's none.
+// A path to the spot round whoever stands in the way now, sprinted if run; false (and the old path kept) when there's none.
 bool walkTo(const World& world, Character& c, const GridSpot& target, bool run = false);
 // The path it's on, moved to a spot near its end (the button held, the
 // pointer moved on a little): cut there when it's on the path, else a short

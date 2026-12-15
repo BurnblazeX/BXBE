@@ -31,7 +31,7 @@ MEAN = 2.0    # mean abs difference, 0-255 a channel (run to run: under 1)
 PIXEL = 40    # a pixel differs past this on any channel
 SHARE = 0.01  # at most this share of pixels may
 
-SETUP = ["time 15", "daycycle 0", "autoexposure 0", "exposure 0", "wind 0 0"]
+SETUP = ["time 15", "daycycle 0", "autoexposure 0", "exposure 0", "wind 0 0", "npcs 0"]
 # (name, the line that frames it); every view is shot at turns 0-3.
 VIEWS = [("spawn", None), ("church", "cam at 10 38 0")]
 SETTLE = 40  # frames before the first shot of a view (its texels' histories fill)

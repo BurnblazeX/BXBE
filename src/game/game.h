@@ -45,7 +45,9 @@
 #include "engine/tools/panel_icons.h"
 #include "engine/tools/debug_views.h"
 #include "engine/world/scale.h"
+#include "game/npcs.h"
 #include "game/player.h"
+#include "game/sheets.h"
 #include "game/spells.h"
 #include "game/torches.h"
 #include "game/interactions.h"
@@ -141,9 +143,11 @@ class Game {
   Torches torches_;
   SmokeSpells smoke_;
   Player player_;
+  Sheets sheets_;  // the rules and the player's sheet (game/sheets.h)
   Body body_;  // the player's rig, posed (game/body.h)
   ModelSet models_;
   Interactions interactions_;
+  Npcs npcs_;  // the zone's other characters (game/npcs.h)
   Editor editor_;
   PanelIcons icons_;
   SidePanel panel_;

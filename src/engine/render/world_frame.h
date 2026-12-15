@@ -18,7 +18,7 @@ struct SpriteDraw {
   int layer = 0, column = 0, row = 0;
   int shadowRow = 0;  // the row the sun sees, for its shadow card
   int facing = -1;    // its world facing, for the rows the lights see (-1: one row)
-  bool hidden = false;  // a rig stands there (rigs.h): no card, its boxes cast; only Tier C's cells' reach
+  bool hidden = false;  // a rig stands there (rigs.h): no card, its boxes cast
 };
 inline constexpr int kMaxSpriteCards = 64;  // sprites casting shadows in a frame
 

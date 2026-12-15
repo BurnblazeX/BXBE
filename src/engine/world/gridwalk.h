@@ -46,6 +46,8 @@ std::optional<double> spotLevel(const World& world, const GridSpot& s);
 double spotHeight(const World& world, const GridSpot& s);
 // Whether a body's column, from feet (metres) up, meets no part or model cell.
 bool columnClear(const World& world, int gx, int gz, double feet);
+// As self, below: everyone is walked through (what the blocks and models alone allow).
+inline constexpr EntityId kThroughAll = ~EntityId{0};
 // A spot a character can stand on: a surface, room for the body, no one else on its tile.
 bool spotStandable(const World& world, const GridSpot& s, EntityId self = 0);
 // The spot to stand at in a neighbouring column (nx, nz), stepping from `from`.

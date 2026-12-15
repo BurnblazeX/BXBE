@@ -232,7 +232,7 @@ class LightVolume {
   std::vector<uint32_t> zStarts_;   // boxZStarts: the card pass's cells by z
   // The cells the last card pass may have left shaded (global light cells),
   // gone over again with this frame's so a shadow that moved off clears.
-  std::optional<std::array<std::array<int, 3>, 2>> cardBox_;
+  std::vector<CellBox> cardBoxes_;
   // The lights: their list (set 0 binding 9 of the draws, 13 of the walks),
   // their walk, and its texture and per-cell buffer (for the room meter).
   // The carry's kernels' set (shaders/boxcarry.slang; written as a window moves) and layout.

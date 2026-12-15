@@ -105,6 +105,7 @@ std::string GameArt::rigFileStamp() const {
 void GameArt::loadRig() {
   rigName_ = playerRig_.getString();
   rig_.reset();
+  flatRigs_.clear();
   if (!rigName_.empty()) {
     std::string error;
     rig_ = bxbe::loadRig(objectsDir_ / (rigName_ + ".bbmodel"), rigName_, &error);
@@ -124,9 +125,31 @@ void GameArt::loadRig() {
     if (!torch_) log::warn("torch {}: {}", torchName_, error);
   }
   rigStamp_ = rigFileStamp();
+  sendSkins();
+}
+
+const Rig* GameArt::rig(uint32_t colour) {
+  if (!rig_) return nullptr;
+  const auto [it, made] = flatRigs_.try_emplace(colour);
+  if (made) {
+    Rig& flat = it->second = *rig_;
+    for (size_t i = 0; i + 3 < flat.rgba.size(); i += 4) {  // its alpha kept: the same shape
+      flat.rgba[i] = static_cast<uint8_t>(colour >> 16);
+      flat.rgba[i + 1] = static_cast<uint8_t>(colour >> 8);
+      flat.rgba[i + 2] = static_cast<uint8_t>(colour);
+    }
+    flat.normals.clear();
+    flat.specular.clear();
+    sendSkins();
+  }
+  return &it->second;
+}
+
+void GameArt::sendSkins() {
   std::vector<const Rig*> skins;
   if (rig_) skins.push_back(&*rig_);
   if (torch_) skins.push_back(&*torch_);
+  for (const auto& [colour, flat] : flatRigs_) skins.push_back(&flat);
   renderer_.setRigSkins(std::move(skins), ++rigGeneration_);
 }
 

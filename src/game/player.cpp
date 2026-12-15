@@ -5,6 +5,7 @@
 #include <string>
 
 #include "engine/console.h"
+#include "engine/world/orders.h"
 #include "game/art.h"
 
 namespace bxbe {
@@ -14,6 +15,10 @@ Player::Player(World& world, const GameArt& art, TickClock& ticks, Console& cons
   // capture() runs every tick, so a player that stops (free cam, the editor) settles where it is.
   ticks.every(1, [this](double dt, int64_t) {
     smoothing_.capture();
+    if (tickFollowing_ && pathBlocked(world_, character)) {  // an NPC stepped into it: round them, else stop
+      const GridSpot goal = character.path.back();
+      if (!walkTo(world_, character, goal, character.pathRun)) character.path.clear();
+    }
     if (tickFollowing_) updateCharacter(world_, character, tickKeys_, tickHeading_, dt);
   });
 
@@ -110,7 +115,7 @@ void Player::spawn(const Cell& at) {
   if (!present) return;
   spawnCharacter(world_, character, at, kId);
   // Where clicks can reach, flooded now behind the zone's load rather than on the first click.
-  character.reach = GridReach::flood(world_, character.walker.spot, kId);
+  character.reach = GridReach::flood(world_, character.walker.spot, kThroughAll);
 }
 
 WalkKeys Player::heldKeys() {

@@ -41,7 +41,7 @@ constexpr int kDirs[8][2] = {{0, -1}, {0, 1}, {-1, 0}, {1, 0}, {-1, -1}, {1, -1}
 bool standableAt(const World& world, const GridSpot& s, double level, EntityId self) {
   const Cell t = spotTile(s);
   const EntityId o = world.occupant(t.x, t.y, t.z);
-  if (o && o != self) return false;
+  if (o && o != self && self != kThroughAll) return false;
   return columnClear(world, s.x, s.z, levelMetres(level));
 }
 

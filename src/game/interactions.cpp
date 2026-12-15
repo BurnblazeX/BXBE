@@ -73,10 +73,23 @@ std::string Interactions::useTarget() {
   return use(*target_);
 }
 
-std::string Interactions::use(InteractTarget t) {
-  if (!useModel(world_, t)) return std::format("{} isn't there any more", t.name);
+std::optional<InteractTarget> Interactions::on(const Cell& block, const Vec3* chest) const {
+  return usableOn(models_.placements(), models_.library(), block, chest);
+}
+
+std::optional<GridSpot> Interactions::spotFor(const Cell& block, const Character& c) const {
+  return spotToUse(world_, models_.placements(), models_.library(), block, c);
+}
+
+bool Interactions::useAs(const InteractTarget& t) {
+  if (!useModel(world_, t)) return false;
   models_.place();
   update(chest_);
+  return true;
+}
+
+std::string Interactions::use(InteractTarget t) {
+  if (!useAs(t)) return std::format("{} isn't there any more", t.name);
   pop = 1;
   return std::format("{}: {} is {} now", t.prompt, t.name, t.becomes);
 }

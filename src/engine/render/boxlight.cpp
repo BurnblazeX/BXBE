@@ -874,4 +874,40 @@ bool cardShadowBox(const BoxRegion& region, const Vec3& feet, double feetRow, do
   return true;
 }
 
+bool rigShadowBox(const BoxRegion& region, const Vec3& centre, double radius, const Vec3& sunDir, std::array<int, 3>& lo,
+                  std::array<int, 3>& hi) {
+  if (sunDir.y <= 0) return false;
+  const double cell = region.cellMetres();
+  const double floorY = (-0.5 + region.box0[1] + region.offset()) * cell;
+  // Its top followed down the sun's ray to the floor; a low sun's reach is cut at the region's width.
+  const double flat = std::hypot(sunDir.x, sunDir.z), reach = std::hypot(region.dims[0], region.dims[2]) * cell;
+  double t = std::max(0.0, (centre.y + radius - floorY) / sunDir.y);
+  if (flat > 0) t = std::min(t, reach / flat);
+  const double from[3] = {centre.x, centre.y, centre.z};
+  const double to[3] = {centre.x - sunDir.x * t, centre.y - sunDir.y * t, centre.z - sunDir.z * t};
+  for (int a = 0; a < 3; ++a) {
+    const double mn = std::min(from[a], to[a]) - radius, mx = std::max(from[a], to[a]) + radius;
+    lo[a] = std::max(0, static_cast<int>(std::floor(mn / cell - region.box0[a] - region.offset())) - 1);
+    hi[a] = std::min(region.dims[a] - 1, static_cast<int>(std::ceil(mx / cell - region.box0[a] - region.offset())) + 1);
+    if (lo[a] > hi[a]) return false;
+  }
+  return true;
+}
+
+std::vector<CellBox> mergeByRows(std::vector<CellBox> boxes) {
+  std::sort(boxes.begin(), boxes.end(), [](const CellBox& a, const CellBox& b) { return a[0][2] < b[0][2]; });
+  std::vector<CellBox> out;
+  for (const CellBox& b : boxes) {
+    if (out.empty() || b[0][2] > out.back()[1][2]) {
+      out.push_back(b);
+      continue;
+    }
+    for (int a = 0; a < 3; ++a) {
+      out.back()[0][a] = std::min(out.back()[0][a], b[0][a]);
+      out.back()[1][a] = std::max(out.back()[1][a], b[1][a]);
+    }
+  }
+  return out;
+}
+
 }  // namespace bxbe

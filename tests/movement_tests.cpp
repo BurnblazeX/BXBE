@@ -4,6 +4,7 @@
 #include <cmath>
 #include <format>
 
+#include "engine/world/orders.h"
 #include "engine/world/character.h"
 #include "engine/world/gridwalk.h"
 #include "engine/world/movement.h"
@@ -445,4 +446,43 @@ TEST_CASE("a held path moved on a little is added to, not searched again, and wa
   // Walked, it gets there.
   for (int i = 0; i < 400 && !c.path.empty(); ++i) updateCharacter(w, c, {}, 0, 1.0 / 60);
   CHECK(c.walker.spot == onIt);
+}
+
+TEST_CASE("an order to walk somewhere goes round whoever steps in, and gives up walled in") {
+  World w;  // 12 x 3
+  for (int x = 0; x < 12; ++x) {
+    for (int z = 0; z < 3; ++z) w.setBlock(x, 0, z, grass());
+  }
+  Character c, other;
+  spawnCharacter(w, c, {0, 0, 1}, 100);
+  spawnCharacter(w, other, {6, 0, 0}, 1);
+  const auto run = [&](WalkOrder& order, int ticks, const auto& each) {
+    OrderState state = OrderState::Working;
+    for (int i = 0; i < ticks && state == OrderState::Working; ++i) {
+      each();
+      state = stepWalk(w, c, order, 1.0 / 60);
+      updateCharacter(w, c, {}, 0, 1.0 / 60);
+      CHECK(w.occupant(other.walker.at.x, 0, other.walker.at.z) == 1);  // never walked through
+    }
+    return state;
+  };
+  // Someone steps into the way after it set off.
+  WalkOrder there{spotOf({11, 0, 1})};
+  bool stepped = false;
+  CHECK(run(there, 1200, [&] {
+          if (!stepped && c.walker.at.x >= 3) spawnCharacter(w, other, {6, 0, 1}, 1), stepped = true;
+        }) == OrderState::Done);
+  CHECK(stepped);
+  CHECK(c.walker.spot == spotOf({11, 0, 1}));
+  CHECK(w.occupant(11, 0, 1) == 100);
+  // The corridor closed at their tile: given up after the tries, unmoved; let go again once they're off.
+  w.eraseBlock(6, 0, 0);
+  w.eraseBlock(6, 0, 2);
+  WalkOrder back{spotOf({0, 0, 1})};
+  CHECK(run(back, 1200, [] {}) == OrderState::Failed);
+  CHECK(c.path.empty());
+  CHECK(c.walker.at.x > 6);
+  spawnCharacter(w, other, {5, 0, 0}, 1);
+  WalkOrder again{spotOf({0, 0, 1})};
+  CHECK(run(again, 1200, [] {}) == OrderState::Done);
 }

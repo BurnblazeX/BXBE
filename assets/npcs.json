@@ -1,0 +1,10 @@
+[
+  {
+    "id": "blue", "sheet": "blue", "colour": "#0000ff", "zone": "dev_level", "at": [11, 0, 6], "facing": "W",
+    "routine": [
+      {"wander": 5, "seconds": 20},
+      {"use": [5, 1, 16], "while": "decor_torch_lit"},
+      {"wander": 5}
+    ]
+  }
+]

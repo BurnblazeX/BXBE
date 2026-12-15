@@ -13,6 +13,7 @@
 // not snapped to the model grid).
 #include <cstdint>
 #include <filesystem>
+#include <map>
 #include <optional>
 #include <string>
 
@@ -49,6 +50,8 @@ class GameArt {
   const SpriteSet& sprites() const { return sprites_; }
   const SpriteProfile& profile() const { return profile_; }
   const Rig* rig() const { return rig_ ? &*rig_ : nullptr; }
+  // The player's rig with its texture one flat colour (0xrrggbb), made when first asked for: the NPCs'.
+  const Rig* rig(uint32_t colour);
   const Rig* torch() const { return torch_ ? &*torch_ : nullptr; }
   // The character's animation: animName's, else walk, else the first there is.
   const SpriteAnim* anim(const Character& c) const;
@@ -68,6 +71,8 @@ class GameArt {
   std::optional<Rig> rig_, torch_;
   std::string rigName_, torchName_, rigStamp_;  // what's loaded: the setting's name, its file's stamp
   std::string rigFileStamp() const;
+  std::map<uint32_t, Rig> flatRigs_;  // by colour; a map, so they stay where the skins point
+  void sendSkins();
   Cvar& assetWatch_;
   Cvar& spriteFps_;
   Cvar& playerRig_;

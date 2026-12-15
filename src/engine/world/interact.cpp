@@ -90,12 +90,38 @@ std::optional<InteractTarget> usableNear(const ModelPlacements& placements, cons
   return best;
 }
 
-std::optional<InteractTarget> usableOn(const ModelPlacements& placements, const ModelLibrary& library, const Cell& block) {
+std::optional<InteractTarget> usableOn(const ModelPlacements& placements, const ModelLibrary& library, const Cell& block,
+                                       const Vec3* chest) {
   for (const PlacedModel& p : placements.placed) {
     if (p.block != std::array<int, 3>{block.x, block.y, block.z}) continue;
-    if (auto t = targetOf(p, library, nullptr)) return t;
+    if (auto t = targetOf(p, library, chest)) return t;
   }
   return std::nullopt;
+}
+
+std::optional<GridSpot> spotToUse(const World& world, const ModelPlacements& placements, const ModelLibrary& library,
+                                  const Cell& block, const Character& c) {
+  std::optional<GridSpot> best;
+  double bestAway = 0, bestWalk = 0;
+  const GridSpot mid = spotOf(block);
+  const int r = static_cast<int>(std::ceil((kInteractReach + kBlockMetres / 2) / kGridMetres));
+  const int down = static_cast<int>(std::ceil((kInteractReach + kChestHeight) / kBlockMetres)) + 1;
+  for (int y = block.y - down; y <= block.y + 1; ++y) {
+    for (int z = mid.z - r; z <= mid.z + r; ++z) {
+      for (int x = mid.x - r; x <= mid.x + r; ++x) {
+        const GridSpot s{x, z, y};
+        if (!c.reach.has(s) || !spotStandable(world, s, c.walker.id)) continue;
+        const Vec3 feet{gridCentre(x), spotHeight(world, s), gridCentre(z)}, chest = feet + Vec3{0, kChestHeight, 0};
+        const auto t = usableOn(placements, library, block, &chest);
+        if (!t || t->distance > kInteractReach) continue;
+        const double walk = feet.distanceTo(c.walker.position);
+        if (!best || t->distance < bestAway - 0.05 || (t->distance < bestAway + 0.05 && walk < bestWalk)) {
+          best = s, bestAway = t->distance, bestWalk = walk;
+        }
+      }
+    }
+  }
+  return best;
 }
 
 bool useModel(World& world, const InteractTarget& target) {

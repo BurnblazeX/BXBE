@@ -251,6 +251,15 @@ std::vector<uint32_t> boxZStarts(const BoxRegion& region, const BoxCells& cells)
 // false: it shades nothing (no sun, the sun overhead, off the region).
 bool cardShadowBox(const BoxRegion& region, const Vec3& feet, double feetRow, double framePixels, const Vec3& sunDir,
                    std::array<int, 3>& lo, std::array<int, 3>& hi);
+// The same for a posed rig: the sphere round its boxes (rigs.h appendRigBoxes,
+// metres), whose shadow the sun overhead throws too. false: no sun, or off the region.
+bool rigShadowBox(const BoxRegion& region, const Vec3& centre, double radius, const Vec3& sunDir, std::array<int, 3>& lo,
+                  std::array<int, 3>& hi);
+
+// A box of cells, inclusive. Boxes sharing a z row made one, so each row of
+// the cells' list (boxZStarts) is gone over once, whatever they're of.
+using CellBox = std::array<std::array<int, 3>, 2>;
+std::vector<CellBox> mergeByRows(std::vector<CellBox> boxes);
 // The build brought up to date after an edit: the blocks (world coordinates)
 // whose parts or model cubes changed are masked again, and the surface cells
 // found again in them and the blocks round them - the same as a whole build

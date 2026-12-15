@@ -96,11 +96,12 @@ class DevUi {
   // Faded (the default): grey-blue and soft. Dark: ImGui's own dark theme.
   void setTheme(bool faded);
   void setConsoleOpen(bool open);
+  // An sRGB colour (0xrrggbb) as the target wants it, for ImGui's draw lists (no theme).
+  unsigned plain(uint32_t rgb, float alpha = 1) const;
 
  private:
   static int inputCallback(ImGuiInputTextCallbackData* data);
   ImVec4 colour(const ImVec4& theme) const;  // the theme's colour, as the target wants it
-  unsigned plain(uint32_t rgb, float alpha = 1) const;  // an sRGB colour, as the target wants it (no theme)
   void applyTheme();
   void makeIconTexture();
   void dropIconTexture();

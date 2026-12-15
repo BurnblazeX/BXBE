@@ -32,8 +32,8 @@ void spawnCharacter(World& world, Character& c, const Cell& at, EntityId id) {
 bool walkTo(const World& world, Character& c, const GridSpot& target, bool run) {
   // A spot outside where it can get to is turned down without a search.
   const GridSpot from = c.walker.spot;
-  if (!c.reach.covers(world, from)) c.reach = GridReach::flood(world, from, c.walker.id);
-  if (!c.reach.has(target)) return false;
+  if (!c.reach.covers(world, from)) c.reach = GridReach::flood(world, from, kThroughAll);
+  if (!c.reach.has(target) || !spotStandable(world, target, c.walker.id)) return false;
   std::vector<GridSpot> path = findGridPath(world, from, target, c.walker.id);
   if (path.empty()) return false;
   pullPath(world, c.walker, path);
