@@ -94,7 +94,7 @@ std::optional<BoxEntry> enterBox(const double o[3], const double d[3], const dou
 }  // namespace
 
 std::optional<WorldHit> raycastWorld(const World& world, const ModelPlacements* models, const Vec3& origin,
-                                     const Vec3& dir, double maxMetres) {
+                                     const Vec3& dir, double maxMetres, const std::function<bool(int x, int y, int z)>& skip) {
   const double o[3] = {origin.x, origin.y, origin.z}, d[3] = {dir.x, dir.y, dir.z};
   std::optional<WorldHit> best;
   auto take = [&](const BoxEntry& e, int part, int model) {
@@ -121,7 +121,7 @@ std::optional<WorldHit> raycastWorld(const World& world, const ModelPlacements* 
   double tEnter = 0;
   while (tEnter <= maxMetres) {
     if ((c[1] < kYMin && d[1] <= 0) || (c[1] > kYMax && d[1] >= 0)) break;
-    if (const Block* b = world.rawBlock(c[0], c[1], c[2])) {  // smoke too: the editor removes it
+    if (const Block* b = world.rawBlock(c[0], c[1], c[2]); b && !(skip && skip(c[0], c[1], c[2]))) {  // smoke too: the editor removes it
       const double base[3] = {(c[0] - 0.5) * kBlockMetres, (c[1] - 0.5) * kBlockMetres, (c[2] - 0.5) * kBlockMetres};
       for (int i = 0; i < b->count; ++i) {
         for (const Box36& box : partBoxes(b->parts[i])) {
@@ -153,7 +153,14 @@ std::optional<WorldHit> raycastWorld(const World& world, const ModelPlacements* 
         double lo[3], hi[3];
         for (int a = 0; a < 3; ++a) lo[a] = cube.min[a] * kModelTexelMetres, hi[a] = cube.max[a] * kModelTexelMetres;
         const auto e = enterBox(o, d, lo, hi);
-        if (e && e->t <= maxMetres) take(*e, -1, static_cast<int>(m));
+        if (!e || e->t > maxMetres) continue;
+        if (skip) {
+          const Vec3 p = origin + dir * e->t;
+          const int at[3] = {static_cast<int>(std::lround(p.x / kBlockMetres)), static_cast<int>(std::lround(p.y / kBlockMetres)),
+                             static_cast<int>(std::lround(p.z / kBlockMetres))};
+          if (world.rawBlock(at[0], at[1], at[2]) && skip(at[0], at[1], at[2])) continue;
+        }
+        take(*e, -1, static_cast<int>(m));
       }
     }
     if (best && best->model >= 0) {

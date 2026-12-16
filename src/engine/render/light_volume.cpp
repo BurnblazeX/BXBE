@@ -904,9 +904,10 @@ bool LightVolume::moveWindow(uint64_t revision) {
     std::array<int, 3> atlas{};
     if (lightAtlas(b.region.n, b.bricks.count, most3D, atlas)) {
       const uint32_t side = static_cast<uint32_t>(b.region.n + 2);
-      const VkExtent3D full{atlas[0] * side, atlas[1] * side, atlas[2] * side}, texel{1, 1, 1};
+      const VkExtent3D full{atlas[0] * side, atlas[1] * side, atlas[2] * side}, texel{1, 1, 1},
+          twice{full.width, full.height, 2 * full.depth};  // makeLampImage's
       const VkExtent3D sizes[PreBuffers::kImages] = {full, b.masks.hasGlass() ? full : texel,
-                                                     lamps && !b.cells.cells.empty() ? full : texel};
+                                                     lamps && !b.cells.cells.empty() && twice.depth <= most3D ? twice : texel};
       for (int i = 0; i < PreBuffers::kImages; ++i) {
         if (makeLightImage(allocator, device, sizes[i], &m.image[i], &m.imageMemory[i], &m.view[i])) m.extent[i] = sizes[i];
       }
@@ -1142,7 +1143,9 @@ bool LightVolume::makeLampImage(bool full, PreBuffers* made) {
   lamp_ = VK_NULL_HANDLE;
   lampMemory_ = VK_NULL_HANDLE;
   lampFull_ = false;
-  const VkExtent3D extent = full ? lightExtent_ : VkExtent3D{1, 1, 1};
+  // Twice as deep: the lights past the blocks, then past the sprites and rigs too (boxlight.slang storeLamp).
+  const VkExtent3D extent = full ? VkExtent3D{lightExtent_.width, lightExtent_.height, 2 * lightExtent_.depth} : VkExtent3D{1, 1, 1};
+  if (extent.depth > gpu_->caps.maxImageDimension3D) return false;
   if (!(made && made->takeImage(PreBuffers::Lamp, extent, &lamp_, &lampMemory_, &lampView_)) &&
       !makeLightImage(gpu_, extent, &lamp_, &lampMemory_, &lampView_)) {
     return false;
@@ -1266,7 +1269,7 @@ bool LightVolume::recordLamps(VkCommandBuffer cmd) {
     reach = b;
   }
   WalkPush push = walkPush(scene_.frame->sunDir, scene_.smoke->count());
-  push.glass[1] = lampFull_ ? 1 : 0;  // the texture is there to write
+  push.glass[1] = lampFull_ ? static_cast<int32_t>(lightExtent_.depth) : 0;  // the texture is there to write
   push.room0[0] = carried ? 1.0f : 0.0f;
   const VkDescriptorSet walkSets[2] = {sets_->bound(sets_->walk), sets_->bound(sets_->smoke)};
   vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, sets_->walkLayout, 0, 2, walkSets, 0, nullptr);
@@ -1387,6 +1390,7 @@ void LightVolume::recordLampCards(VkCommandBuffer cmd, const std::vector<float>&
   vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, lampCardPipeline);
   WalkPush push = walkPush(scene_.frame->sunDir, scene_.smoke->count());
   push.room0[0] = scene_.lights->carried() ? 1.0f : 0.0f;
+  push.glass[1] = static_cast<int32_t>(lightExtent_.depth);
   for (const CellBox& box : boxes) lampCardCells_ += dispatchBox(cmd, push, box);
   ++lampCardPasses_;
   mb.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
@@ -1544,7 +1548,7 @@ std::string LightVolume::stats() const {
       "box light: {} cells a block, {} x {} x {} cells, {} surface cells in {} bricks ({:.1f} MB), built in {:.0f} ms, "
       "the sun walked {} times; {} card passes over {} cells; the lights walked {} times over {} cells, {} of their card passes "
       "over {}{}{}{}",
-      region_.n, d[0], d[1], d[2], cellCount_, brickCount_, mb * (1 + glassy_ + lampFull_), buildMs_, sunWalks_,
+      region_.n, d[0], d[1], d[2], cellCount_, brickCount_, mb * (1 + glassy_ + 2 * lampFull_), buildMs_, sunWalks_,
       cardPasses_, cardCells_, lampWalks_, lampWalkCells_, lampCardPasses_, lampCardCells_,
       glassy_ ? ", glass tints the sun" : "",
       lampCount_ ? std::format(", {} light{}", lampCount_, lampCount_ == 1 ? "" : "s") : "",

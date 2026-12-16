@@ -26,7 +26,7 @@
 //         and a buffer (for the room meter). When the lights or the world
 //         change; the carried light's alone as it moves.
 //   lampcard  the sprites' and rigs' shadows from the lights, into the lamp
-//         texture's a, when they or a light move.
+//         texture's upper half, when they or a light move.
 
 #include "scale.slang"
 struct Params {
@@ -36,8 +36,8 @@ struct Params {
   int4 grid;   // cells a block, bricks along the texture's x and y, u32s of a block's mask
   int4 glass;  // x bit 0: walks take glass tints and model cells; bit 1: the world has glass, the sun's colour is stored;
                // y the smoke cubes drawn; z, w the slice compose and smoke take this
-               // frame (from z, w of them, wrapping round); lamp: y 1 with the lights' texture full
-               // size, z, w its slice
+               // frame (from z, w of them, wrapping round); lamp: y half the lights' texture's layers
+               // (0 while it's a texel), z, w its slice
   float4 world;  // xyz the light cell coordinate of world 0 (minus), w metres a cell
   float4 room0;  // the interior: xyz the lift mask's origin, w the room's floor (block y)
   float4 room1;  // x the roof (block y), y the ambient's light, z the sun's, w the sky floor
@@ -387,17 +387,18 @@ float4 unpackLamp(uint v) {
   return float4(float(v & 255u), float((v >> 8) & 255u), float((v >> 16) & 255u), float(v >> 24)) / 255.0;
 }
 
-// Cell c's light in the texture: rgb past the blocks, seen what the sprites and rigs leave of it.
-void storeLamp(int3 c, float3 rgb, float seen) {
+// Cell c's light in the texture: past the blocks alone in the lower half of
+// its layers (glass.y of them), past the sprites and rigs too in the upper.
+void storeLamp(int3 c, float3 rgb, uint upper) {
   for (int k = 0; k < 8; ++k) {
     uint3 at;
-    if (texelOf(c, k, at)) lampLit[at] = float4(rgb, seen);
+    if (texelOf(c, k, at)) lampLit[at + uint3(0u, 0u, upper * uint(params.glass.y))] = float4(rgb, 1.0);
   }
 }
 
 // The lights on the surface cells: all of them (glass.z 0, glass.w all), or
 // a slice while a cloud rolls out (from z, w of them, wrapping round).
-// glass.y 1 with the texture full size. The carried light is the list's last
+// glass.y the layers of half the texture (storeLamp), 0 while it's a texel. The carried light is the list's last
 // (room0.x 1 when there's one), and the others' light is kept apart (the
 // second half of lampWalked), so as it moves (room1.w 1) only its own walks
 // are done again, on the cells in the box room0.yzw to room1.xyz (its reach,
@@ -418,7 +419,8 @@ void lampMain(uint3 id: SV_DispatchThreadID) {
   const uint now = packLamp(max(unpackLamp(kept), lampsFrom(others, count, c, p)));
   lampWalked[idx] = now;
   if (params.glass.y == 0) return;  // the texture is a texel (no lights yet)
-  storeLamp(c, unpackLamp(now).rgb, 1.0);
+  storeLamp(c, unpackLamp(now).rgb, 0u);
+  storeLamp(c, unpackLamp(now).rgb, 1u);
 }
 
 // Whether anything (a sprite's card turned to the light, showing the row it
@@ -453,8 +455,8 @@ bool lampShut(float3 p, float3 L) {
 // The sprites' and rigs' shadows from the lights, over the cells they can
 // reach (render/boxlight.h lampShadowBox: room0.yzw to room1.xyz, this
 // frame's and the last pass's), whenever a light or one of them moves: each
-// cell keeps the share of its light that's left past them. In a shadow what's
-// left is what the other lights bring there through the blocks: the kept walks
+// cell keeps what's left of its light past them. In a shadow that's what the
+// other lights bring there through the blocks: the kept walks
 // with only the carried one shut (room0.x 1 with one), else walked again. (A
 // light behind a wall once filled the shadow in as if the wall weren't there.)
 // A cell the walks left dark is passed over.
@@ -481,9 +483,9 @@ void lampCardMain(uint3 id: SV_DispatchThreadID) {
     else carriedShut = true;
   }
   const float3 all = unpackLamp(w).rgb;
-  float seen = 1.0;
+  float3 open = all;
   if (othersShut || carriedShut) {
-    float3 open = float3(0.0, 0.0, 0.0);
+    open = float3(0.0, 0.0, 0.0);
     if (!othersShut) {
       open = unpackLamp(lampWalked[n + i]).rgb;
     } else {
@@ -491,9 +493,8 @@ void lampCardMain(uint3 id: SV_DispatchThreadID) {
         if (((shut[l >> 5] >> uint(l & 31)) & 1u) == 0u) open = max(open, lampOne(l, c, p).rgb);
       }
     }
-    seen = saturate((open.r + open.g + open.b) / (all.r + all.g + all.b));
   }
-  storeLamp(c, all, seen);
+  storeLamp(c, min(open, all), 1u);
 }
 
 [shader("compute")]

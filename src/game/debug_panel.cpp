@@ -25,6 +25,8 @@ void Game::addDebugSections() {
     if (ImGui::Button("take placed torches away")) host_.console.exec("torch clear");
   });
 
+  panel_.addDebugSection("Place lights", [this] { lightTool_.drawPanel(); });  // engine/tools/light_tool.h
+
   panel_.addDebugSection("Camera", [&cvars] {  // the explore camera's zoom (render/camera.h CameraClose)
     cvarControl(cvars, "cam_zoom_step", "wheel step", true);
     ImGui::SeparatorText("zoomed in");

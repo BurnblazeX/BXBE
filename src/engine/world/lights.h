@@ -26,6 +26,7 @@
 //
 // Placed lights (`torch <x> <z>`) aren't saved with the zone yet. Torches have
 // no model yet; their art is the user's to make.
+#include <array>
 #include <cstdint>
 #include <optional>
 #include <string>
@@ -53,6 +54,7 @@ struct Light {
   double radius = 0.1;      // the flame's, metres: Tier B's shadows' penumbra (shaders/fieldlamp.slang)
   Cell tile{};              // the tile it was placed on
   std::string kind = "torch";
+  std::optional<std::array<int, 3>> grid;  // the world Grid cell it was put in (the light tool's), else on its tile
 
   double brightMetres() const { return brightFeet * kMetresPerFoot; }
   double reachMetres() const { return reachFeet * kMetresPerFoot; }
@@ -85,8 +87,15 @@ class Lights {
   // Takes away the one placed on the tile; false when there's none.
   bool removeOn(const Cell& tile);
   const Light* on(const Cell& tile) const;
-  // Takes away the placed ones (not the carried one).
+  // Takes away the ones placed on tiles (not the carried one, nor the Grid's).
   void clear();
+  // The ones placed in Grid cells (Light::grid; engine/tools/light_tool.h), one
+  // a cell: put there, or in place of the one there (false when full); the
+  // one there; taken away (false when there's none); all of them.
+  bool put(const Light& light);
+  const Light* in(const std::array<int, 3>& cell) const;
+  bool removeIn(const std::array<int, 3>& cell);
+  void clearGrid();
   // The carried light: none, or where it is now (moved once it's gone kMoveStep).
   void setCarried(const std::optional<Light>& light);
   const Light* carried() const { return carried_ ? &lights_.back() : nullptr; }
@@ -104,6 +113,7 @@ class Lights {
 
  private:
   void refresh();
+  void placedChanged();
   std::vector<Light> placed_, models_, lights_;
   std::optional<Light> carried_;
   uint64_t revision_ = 0, walkRevision_ = 0, fixedRevision_ = 0;

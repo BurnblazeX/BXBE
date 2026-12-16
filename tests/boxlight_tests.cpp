@@ -686,6 +686,33 @@ TEST_CASE("a lamp's shadow box holds every cell a caster shades from it") {
   CHECK_FALSE(lampShadowBox(r, centre, radius, centre + Vec3{0, 0, 14}, reach, lo, hi));
 }
 
+TEST_CASE("lights placed in Grid cells share a tile, one a cell, apart from the tile's torch") {
+  Lights lights;
+  Light torch;
+  torch.tile = {2, 0, 3};
+  Light a = torch, b = torch;
+  a.grid = std::array<int, 3>{6, 3, 9};
+  b.grid = std::array<int, 3>{7, 3, 9};
+  REQUIRE(lights.add(torch));
+  REQUIRE(lights.put(a));
+  REQUIRE(lights.put(b));
+  CHECK(lights.all().size() == 3);
+  a.colour = {0, 0, 1};
+  REQUIRE(lights.put(a));  // in place of the one there
+  CHECK(lights.all().size() == 3);
+  CHECK(lights.in(*a.grid)->colour.x == 0);
+  CHECK(lights.removeOn(torch.tile));  // the torch alone
+  CHECK_FALSE(lights.removeOn(torch.tile));
+  lights.clear();  // the tiles' lights
+  CHECK(lights.all().size() == 2);
+  const uint64_t was = lights.fixedRevision();
+  CHECK(lights.removeIn(*b.grid));
+  CHECK(lights.fixedRevision() != was);
+  CHECK_FALSE(lights.removeIn(*b.grid));
+  lights.clearGrid();
+  CHECK(lights.empty());
+}
+
 TEST_CASE("shadow boxes on the same rows are one, those apart stay apart") {
   const CellBox a{{{0, 0, 0}, {4, 4, 4}}}, b{{{50, 1, 4}, {60, 2, 9}}}, c{{{2, 0, 20}, {3, 1, 22}}};
   const std::vector<CellBox> out = mergeByRows({c, b, a});

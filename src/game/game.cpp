@@ -52,6 +52,15 @@ Game::Game(Host& host)
       interactions_(world_, models_, host.cvars, host.console, pick_),
       npcs_(host.assetsDir, world_, sheets_, body_, interactions_, ticks_, host.cvars, host.console),
       editor_(host, world_, models_, rig_),
+      lightTool_(
+          host, world_, models_, torches_.lights,
+          [this](double sx, double sy) {
+            const auto [w, h] = host_.targetSize();
+            const double aspect = h ? static_cast<double>(w) / h : 1.0;
+            return editor_.on() ? std::pair(editor_.fly.position, editor_.fly.rayThrough(sx * 2 - 1, 1 - sy * 2, aspect))
+                                : std::pair(rig_.eye(), rig_.rayThrough(sx * 2 - 1, 1 - sy * 2, aspect));
+          },
+          [this](int x, int y, int z) { return lift_.liftedAt(x, y, z); }),
       icons_(host.assetsDir),
       panel_(host, editor_, touchButtons_),
       views_(host.cvars, world_, models_.placements()),
@@ -305,6 +314,13 @@ void Game::handleEvent(const SDL_Event& e) {
       break;
     case SDL_EVENT_MOUSE_BUTTON_DOWN: {
       if (e.button.which == SDL_TOUCH_MOUSEID && pinching_) break;  // a pinch's finger taps nothing
+      if (e.button.button == SDL_BUTTON_RIGHT && placingLights() && !devui.wantsMouse() &&
+          !panel_.covers(e.button.x, e.button.y)) {
+        int w = 0, h = 0;
+        SDL_GetWindowSize(window, &w, &h);
+        if (w > 0 && h > 0) log::info("{}", lightTool_.removeAt(e.button.x / w, e.button.y / h));
+        break;
+      }
       // A finger leaves no hover, so ImGui's "wants the mouse" is still last tap's
       // (on a button): a touch is the UI's only on the buttons, or with the console open.
       if (e.button.button != SDL_BUTTON_LEFT ||
@@ -315,6 +331,11 @@ void Game::handleEvent(const SDL_Event& e) {
       }
       int ww = 0, wh = 0;
       SDL_GetWindowSize(window, &ww, &wh);
+      if (placingLights() && panel_.covers(e.button.x, e.button.y)) break;  // the pointer only just got there
+      if (placingLights()) {  // a light goes there (or the one there is picked), instead of a walk
+        if (ww > 0 && wh > 0) log::info("{}", lightTool_.press(e.button.x / ww, e.button.y / wh));
+        break;
+      }
       if (smoke_.takeArmed()) {  // a readied cast goes where it's tapped, instead of a walk
         if (ww > 0 && wh > 0) {
           if (const std::optional<Cell> tile = pickAt(e.button.x / ww, e.button.y / wh)) {
@@ -395,6 +416,11 @@ void Game::drawUi() {
     devui.drawLoading(loadingZone_, static_cast<float>(loadingAlpha_));
     if (!pendingLoad_.empty()) ++loadingShown_;
   }
+  if (placingLights()) {
+    const auto [w, h] = host_.targetSize();
+    lightTool_.drawUi(rig_.viewProjection(h ? static_cast<double>(w) / h : 1.0),
+                      !touchPointer_ && SDL_GetMouseFocus() == host_.window && !devui.wantsMouse() ? mousePoint() : std::nullopt);
+  }
   panel_.draw([this] { editor_.drawPanel(icons_, art_.terrain(), art_.terrainGeneration()); });
   editor_.drawUi();
   if (!editor_.on()) {
@@ -431,6 +457,7 @@ void Game::reload(long long frame) {
     rigLoads_ = world_.loads();
     smoke_.clear();  // its cells were the last zone's
     editor_.zoneLoaded();
+    lightTool_.zoneLoaded();
     player_.remove();
     const std::string spawnName = std::exchange(exitSpawn_, "start");
     if (const Spawn* start = world_.spawn(spawnName)) {
@@ -511,7 +538,7 @@ void Game::scene(double frameSeconds) {
   player_.pop = std::max(0.0, player_.pop - dt * 4);
   std::optional<std::pair<double, double>> pointer = player_.hoverPoint;
   // A finger leaves the mouse where it lifted: no hover from it (the border would stay on that bit of the screen).
-  if (!pointer && host_.windowed && !touchPointer_ && SDL_GetMouseFocus() == host_.window && !host_.devui.wantsMouse()) {
+  if (!pointer && host_.windowed && !touchPointer_ && !placingLights() && SDL_GetMouseFocus() == host_.window && !host_.devui.wantsMouse()) {
     pointer = mousePoint();
   }
   const std::optional<GridSpot> hovered = player_.pop > 0             ? std::optional<GridSpot>(player_.popSpot)

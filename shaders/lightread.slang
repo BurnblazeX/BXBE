@@ -21,8 +21,8 @@ struct LightGrid {
 [[vk::binding(2, 0)]] ConstantBuffer<LightGrid> grid;
 [[vk::binding(6, 0)]] Sampler3D<float4> boxTint;
 // The lights (boxlight.slang lampMain): their list (lampcommon.slang has the
-// layout) and their light, laid out as the bricks (rgb; a what the sprites
-// and rigs leave of it, lampCardMain).
+// layout) and their light, laid out as the bricks in the lower half of its
+// layers, and past the sprites and rigs too in the upper (lampCardMain).
 [[vk::binding(9, 0)]] StructuredBuffer<float4> lamps;
 [[vk::binding(10, 0)]] Sampler3D<float4> lampLight;
 #include "lampcommon.slang"
@@ -106,20 +106,18 @@ float sharpenSun(float v, float3 u, float3 at, float3 n) {
 // were (a slope's plane over a step), a cell further out. Off the region:
 // unshadowed and open, and unlit by the lights. sun its colour through glass;
 // lamp the lights' irradiance (no N.L: they light what sees them), past the
-// blocks but not the sprites and rigs; lampSeen what those leave of it (a
-// rig's and a sprite's own light don't take it: their feet are in their own shadow).
+// blocks, and with lampShadows past the sprites and rigs (not for a rig's or a
+// sprite's own light: their feet are in their own shadow).
 struct BoxLit {
   float3 sun;
   float sky;
   float3 lamp;
-  float lampSeen;
 };
-BoxLit boxLitAt(float3 p, float3 n, bool tint = true, bool sharpen = true) {
+BoxLit boxLitAt(float3 p, float3 n, bool tint = true, bool sharpen = true, bool lampShadows = false) {
   BoxLit out;
   out.sun = float3(1.0, 1.0, 1.0);
   out.sky = 1.0;
   out.lamp = float3(0.0, 0.0, 0.0);
-  out.lampSeen = 1.0;
   const float cell = 1.0 / grid.origin.w;
   float3 u = cellAt(p + n * (cell * 0.5));
   const float3 last = float3(grid.blocks.xyz * grid.blocks.w) - 0.5;
@@ -139,9 +137,9 @@ BoxLit boxLitAt(float3 p, float3 n, bool tint = true, bool sharpen = true) {
   out.sun *= k;
   out.sky = a.g * k;
   if (has && lamps[0].x > 0.5 && lampNear(u)) {
-    const float4 l = lampLight.SampleLevel(at, 0.0);
-    out.lamp = l.rgb * (k * lamps[0].y);
-    out.lampSeen = saturate(l.a * k);
+    // (A brick's border keeps the filter in its half.)
+    const float3 to = float3(at.xy, (at.z + (lampShadows ? 1.0 : 0.0)) * 0.5);
+    out.lamp = lampLight.SampleLevel(to, 0.0).rgb * (k * lamps[0].y);
   }
   return out;
 }

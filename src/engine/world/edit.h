@@ -8,6 +8,7 @@
 // tile, or which placed model's cube (raycastWorld) - whether a model's cubes
 // fit where no other model's are (ModelOccupancy), a model's states, and the
 // edit history that undoes and redoes whole edits.
+#include <functional>
 #include <array>
 #include <cstdint>
 #include <deque>
@@ -57,9 +58,11 @@ struct WorldHit {
 };
 // The first part box or model cube (not a light) the ray enters within
 // maxMetres, smoke parts too (World::rawBlock: part indexes the raw block). Part boxes are the tile's boxes (partBoxes: a slope its
-// staircase); cubes in world texels.
+// staircase); cubes in world texels. skip: tiles passed through, and the
+// models' cubes in them (an interior's lifted ones).
 std::optional<WorldHit> raycastWorld(const World& world, const ModelPlacements* models, const Vec3& origin,
-                                     const Vec3& dir, double maxMetres = 400);
+                                     const Vec3& dir, double maxMetres = 400,
+                                     const std::function<bool(int x, int y, int z)>& skip = {});
 
 // --- Where models are: the Grid cells their cubes take ---
 //

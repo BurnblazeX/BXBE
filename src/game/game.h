@@ -38,6 +38,7 @@
 #include "game/body.h"
 #include "engine/common.h"
 #include "engine/tools/editor.h"
+#include "engine/tools/light_tool.h"
 #include "engine/host.h"
 #include "game/interior_lift.h"
 #include "engine/models.h"
@@ -85,6 +86,8 @@ class Game {
   // The mouse as a point of the picture, while it's over the window.
   std::optional<std::pair<double, double>> mousePoint() const;
   bool following() const { return player_.present && !player_.freeCam; }
+  // The light tool has the mouse: it's on, its tab showing.
+  bool placingLights() const { return lightTool_.on && !editor_.on() && panel_.open() && panel_.tab() == SidePanel::Tab::Debug; }
   void addDebugSections();  // the side panel's Debug tab (debug_panel.cpp)
 
   Host& host_;
@@ -149,6 +152,7 @@ class Game {
   Interactions interactions_;
   Npcs npcs_;  // the zone's other characters (game/npcs.h)
   Editor editor_;
+  LightTool lightTool_;
   PanelIcons icons_;
   SidePanel panel_;
   DebugViews views_;

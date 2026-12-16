@@ -67,24 +67,50 @@ bool Lights::add(const Light& light) {
 }
 
 bool Lights::removeOn(const Cell& tile) {
-  const auto it = std::find_if(placed_.begin(), placed_.end(), [&](const Light& l) { return l.tile == tile; });
+  const auto it = std::find_if(placed_.begin(), placed_.end(), [&](const Light& l) { return !l.grid && l.tile == tile; });
   if (it == placed_.end()) return false;
   placed_.erase(it);
-  ++revision_, ++walkRevision_, ++fixedRevision_;
-  refresh();
+  placedChanged();
   return true;
 }
 
 const Light* Lights::on(const Cell& tile) const {
   for (const Light& l : placed_) {
-    if (l.tile == tile) return &l;
+    if (!l.grid && l.tile == tile) return &l;
   }
   return nullptr;
 }
 
 void Lights::clear() {
-  if (placed_.empty()) return;
-  placed_.clear();
+  if (std::erase_if(placed_, [](const Light& l) { return !l.grid; })) placedChanged();
+}
+
+bool Lights::put(const Light& light) {
+  const auto it = std::find_if(placed_.begin(), placed_.end(), [&](const Light& l) { return l.grid && l.grid == light.grid; });
+  if (it == placed_.end()) return add(light);
+  *it = light;
+  placedChanged();
+  return true;
+}
+
+const Light* Lights::in(const std::array<int, 3>& cell) const {
+  for (const Light& l : placed_) {
+    if (l.grid == cell) return &l;
+  }
+  return nullptr;
+}
+
+bool Lights::removeIn(const std::array<int, 3>& cell) {
+  if (!std::erase_if(placed_, [&](const Light& l) { return l.grid == cell; })) return false;
+  placedChanged();
+  return true;
+}
+
+void Lights::clearGrid() {
+  if (std::erase_if(placed_, [](const Light& l) { return l.grid.has_value(); })) placedChanged();
+}
+
+void Lights::placedChanged() {
   ++revision_, ++walkRevision_, ++fixedRevision_;
   refresh();
 }

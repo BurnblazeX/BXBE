@@ -121,6 +121,7 @@ add_library(bxbe_engine STATIC
   src/engine/render/atmosphere.cpp
   src/engine/render/skylight.cpp
   src/engine/render/boxlight.cpp
+  src/engine/render/flood.cpp
   src/engine/render/field.cpp
   src/engine/render/field_band.cpp
   src/engine/render/field_pass.cpp
@@ -130,6 +131,7 @@ add_library(bxbe_engine STATIC
   src/engine/render/icons.cpp
   src/engine/models.cpp
   src/engine/tools/editor.cpp
+  src/engine/tools/light_tool.cpp
   src/engine/tools/overlay.cpp
   src/engine/tools/debug_views.cpp
   src/engine/tools/editor_panel.cpp
@@ -310,7 +312,7 @@ add_executable(bxbe_tests tests/main.cpp tests/tier_tests.cpp tests/store_tests.
                           tests/perf_tests.cpp tests/smoke_tests.cpp tests/model_tests.cpp
                           tests/interior_tests.cpp tests/edit_tests.cpp tests/icon_tests.cpp
                           tests/tree_tests.cpp tests/field_tests.cpp tests/sky_tests.cpp tests/rig_tests.cpp tests/gait_tests.cpp tests/mirror_tests.cpp
-                          tests/rt_tests.cpp tests/job_tests.cpp
+                          tests/rt_tests.cpp tests/job_tests.cpp tests/flood_tests.cpp
                           tests/rules_tests.cpp src/game/rules.cpp)
 target_link_libraries(bxbe_tests PRIVATE bxbe_engine doctest::doctest)
 target_compile_definitions(bxbe_tests PRIVATE BXBE_SOURCE_DIR="${CMAKE_SOURCE_DIR}")

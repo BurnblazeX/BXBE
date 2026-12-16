@@ -59,6 +59,7 @@ bool FieldLights::record(VkCommandBuffer cmd, const Lights* lights, bool on, con
     for (const Light& l : lights->all()) {
       Entry f;
       f.key = &l == carried ? std::string("carried")
+                            : l.grid        ? std::format("grid {} {} {}", (*l.grid)[0], (*l.grid)[1], (*l.grid)[2])
                             : std::format("{} {} {} {}", l.kind, l.tile.x, l.tile.y, l.tile.z);
       f.light = l;
       const Vec3 d = l.at - at;

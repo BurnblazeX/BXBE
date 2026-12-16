@@ -606,6 +606,11 @@ void DevUi::drawOverlayLines(const std::vector<std::array<float, 4>>& segments, 
   for (const auto& s : segments) dl->AddLine(ImVec2(s[0], s[1]), ImVec2(s[2], s[3]), colour, width);
 }
 
+uint32_t DevUi::drawColour(float r, float g, float b) const {
+  const auto c = [this](float v) { return linear_ ? srgbToLinear(v) : v; };
+  return ImGui::ColorConvertFloat4ToU32(ImVec4(c(r), c(g), c(b), 1));
+}
+
 void DevUi::drawOverlayText(float x, float y, const std::string& text) {
   ImDrawList* dl = ImGui::GetForegroundDrawList();
   const ImVec2 size = ImGui::CalcTextSize(text.c_str());
