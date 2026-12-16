@@ -196,11 +196,11 @@ int2 artPixel(int2 t, uint d) {
 // The face lit: its art's colour (alpha in a) under the light.
 // Parts of the shading left out, for profiling (terrain_skip): each alone
 // shows what it costs in gpuprofile.
-static const uint kSkipSpriteShadow = 1;  // the cards' tests (spriteSunCells, lampCards)
+static const uint kSkipSpriteShadow = 1;  // the cards' shadows
 static const uint kSkipTint = 2;          // the sun's colour through glass
 static const uint kSkipBoxLight = 4;      // the box light's reads
 static const uint kSkipArt = 8;           // the texture read
-static const uint kSkipLampCards = 16;    // the cards' tests against the lights only (lampCards)
+static const uint kSkipLampCards = 16;    // the cards' shadows from the lights only
 static const uint kSkipEdges = 32;        // the sun's shadow edges sharpened (lightread.slang sharpenSun)
 static const uint kSkipFarArt = 4096;     // the art's far filtering (artFiltered)
 static const uint kSkipPbr = 8192;        // PBR's maps and highlights (pbr.slang)
@@ -362,6 +362,7 @@ float4 shade(VertexOut in) {
   lit.sun = float3(1.0, 1.0, 1.0);
   lit.sky = 1.0;
   lit.lamp = float3(0.0, 0.0, 0.0);
+  lit.lampSeen = 1.0;
   if ((uint(params.light.z) & 1u) != 0 && (skip & kSkipBoxLight) == 0) lit = boxLitAt(texelCentre(in.world, n), n, (skip & kSkipTint) == 0, (skip & kSkipEdges) == 0);
   if (kFieldSun && !gDeferSun && clouds.head.y > 0.5) lit.sky *= smokeSky(texelCentre(in.world, n), n);  // uncached Tier B: the smoke over it
   float3 ambient = skyIrradiance(pb.n) * (ao * pb.ao * rigSky * kAmbientDiffuse * lerp(params.light.y, 1.0, lit.sky));
@@ -397,9 +398,7 @@ float4 shade(VertexOut in) {
       }
     }
   }
-  if (any(lit.lamp > 0.0) && anyCasters() && (skip & (kSkipSpriteShadow | kSkipLampCards)) == 0) {
-    lit.lamp *= lampCards(texelCentre(in.world, n), n);
-  }
+  if ((skip & (kSkipSpriteShadow | kSkipLampCards)) == 0) lit.lamp *= lit.lampSeen;
   if (kFieldSun && (gDeferSun || fieldLampList[0].x > 0.5) && (skip & kSkipBoxLight) == 0) {
     // Tier B's lights through the field (fieldlamp.slang), with the cards;
     // the texel cache's after (texellamp.slang).

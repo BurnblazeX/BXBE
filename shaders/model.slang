@@ -140,6 +140,7 @@ float4 shadeModel(VertexOut in) {
   lit.sun = float3(1.0, 1.0, 1.0);
   lit.sky = 1.0;
   lit.lamp = float3(0.0, 0.0, 0.0);
+  lit.lampSeen = 1.0;
   if ((uint(params.light.z) & 1u) != 0 && (uint(params.debug.x) & 4u) == 0) lit = boxLitAt(texelCentre(in.world, n), n);
   const float3 at = texelCentre(in.world, n);
   // PBR (pbr.slang): the face's frame is its pixel map's (the atlas's columns
@@ -184,7 +185,7 @@ float4 shadeModel(VertexOut in) {
       }
     }
   }
-  if (any(lit.lamp > 0.0) && anyCasters() && (uint(params.debug.x) & 1u) == 0) lit.lamp *= lampCards(at, n);
+  if ((uint(params.debug.x) & (1u | 16u)) == 0) lit.lamp *= lit.lampSeen;
   if (kFieldSun && (gDeferSun || fieldLampList[0].x > 0.5) && (uint(params.debug.x) & 4u) == 0) {
     // Tier B (fieldlamp.slang); the texel cache's after (texellamp.slang).
     const bool lampCards = anyCasters() && (uint(params.debug.x) & 1u) == 0;

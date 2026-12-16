@@ -59,6 +59,7 @@ class LightVolume {
   // What a frame's walks did: what's lit by it lights again (full: all of it, else a slice).
   struct Walked {
     bool relight = false, full = false, walked = false, lampsChanged = false;
+    bool lampsWalked = false;  // what the lights' texture gives changed (lampsChanged: or only their list)
   };
   // Waits for its jobs (jobs::async's futures don't as they go).
   ~LightVolume();
@@ -85,6 +86,7 @@ class LightVolume {
   void beginFrame() { ++recordCount_; }
   Walked record(VkCommandBuffer cmd, bool newList, bool inside);
   void recordCards(VkCommandBuffer cmd, const std::vector<float>& cards, size_t count, int feetRow);
+  void recordLampCards(VkCommandBuffer cmd, const std::vector<float>& cards, size_t count, int feetRow);
 
   bool made() const { return light_ != VK_NULL_HANDLE; }
   bool ready() const { return lightReady_; }  // walked at least once
@@ -97,7 +99,7 @@ class LightVolume {
 
   // Its kernels (TerrainPass::buildPipeline makes them); the carry's: without them a moved window is walked whole.
   VkPipeline skyPipeline = VK_NULL_HANDLE, sunPipeline = VK_NULL_HANDLE, composePipeline = VK_NULL_HANDLE;
-  VkPipeline lampPipeline = VK_NULL_HANDLE, cardPipeline = VK_NULL_HANDLE;
+  VkPipeline lampPipeline = VK_NULL_HANDLE, cardPipeline = VK_NULL_HANDLE, lampCardPipeline = VK_NULL_HANDLE;
   VkPipeline carryBricksPipeline = VK_NULL_HANDLE, carryRunsPipeline = VK_NULL_HANDLE;
 
  private:
@@ -180,6 +182,9 @@ class LightVolume {
   void recordWalks(VkCommandBuffer cmd);
   bool makeLampImage(bool full, PreBuffers* made = nullptr);
   bool recordLamps(VkCommandBuffer cmd);  // true when the lights were walked or their list changed
+  // The bound kernel over a box's cells (its z rows are a run of the list; the
+  // shader skips those outside it): how many it goes through.
+  uint32_t dispatchBox(VkCommandBuffer cmd, WalkPush push, const CellBox& box);
 
   Gpu* gpu_ = nullptr;
   WorldSets* sets_ = nullptr;
@@ -259,6 +264,18 @@ class LightVolume {
   uint64_t lampsUploaded_ = UINT64_MAX, lampsWalked_ = UINT64_MAX, lampSmoke_ = UINT64_MAX;
   uint32_t lampCursor_ = 0;  // where the slices go on from while a cloud rolls out
   float lampStrength_ = -1;
+  // The carried light moved alone: only its walks, over the cells it reaches
+  // now and those it did (lampCarriedBox_, global light cells).
+  uint64_t lampsFixed_ = UINT64_MAX;
+  bool walkCarried_ = false, lampsWalkedNow_ = false;
+  std::optional<CellBox> lampCarriedBox_;
+  // The casters' shadows from the lights (recordLampCards): what they were
+  // last laid by, the cells that may be shaded (global), and whether a walk
+  // has laid the light without them since.
+  std::vector<float> lastLampCards_;
+  std::vector<CellBox> lampBoxes_;
+  bool lampCardsDirty_ = true;
+  uint64_t lampWalks_ = 0, lampWalkCells_ = 0, lampCardPasses_ = 0, lampCardCells_ = 0;  // boxlight_stats
   size_t lampCount_ = 0;
   VkImage light_ = VK_NULL_HANDLE;
   VmaAllocation lightMemory_ = VK_NULL_HANDLE;

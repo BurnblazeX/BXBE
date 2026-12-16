@@ -61,7 +61,7 @@ void Lights::refresh() {
 bool Lights::add(const Light& light) {
   if (placed_.size() + models_.size() + (carried_ ? 1 : 0) >= kMax) return false;
   placed_.push_back(light);
-  ++revision_, ++walkRevision_;
+  ++revision_, ++walkRevision_, ++fixedRevision_;
   refresh();
   return true;
 }
@@ -70,7 +70,7 @@ bool Lights::removeOn(const Cell& tile) {
   const auto it = std::find_if(placed_.begin(), placed_.end(), [&](const Light& l) { return l.tile == tile; });
   if (it == placed_.end()) return false;
   placed_.erase(it);
-  ++revision_, ++walkRevision_;
+  ++revision_, ++walkRevision_, ++fixedRevision_;
   refresh();
   return true;
 }
@@ -85,13 +85,13 @@ const Light* Lights::on(const Cell& tile) const {
 void Lights::clear() {
   if (placed_.empty()) return;
   placed_.clear();
-  ++revision_, ++walkRevision_;
+  ++revision_, ++walkRevision_, ++fixedRevision_;
   refresh();
 }
 
 void Lights::setModelLights(std::vector<Light> lights) {
   models_ = std::move(lights);
-  ++revision_, ++walkRevision_;
+  ++revision_, ++walkRevision_, ++fixedRevision_;
   refresh();
 }
 

@@ -291,6 +291,8 @@ bool TexelCache::buildKernels(const ShaderLibrary& shaders, const PipelineCache&
                             std::pair{"texel.caspick", &casPickPipeline_}, std::pair{"texel.cas1", &cas1Pipeline_},
                             std::pair{"texel.cas2", &cas2Pipeline_}, std::pair{"texel.gilight", &giLightPipeline_},
                             std::pair{"texel.gi", &giPipeline_}}) {
+    // Phones: no traced reflections nor traced glass (TexelCache::kPhoneTierB).
+    if (kPhoneTierB && (slot == &texelReflectPipeline_ || slot == &texelReflectResolvePipeline_ || slot == &texelGlassPipeline_)) continue;
     cp.stage.module = shaders.module(name);
     cp.stage.pSpecializationInfo = scaleSpecialization();
     cp.layout = sunLayout_;

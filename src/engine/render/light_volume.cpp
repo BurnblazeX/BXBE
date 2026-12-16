@@ -14,6 +14,7 @@
 #include <cmath>
 #include <cstring>
 #include <format>
+#include <numbers>
 #include <set>
 #include <span>
 #include <tuple>
@@ -560,12 +561,14 @@ bool LightVolume::installLight(BoxLightBuild build, uint64_t revision, bool carr
     VkBufferCreateInfo bi{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
     bi.size = cells * sizeof(uint32_t);
     bi.usage = kCellBufferUsage;
+    VkBufferCreateInfo twice = bi;  // the lights': all of them, then without the carried one
+    twice.size = 2 * bi.size;
     VmaAllocationCreateInfo ai{};
     ai.usage = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE;
     if (!(made.take(P::SunWalked, &sunWalkedBuffer_, &sunWalkedMemory_) ||
           vmaCreateBuffer(gpu_->allocator, &bi, &ai, &sunWalkedBuffer_, &sunWalkedMemory_, nullptr) == VK_SUCCESS) ||
         !(made.take(P::LampWalked, &lampWalkedBuffer_, &lampWalkedMemory_) ||
-          vmaCreateBuffer(gpu_->allocator, &bi, &ai, &lampWalkedBuffer_, &lampWalkedMemory_, nullptr) == VK_SUCCESS) ||
+          vmaCreateBuffer(gpu_->allocator, &twice, &ai, &lampWalkedBuffer_, &lampWalkedMemory_, nullptr) == VK_SUCCESS) ||
         !(made.take(P::Carded, &cardedBuffer_, &cardedMemory_) ||
           makeBuffer(gpu_->allocator, cells * sizeof(uint32_t), kCellBufferUsage, std::vector<uint32_t>(cells, 0).data(),
                      &cardedBuffer_, &cardedMemory_))) {
@@ -878,11 +881,11 @@ bool LightVolume::moveWindow(uint64_t revision) {
     make(PreBuffers::Carded, cells, kCellBufferUsage, zeros.data());
     {
       VkBufferCreateInfo bi{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
-      bi.size = cells * sizeof(uint32_t);
       bi.usage = kCellBufferUsage;
       VmaAllocationCreateInfo ai{};
       ai.usage = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE;
       for (int i : {int(PreBuffers::SunWalked), int(PreBuffers::LampWalked)}) {
+        bi.size = (i == PreBuffers::LampWalked ? 2 : 1) * cells * sizeof(uint32_t);  // as installLight's
         if (vmaCreateBuffer(allocator, &bi, &ai, &m.buffer[i], &m.memory[i], nullptr) != VK_SUCCESS) m.buffer[i] = VK_NULL_HANDLE;
       }
     }
@@ -1009,7 +1012,7 @@ LightVolume::Walked LightVolume::record(VkCommandBuffer cmd, bool newList, bool 
     lampsChanged = recordLamps(cmd);
   }
   if (lampsChanged) relight = fullLight = true;
-  return {relight, fullLight, walked, lampsChanged};
+  return {relight, fullLight, walked, lampsChanged, lampsWalkedNow_};
 }
 
 void LightVolume::recordWalks(VkCommandBuffer cmd) {
@@ -1167,6 +1170,7 @@ bool LightVolume::makeLampImage(bool full, PreBuffers* made) {
 // their strength change; walked when they or the world do, or the smoke is
 // cast or cleared, and a slice a frame (a tick's worth) while it rolls out.
 bool LightVolume::recordLamps(VkCommandBuffer cmd) {
+  lampsWalkedNow_ = false;
   if (!light_ || !lamp_ || !lampsBuffer_) return false;
   bool changed = false;
   constexpr VkPipelineStageFlags kReaders = VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT;
@@ -1204,9 +1208,14 @@ bool LightVolume::recordLamps(VkCommandBuffer cmd) {
     b.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
     b.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
     vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, kReaders, 0, 0, nullptr, 1, &b, 0, nullptr);
-    // A new list (a new region) or lights added, taken away or moved a light cell: walked again.
-    if (lampsUploaded_ == UINT64_MAX || walkRevision != lampsWalked_) walkLamps_ = true;
+    // A new list (a new region) or lights added or taken away: all walked
+    // again; the carried one lit, put out or moved a light cell: its own walks.
+    const uint64_t fixedRevision = scene_.lights ? scene_.lights->fixedRevision() : 0;
+    if (lampsUploaded_ == UINT64_MAX || fixedRevision != lampsFixed_) walkLamps_ = true;
+    else if (walkRevision != lampsWalked_) walkCarried_ = true;
     lampsWalked_ = walkRevision;
+    lampsFixed_ = fixedRevision;
+    if (strength != lampStrength_) lampsWalkedNow_ = true;
     lampsUploaded_ = revision;
     changed = true;
     lampStrength_ = strength;
@@ -1238,34 +1247,151 @@ bool LightVolume::recordLamps(VkCommandBuffer cmd) {
     if (lampCount_) walkLamps_ = true;
     lampSmoke_ = smokeRevision;
   }
-  const bool grow = !walkLamps_ && lampCount_ && scene_.smoke->clouds() && scene_.smoke->clouds()->growing(scene_.smoke->now());
+  const bool grow = !walkLamps_ && !walkCarried_ && lampCount_ && scene_.smoke->clouds() && scene_.smoke->clouds()->growing(scene_.smoke->now());
   // Only the box light's reads take the walked light (Tier C): Tier B's
   // lights are the field's (fieldlamp.slang), so it waits, still due, until
   // the box light is on.
-  if ((!walkLamps_ && !grow) || !lampPipeline || !cellCount_ || !scene_.frame->boxLight) return changed;
-  const uint32_t n = walkLamps_ ? cellCount_ : scene_.smoke->slice(cellCount_);
+  if ((!walkLamps_ && !walkCarried_ && !grow) || !lampPipeline || !cellCount_ || !scene_.frame->boxLight) return changed;
   // The last frames' reads (the draws, the room meter) are done before the walk writes over them.
   ib.oldLayout = ib.newLayout = VK_IMAGE_LAYOUT_GENERAL;
   ib.srcAccessMask = 0;
   ib.dstAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
   vkCmdPipelineBarrier(cmd, kReaders, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 0, nullptr, 0, nullptr, 1, &ib);
+  const Light* carried = scene_.lights ? scene_.lights->carried() : nullptr;
+  std::optional<CellBox> reach;  // the cells the carried one reaches
+  if (CellBox b{}; carried && lampReachBox(region_, carried->at, carried->reachMetres(), b[0], b[1])) {
+    for (auto& end : b) {
+      for (int a = 0; a < 3; ++a) end[a] += region_.box0[a];
+    }
+    reach = b;
+  }
   WalkPush push = walkPush(scene_.frame->sunDir, scene_.smoke->count());
   push.glass[1] = lampFull_ ? 1 : 0;  // the texture is there to write
-  push.glass[2] = static_cast<int32_t>(walkLamps_ ? 0 : lampCursor_ % cellCount_);
-  push.glass[3] = static_cast<int32_t>(n);
-  lampCursor_ = walkLamps_ ? 0 : (lampCursor_ + n) % cellCount_;
+  push.room0[0] = carried ? 1.0f : 0.0f;
   const VkDescriptorSet walkSets[2] = {sets_->bound(sets_->walk), sets_->bound(sets_->smoke)};
   vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, sets_->walkLayout, 0, 2, walkSets, 0, nullptr);
-  vkCmdPushConstants(cmd, sets_->walkLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(push), &push);
   vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, lampPipeline);
-  vkCmdDispatch(cmd, (n + kWalkGroup - 1) / kWalkGroup, 1, 1);
+  const bool walked = walkLamps_ || walkCarried_;
+  if (walkCarried_ && !walkLamps_) {
+    // Its cells now, and those it lit when last walked.
+    std::vector<CellBox> boxes;
+    if (reach) boxes.push_back(*reach);
+    if (lampCarriedBox_) boxes.push_back(*lampCarriedBox_);
+    push.room1[3] = 1.0f;
+    for (const CellBox& box : mergeByRows(std::move(boxes))) lampWalkCells_ += dispatchBox(cmd, push, box);
+    lampCarriedBox_ = reach;
+  } else {
+    const uint32_t n = walkLamps_ ? cellCount_ : scene_.smoke->slice(cellCount_);
+    push.glass[2] = static_cast<int32_t>(walkLamps_ ? 0 : lampCursor_ % cellCount_);
+    push.glass[3] = static_cast<int32_t>(n);
+    lampCursor_ = walkLamps_ ? 0 : (lampCursor_ + n) % cellCount_;
+    vkCmdPushConstants(cmd, sets_->walkLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(push), &push);
+    vkCmdDispatch(cmd, (n + kWalkGroup - 1) / kWalkGroup, 1, 1);
+    lampWalkCells_ += n;
+    // A slice leaves the other cells lit from where the carried one was.
+    if (walkLamps_ || !lampCarriedBox_) {
+      lampCarriedBox_ = reach;
+    } else if (reach) {
+      for (int a = 0; a < 3; ++a) {
+        (*lampCarriedBox_)[0][a] = std::min((*lampCarriedBox_)[0][a], (*reach)[0][a]);
+        (*lampCarriedBox_)[1][a] = std::max((*lampCarriedBox_)[1][a], (*reach)[1][a]);
+      }
+    }
+  }
+  ++lampWalks_;
   VkMemoryBarrier mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
   mb.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
   mb.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
   vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, kReaders, 0, 1, &mb, 0, nullptr, 0, nullptr);
-  const bool walked = walkLamps_;
-  walkLamps_ = false;
+  lampsWalkedNow_ = true;
+  lampCardsDirty_ = true;  // laid without the casters' shadows
+  walkLamps_ = walkCarried_ = false;
   return changed || walked;
+}
+
+uint32_t LightVolume::dispatchBox(VkCommandBuffer cmd, WalkPush push, const CellBox& box) {
+  if (zStarts_.size() != static_cast<size_t>(region_.dims[2]) + 1) return 0;
+  std::array<int, 3> lo{}, hi{};
+  for (int a = 0; a < 3; ++a) {
+    lo[a] = std::max(0, box[0][a] - region_.box0[a]);
+    hi[a] = std::min(region_.dims[a] - 1, box[1][a] - region_.box0[a]);
+    if (lo[a] > hi[a]) return 0;
+  }
+  const uint32_t from = zStarts_[lo[2]], to = zStarts_[hi[2] + 1];
+  if (to <= from) return 0;
+  push.glass[2] = static_cast<int32_t>(from);
+  push.glass[3] = static_cast<int32_t>(to - from);
+  for (int a = 0; a < 3; ++a) {
+    push.room0[1 + a] = static_cast<float>(lo[a]);
+    push.room1[a] = static_cast<float>(hi[a]);
+  }
+  vkCmdPushConstants(cmd, sets_->walkLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(push), &push);
+  vkCmdDispatch(cmd, (to - from + kWalkGroup - 1) / kWalkGroup, 1, 1);
+  return to - from;
+}
+
+// The cards' and rigs' shadows from the lights over the light cells
+// (boxlight.slang lampCardMain), when one of them or a light moved, or a walk
+// laid the light without them: over the cells they can shade, and those the
+// last pass may have left shaded. (In the pixel it was four segments against
+// every box for each one a torch in the hand lit: most of a Tier C frame.)
+void LightVolume::recordLampCards(VkCommandBuffer cmd, const std::vector<float>& cards, size_t count, int feetRow) {
+  if (!lampCardPipeline || !light_ || !lampFull_ || lampFresh_ || !cellCount_ || !scene_.frame->boxLight || !scene_.lights) return;
+  const std::vector<Light>& lights = scene_.lights->all();
+  // What the shadows hang on, to a 64th of a metre: a breath doesn't redo them every frame.
+  const auto near = [](double v) { return static_cast<float>(std::round(v * 64.0) / 64.0); };
+  std::vector<float> now;
+  now.reserve(cards.size() + 4 * lights.size());
+  for (const float v : cards) now.push_back(near(v));
+  for (const Light& l : lights) now.insert(now.end(), {near(l.at.x), near(l.at.y), near(l.at.z), near(l.reachMetres())});
+  if (!lampCardsDirty_ && now == lastLampCards_) return;
+
+  std::vector<CellBox> shadows;
+  const auto cast = [&](const Vec3& centre, double radius) {
+    for (const Light& l : lights) {
+      CellBox b{};
+      if (!lampShadowBox(region_, centre, radius, l.at, l.reachMetres(), b[0], b[1])) continue;
+      for (auto& end : b) {
+        for (int a = 0; a < 3; ++a) end[a] += region_.box0[a];
+      }
+      shadows.push_back(b);
+    }
+  };
+  const double side = kCardFramePixels / kSpritePixelsPerMetre;
+  for (size_t i = 0; i < count; ++i) {  // a card, whichever way it's turned
+    const float* c = &cards[4 * (1 + 2 * i)];
+    cast({c[0], c[1] - (kCardFramePixels - feetRow) / kSpritePixelsPerMetre + side / 2, c[2]}, side * std::numbers::sqrt2 / 2);
+  }
+  const size_t rigs = static_cast<size_t>(cards[2]), rigAt = static_cast<size_t>(cards[3]);
+  for (size_t i = 0; i < rigs; ++i) {
+    const float* c = &cards[4 * (rigAt + 2 * i)];
+    cast({c[0], c[1], c[2]}, c[3]);
+  }
+  shadows = mergeByRows(std::move(shadows));
+  std::vector<CellBox> boxes = shadows;
+  boxes.insert(boxes.end(), lampBoxes_.begin(), lampBoxes_.end());
+  boxes = mergeByRows(std::move(boxes));
+  lampBoxes_ = std::move(shadows);
+  lastLampCards_ = std::move(now);
+  lampCardsDirty_ = false;
+  if (boxes.empty()) return;
+
+  GPU_ZONE("lamp cards");
+  constexpr VkPipelineStageFlags kReaders = VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT;
+  VkMemoryBarrier mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+  mb.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+  mb.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
+  vkCmdPipelineBarrier(cmd, kReaders, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &mb, 0, nullptr, 0, nullptr);
+  const VkDescriptorSet walkSets[2] = {sets_->bound(sets_->walk), sets_->bound(sets_->smoke)};
+  vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, sets_->walkLayout, 0, 2, walkSets, 0, nullptr);
+  vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, lampCardPipeline);
+  WalkPush push = walkPush(scene_.frame->sunDir, scene_.smoke->count());
+  push.room0[0] = scene_.lights->carried() ? 1.0f : 0.0f;
+  for (const CellBox& box : boxes) lampCardCells_ += dispatchBox(cmd, push, box);
+  ++lampCardPasses_;
+  mb.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+  mb.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+  vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, kReaders, 0, 1, &mb, 0, nullptr, 0, nullptr);
 }
 
 // The cards' and rigs' sun shadows over the light cells; count: the sprites' cards at cards' front.
@@ -1416,9 +1542,10 @@ std::string LightVolume::stats() const {
                     1048576;
   return std::format(
       "box light: {} cells a block, {} x {} x {} cells, {} surface cells in {} bricks ({:.1f} MB), built in {:.0f} ms, "
-      "the sun walked {} times; {} card passes over {} cells{}{}{}",
+      "the sun walked {} times; {} card passes over {} cells; the lights walked {} times over {} cells, {} of their card passes "
+      "over {}{}{}{}",
       region_.n, d[0], d[1], d[2], cellCount_, brickCount_, mb * (1 + glassy_ + lampFull_), buildMs_, sunWalks_,
-      cardPasses_, cardCells_,
+      cardPasses_, cardCells_, lampWalks_, lampWalkCells_, lampCardPasses_, lampCardCells_,
       glassy_ ? ", glass tints the sun" : "",
       lampCount_ ? std::format(", {} light{}", lampCount_, lampCount_ == 1 ? "" : "s") : "",
       region_.clipped ? std::format("; the world is wider: a window of blocks x {}..{}, z {}..{}, moved {} times{}",

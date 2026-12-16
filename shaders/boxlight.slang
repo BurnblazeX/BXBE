@@ -22,9 +22,11 @@
 //         The fragments read it with the rest, filtered over the cells.
 //   lamp  the lights (world/lights.h): from each surface cell, a walk to every
 //         light in reach; the brightest that gets through, its colour at its
-//         drawn level (lampBand), into the lamp texture (laid
-//         out as lit; a its level) and a buffer (for the room meter). When the
-//         lights or the world change.
+//         drawn level (lampBand), into the lamp texture (laid out as lit)
+//         and a buffer (for the room meter). When the lights or the world
+//         change; the carried light's alone as it moves.
+//   lampcard  the sprites' and rigs' shadows from the lights, into the lamp
+//         texture's a, when they or a light move.
 
 #include "scale.slang"
 struct Params {
@@ -58,11 +60,12 @@ struct Params {
 [[vk::binding(11, 0)]] RWStructuredBuffer<uint> room;
 [[vk::binding(12, 0)]] [[vk::image_format("rgba8")]] RWTexture3D<float4> lampLit;  // the lights, laid out as lit
 [[vk::binding(13, 0)]] StructuredBuffer<float4> lamps;  // the lights (lampcommon.slang has the layout)
-[[vk::binding(14, 0)]] RWStructuredBuffer<uint> lampWalked;  // per cell: the lights, rgb and level a byte each
+[[vk::binding(14, 0)]] RWStructuredBuffer<uint> lampWalked;  // per cell: the lights, rgb and level a byte each; then per cell again, without the carried one
 // The sprites' shadow cards (terrain.slang's layout), their sheets, and per cell 1 where a card shadowed it.
 [[vk::binding(15, 0)]] StructuredBuffer<float4> cards;
 [[vk::binding(16, 0)]] Texture2DArray<float4> sheets;
 #include "rigshadow.slang"  // the rigs' boxes, after the cards
+#include "cardrow.slang"
 // Per surface cell, how much a sprite's card shades it, 0..255: eased toward
 // shaded or not over kCardFade (cardMain) while a neighbour's shaded, so a
 // shadow moves smoothly cell to cell; at once otherwise (no ghost).
@@ -348,50 +351,149 @@ void cardMain(uint3 id: SV_DispatchThreadID) {
   store(c, float4(grey, sky[i] * smokeSky(p, float3(0.0, 1.0, 0.0), 4u, 0u, false, false, true), 1.0, tinted), sun);
 }
 
-// The lights on cell c (its world point p): rgb the brightest that gets
-// there, each its colour at its drawn level through the blocks, glass and the
-// smoke (exp of minus the smoke's optical depth to it, as WebBXB's lights
-// took it); a the highest level (boxLamp in render/boxlight.cpp, smoke aside).
-float4 lampsOn(int3 c, float3 p) {
-  const int count = int(lamps[0].x);
-  float3 rgb = float3(0.0, 0.0, 0.0);
-  float level = 0.0;
-  for (int i = 0; i < count; ++i) {
-    const float4 a = lamps[1 + 2 * i], b = lamps[2 + 2 * i];
-    const float3 d = a.xyz - float3(c);
-    const float len = length(d);
-    if (len > b.w) continue;
-    const float k = lampBand(len, a.w, b.w, lamps[0].z, lamps[0].w);
-    if (k <= 0.0) continue;
-    const float3 dir = d / max(len, 1e-4);
-    float3 t = walk(c, dir, len);
-    if (t.x + t.y + t.z <= 0.0) continue;
-    t *= exp(-smokeAlong(p, dir, len * params.world.w, true).y);
-    rgb = max(rgb, b.rgb * k * t);
-    level = max(level, k);
+// Light i on cell c (its world point p) through the blocks, glass and the
+// smoke (exp of minus the smoke's optical depth to it, as WebBXB's lights took
+// it): its colour at its drawn level; a that level. 0 where it doesn't reach.
+float4 lampOne(int i, int3 c, float3 p) {
+  const float4 none = float4(0.0, 0.0, 0.0, 0.0);
+  const float4 a = lamps[1 + 2 * i], b = lamps[2 + 2 * i];
+  const float3 d = a.xyz - float3(c);
+  const float len = length(d);
+  if (len > b.w) return none;
+  const float k = lampBand(len, a.w, b.w, lamps[0].z, lamps[0].w);
+  if (k <= 0.0) return none;
+  const float3 dir = d / max(len, 1e-4);
+  float3 t = walk(c, dir, len);
+  if (t.x + t.y + t.z <= 0.0) return none;
+  t *= exp(-smokeAlong(p, dir, len * params.world.w, true).y);
+  return float4(b.rgb * k * t, k);
+}
+
+// The lights from `first` up to `end` of the list on cell c: the brightest
+// that gets there, and the highest level (boxLamp in render/boxlight.cpp,
+// smoke aside).
+float4 lampsFrom(int first, int end, int3 c, float3 p) {
+  float4 most = float4(0.0, 0.0, 0.0, 0.0);
+  for (int i = first; i < end; ++i) most = max(most, lampOne(i, c, p));
+  return most;
+}
+float4 lampsOn(int3 c, float3 p) { return lampsFrom(0, int(lamps[0].x), c, p); }
+
+uint packLamp(float4 v) {
+  const uint4 q = uint4(round(saturate(v) * 255.0));
+  return q.x | (q.y << 8) | (q.z << 16) | (q.w << 24);
+}
+float4 unpackLamp(uint v) {
+  return float4(float(v & 255u), float((v >> 8) & 255u), float((v >> 16) & 255u), float(v >> 24)) / 255.0;
+}
+
+// Cell c's light in the texture: rgb past the blocks, seen what the sprites and rigs leave of it.
+void storeLamp(int3 c, float3 rgb, float seen) {
+  for (int k = 0; k < 8; ++k) {
+    uint3 at;
+    if (texelOf(c, k, at)) lampLit[at] = float4(rgb, seen);
   }
-  return float4(rgb, level);
 }
 
 // The lights on the surface cells: all of them (glass.z 0, glass.w all), or
 // a slice while a cloud rolls out (from z, w of them, wrapping round).
-// glass.y 1 with the texture full size.
+// glass.y 1 with the texture full size. The carried light is the list's last
+// (room0.x 1 when there's one), and the others' light is kept apart (the
+// second half of lampWalked), so as it moves (room1.w 1) only its own walks
+// are done again, on the cells in the box room0.yzw to room1.xyz (its reach,
+// now and where it was), over what the others left there.
 [shader("compute")]
 [numthreads(64, 1, 1)]
 void lampMain(uint3 id: SV_DispatchThreadID) {
   if (int(id.x) >= params.glass.w) return;
-  const uint idx = (uint(params.glass.z) + id.x) % uint(params.size.w);
+  const uint n = uint(params.size.w);
+  const uint idx = (uint(params.glass.z) + id.x) % n;
   const int3 c = cellAt(cells[idx]);
-  const float4 lit = lampsOn(c, cellWorld(c));
-  const uint4 q = uint4(round(saturate(lit) * 255.0));
-  lampWalked[idx] = q.x | (q.y << 8) | (q.z << 16) | (q.w << 24);
+  const int count = int(lamps[0].x), others = count - int(params.room0.x);
+  const bool alone = params.room1.w > 0.5;
+  if (alone && (any(c < int3(params.room0.yzw)) || any(c > int3(params.room1.xyz)))) return;
+  const float3 p = cellWorld(c);
+  const uint kept = alone ? lampWalked[n + idx] : packLamp(lampsFrom(0, others, c, p));
+  if (!alone) lampWalked[n + idx] = kept;
+  const uint now = packLamp(max(unpackLamp(kept), lampsFrom(others, count, c, p)));
+  lampWalked[idx] = now;
   if (params.glass.y == 0) return;  // the texture is a texel (no lights yet)
-  const float3 rgb = lit.rgb;
-  const float level = lit.a;
-  for (int k = 0; k < 8; ++k) {
-    uint3 at;
-    if (texelOf(c, k, at)) lampLit[at] = float4(rgb, level);
+  storeLamp(c, unpackLamp(now).rgb, 1.0);
+}
+
+// Whether anything (a sprite's card turned to the light, showing the row it
+// sees; a rig's boxes) is between p and a light at L.
+bool lampShut(float3 p, float3 L) {
+  const float3 dir = L - p;
+  const float len = length(dir);
+  if (cards[0].z > 0.5 && len > 1e-4 && rigBlocks(p, dir / len, len)) return true;
+  const float side = 32.0, size = side / kPixelsPerMetre;  // a frame's pixels, and its metres
+  const int count = int(cards[0].x);
+  for (int i = 0; i < count; ++i) {
+    const float4 feet = cards[1 + 2 * i], frame = cards[2 + 2 * i];
+    const float2 to = L.xz - feet.xz;
+    const float flat = length(to);
+    if (flat < 1e-3) continue;
+    const float3 toward = float3(to.x, 0.0, to.y) / flat;
+    const float denom = dot(dir, toward);
+    if (abs(denom) < 1e-6) continue;
+    const float t = dot(feet.xyz - p, toward) / denom;
+    if (t <= 0.0 || t >= 1.0) continue;
+    const float3 hit = p + dir * t;
+    const float u = dot(hit - feet.xyz, float3(toward.z, 0.0, -toward.x)) / size + 0.5;
+    const float v = (hit.y - feet.y) / size + (side - frame.w) / side;
+    if (u < 0.0 || u >= 1.0 || v < 0.0 || v >= 1.0) continue;
+    const int2 pixel = int2(floor(float2(u, 1.0 - v) * side));
+    const int2 at = int2(int(frame.y), cardRowSeen(feet.w, int(frame.z), to)) * int(side) + clamp(pixel, 0, int(side) - 1);
+    if (sheets.Load(int4(at, int(frame.x), 0)).a >= 0.5) return true;
   }
+  return false;
+}
+
+// The sprites' and rigs' shadows from the lights, over the cells they can
+// reach (render/boxlight.h lampShadowBox: room0.yzw to room1.xyz, this
+// frame's and the last pass's), whenever a light or one of them moves: each
+// cell keeps the share of its light that's left past them. In a shadow what's
+// left is what the other lights bring there through the blocks: the kept walks
+// with only the carried one shut (room0.x 1 with one), else walked again. (A
+// light behind a wall once filled the shadow in as if the wall weren't there.)
+// A cell the walks left dark is passed over.
+[shader("compute")]
+[numthreads(64, 1, 1)]
+void lampCardMain(uint3 id: SV_DispatchThreadID) {
+  if (int(id.x) >= params.glass.w) return;
+  const uint n = uint(params.size.w);
+  const uint i = (uint(params.glass.z) + id.x) % n;
+  const int3 c = cellAt(cells[i]);
+  if (any(c < int3(params.room0.yzw)) || any(c > int3(params.room1.xyz))) return;
+  const uint w = lampWalked[i];
+  if ((w & 0xFFFFFFu) == 0u) return;
+  const float3 p = cellWorld(c);
+  const int count = int(lamps[0].x), others = count - int(params.room0.x);
+  uint shut[8] = {0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u};  // a bit a light (world/lights.h kMax 256)
+  bool othersShut = false, carriedShut = false;
+  for (int l = 0; l < count; ++l) {
+    const float4 a = lamps[1 + 2 * l];
+    if (length(a.xyz - float3(c)) >= lamps[2 + 2 * l].w) continue;
+    if (!lampShut(p, (a.xyz + params.world.xyz) * params.world.w)) continue;
+    shut[l >> 5] |= 1u << uint(l & 31);
+    if (l < others) othersShut = true;
+    else carriedShut = true;
+  }
+  const float3 all = unpackLamp(w).rgb;
+  float seen = 1.0;
+  if (othersShut || carriedShut) {
+    float3 open = float3(0.0, 0.0, 0.0);
+    if (!othersShut) {
+      open = unpackLamp(lampWalked[n + i]).rgb;
+    } else {
+      for (int l = 0; l < count; ++l) {
+        if (((shut[l >> 5] >> uint(l & 31)) & 1u) == 0u) open = max(open, lampOne(l, c, p).rgb);
+      }
+    }
+    seen = saturate((open.r + open.g + open.b) / (all.r + all.g + all.b));
+  }
+  storeLamp(c, all, seen);
 }
 
 [shader("compute")]

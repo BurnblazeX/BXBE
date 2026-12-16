@@ -256,6 +256,14 @@ bool cardShadowBox(const BoxRegion& region, const Vec3& feet, double feetRow, do
 bool rigShadowBox(const BoxRegion& region, const Vec3& centre, double radius, const Vec3& sunDir, std::array<int, 3>& lo,
                   std::array<int, 3>& hi);
 
+// The cells a light reaches. false: off the region.
+bool lampReachBox(const BoxRegion& region, const Vec3& light, double reach, std::array<int, 3>& lo, std::array<int, 3>& hi);
+// The cells a caster (the sphere round it, metres) can shade from a light:
+// the light's cone past the sphere, to its reach; all its reach with the
+// light in the sphere (a torch in the hand). false: out of its reach, or off the region.
+bool lampShadowBox(const BoxRegion& region, const Vec3& centre, double radius, const Vec3& light, double reach,
+                   std::array<int, 3>& lo, std::array<int, 3>& hi);
+
 // A box of cells, inclusive. Boxes sharing a z row made one, so each row of
 // the cells' list (boxZStarts) is gone over once, whatever they're of.
 using CellBox = std::array<std::array<int, 3>, 2>;

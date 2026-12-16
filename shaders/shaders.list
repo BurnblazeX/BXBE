@@ -35,6 +35,7 @@ smoke.field  smokefield.slang smokeMain compute a
 boxlight.room boxlight.slang roomMain compute
 boxlight.roomease boxlight.slang roomEase compute
 boxlight.lamp boxlight.slang lampMain compute
+boxlight.lampcard boxlight.slang lampCardMain compute
 boxcarry.bricks boxcarry.slang bricksMain compute
 boxcarry.runs boxcarry.slang runsMain compute
 smoke.vert   smoke.slang     vsMain  vertex

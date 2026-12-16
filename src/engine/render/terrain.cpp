@@ -642,6 +642,7 @@ bool TerrainPass::buildPipeline(const ShaderLibrary& shaders, const PipelineCach
     // The room meter, from the field (fieldroom.slang); the rigs' texels' light (rig.slang).
     for (auto [name, slot] : {std::pair{"room.field", &room_.fieldPipeline}, std::pair{"room.fieldease", &room_.fieldEasePipeline},
                               std::pair{"rig.light", &rigs_.lightPipeline}}) {
+      if (kPhoneTierB && slot == &rigs_.lightPipeline) continue;  // too big for Mali's compiler: the rigs light themselves as they draw
       cp.stage.module = shaders.module(name);
       VkPipeline made = VK_NULL_HANDLE;
       if (vkCreateComputePipelines(dev, cache.handle(), 1, &cp, nullptr, &made) != VK_SUCCESS) {
@@ -658,7 +659,8 @@ bool TerrainPass::buildPipeline(const ShaderLibrary& shaders, const PipelineCach
                             std::pair{"boxlight.compose", &box_.composePipeline},
                             std::pair{"boxlight.smoke", &smoke_.boxPipeline},
                             std::pair{"boxlight.room", &room_.pipeline}, std::pair{"boxlight.roomease", &room_.easePipeline},
-                            std::pair{"boxlight.lamp", &box_.lampPipeline}, std::pair{"boxlight.card", &box_.cardPipeline}}) {
+                            std::pair{"boxlight.lamp", &box_.lampPipeline}, std::pair{"boxlight.card", &box_.cardPipeline},
+                            std::pair{"boxlight.lampcard", &box_.lampCardPipeline}}) {
     VkComputePipelineCreateInfo cp{VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO};
     cp.stage = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO};
     cp.stage.stage = VK_SHADER_STAGE_COMPUTE_BIT;
@@ -885,7 +887,7 @@ LightVolume::Scene TerrainPass::boxScene() const {
 void TerrainPass::recordLeavesSmoke(VkCommandBuffer cmd) {
   leaves_.recordLight(cmd, frame_,
                       {.field = fieldSun_, .fieldChanges = fieldChanges_, .lampUploads = fieldLights_.uploads(), .boxMade = box_.made(),
-                       .walked = walked_.walked, .lampsChanged = walked_.lampsChanged, .skip = skip_});
+                       .walked = walked_.walked, .lampsChanged = walked_.lampsWalked, .skip = skip_});
   if (fieldSun_) {
     GPU_ZONE("smoke light");
     smoke_.recordFieldLight(cmd, frame_, newList_, fieldChanges_, fieldLights_.uploads(), texels_.giRan());
@@ -952,6 +954,7 @@ void TerrainPass::recordCards(VkCommandBuffer cmd) {
                          VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 0, nullptr, 1, &b,
                          0, nullptr);
     box_.recordCards(cmd, cards, count, spriteFeetRow_);  // over the light cells (Tier C)
+    box_.recordLampCards(cmd, cards, count, spriteFeetRow_);
   }
 }
 
@@ -1320,7 +1323,7 @@ void TerrainPass::destroy() {
   for (VkPipeline* p : {&pipeline_, &opaquePipeline_, &blendPipeline_, &glassDrawPipeline_, &glassTracedPipeline_, &spritePipeline_, &markerPipeline_, &outlinePipeline_, &pathPipeline_, &smoke_.pipeline, &box_.skyPipeline,
                         &box_.sunPipeline, &box_.composePipeline, &smoke_.boxPipeline, &room_.pipeline, &room_.easePipeline,
                         &room_.fieldPipeline, &room_.fieldEasePipeline,
-                        &box_.lampPipeline, &box_.cardPipeline, &models_.pipeline, &models_.blendPipeline, &models_.flamePipeline, &leaves_.pipeline, &leaves_.lightPipeline,
+                        &box_.lampPipeline, &box_.cardPipeline, &box_.lampCardPipeline, &models_.pipeline, &models_.blendPipeline, &models_.flamePipeline, &leaves_.pipeline, &leaves_.lightPipeline,
                         &smoke_.fieldPipeline,
                         &box_.carryBricksPipeline, &box_.carryRunsPipeline}) {
     if (*p) vkDestroyPipeline(dev, *p, nullptr);

@@ -34,6 +34,17 @@ struct TerrainFrame;
 struct WorldPush;
 struct WorldSets;
 
+// Phones run Tier B cut down (Tier B-): without the traced glass (it draws
+// blended) or the traced reflections. Mali's compiler (G615, r44p1) runs out of
+// memory on the glass's kernel and takes the game down, and the reflections'
+// rays fault the GPU every frame (a black screen). TerrainPass leaves out the
+// rigs' compute light too, for the compiler.
+#ifdef __ANDROID__
+inline constexpr bool kPhoneTierB = true;
+#else
+inline constexpr bool kPhoneTierB = false;
+#endif
+
 class TexelCache {
  public:
   // The pieces it reads, TerrainPass's, for its life.

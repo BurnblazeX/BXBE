@@ -9,10 +9,9 @@
 // boxes ride after the cards (rigshadow.slang).
 #include "scale.slang"
 #include "rigshadow.slang"
+#include "cardrow.slang"
 
 static const float kFrame = 32.0;
-static const float kCardPi = 3.14159265;
-static const int kRowFor[4] = {0, 3, 2, 1};  // render/sprites.cpp lpcRow: a facing on screen, LPC's row
 
 // The silhouette's distance at q (frame pixels, continuous; rows top-down),
 // in pixels: bilinear inside the frame, plus how far q is outside it.
@@ -31,7 +30,7 @@ float cardDistance(int layer, int2 frameAt, float2 q) {
 
 // Tier B's lights (fieldlamp.slang): what the cards leave at p of a flame at
 // q, radius r (metres). Each card upright at its feet, turned to the light,
-// showing the row it sees (as lampCards), hit analytically, softened as
+// showing the row it sees (as boxlight.slang lampShut), hit analytically, softened as
 // sunCards: the cone from p to the flame is r t wide at the card, t the share
 // of the way there. Then the rigs' boxes (rigshadow.slang rigSoft), the same cone.
 float lightCards(float3 p, float3 q, float r) {
@@ -57,11 +56,7 @@ float lightCards(float3 p, float3 q, float r) {
     const float v = (hit.y - feet.y) / size + (kFrame - frame.w) / kFrame;
     const float2 at = float2(u, 1.0 - v) * kFrame;
     if (any(at < -width) || any(at > kFrame + width)) continue;
-    int row = int(frame.z);
-    if (feet.w >= 0.0) {
-      const int turn = int(round(atan2(to.x, to.y) / (kCardPi * 0.5)));
-      row = kRowFor[(((int(feet.w) + turn) % 4) + 4) % 4];
-    }
+    const int row = cardRowSeen(feet.w, int(frame.z), to);
     const float d = cardDistance(int(frame.x), int2(int(frame.y), row) * int(kFrame), at);
     vis = min(vis, saturate((d - 0.5) / width));
     if (vis <= 0.0) return 0.0;

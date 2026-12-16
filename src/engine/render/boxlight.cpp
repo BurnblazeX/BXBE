@@ -894,6 +894,44 @@ bool rigShadowBox(const BoxRegion& region, const Vec3& centre, double radius, co
   return true;
 }
 
+namespace {
+// The cells whose centres a box in metres holds, a cell more all round, cut to the region.
+bool cellsIn(const BoxRegion& region, const std::array<double, 3>& mn, const std::array<double, 3>& mx, std::array<int, 3>& lo,
+             std::array<int, 3>& hi) {
+  const double cell = region.cellMetres();
+  for (int a = 0; a < 3; ++a) {
+    lo[a] = std::max(0, static_cast<int>(std::floor(mn[a] / cell - region.box0[a] - region.offset())) - 1);
+    hi[a] = std::min(region.dims[a] - 1, static_cast<int>(std::ceil(mx[a] / cell - region.box0[a] - region.offset())) + 1);
+    if (lo[a] > hi[a]) return false;
+  }
+  return true;
+}
+}  // namespace
+
+bool lampReachBox(const BoxRegion& region, const Vec3& light, double reach, std::array<int, 3>& lo, std::array<int, 3>& hi) {
+  return cellsIn(region, {light.x - reach, light.y - reach, light.z - reach}, {light.x + reach, light.y + reach, light.z + reach},
+                 lo, hi);
+}
+
+bool lampShadowBox(const BoxRegion& region, const Vec3& centre, double radius, const Vec3& light, double reach,
+                   std::array<int, 3>& lo, std::array<int, 3>& hi) {
+  const double d = centre.distanceTo(light);
+  if (d - radius >= reach) return false;
+  if (d <= radius * 1.05) return lampReachBox(region, light, reach, lo, hi);
+  // The cone is the spheres touching its sides: from the caster's own to the
+  // one that touches them at the reach.
+  const double sine = radius / d, far = std::max(d, reach / std::sqrt(1 - sine * sine)), farRadius = far * sine;
+  const double from[3] = {centre.x, centre.y, centre.z}, at[3] = {light.x, light.y, light.z};
+  std::array<double, 3> mn{}, mx{};
+  for (int a = 0; a < 3; ++a) {
+    const double to = at[a] + (from[a] - at[a]) / d * far;
+    mn[a] = std::max(std::min(from[a] - radius, to - farRadius), at[a] - reach);
+    mx[a] = std::min(std::max(from[a] + radius, to + farRadius), at[a] + reach);
+    if (mn[a] > mx[a]) return false;
+  }
+  return cellsIn(region, mn, mx, lo, hi);
+}
+
 std::vector<CellBox> mergeByRows(std::vector<CellBox> boxes) {
   std::sort(boxes.begin(), boxes.end(), [](const CellBox& a, const CellBox& b) { return a[0][2] < b[0][2]; });
   std::vector<CellBox> out;

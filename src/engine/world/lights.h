@@ -99,12 +99,14 @@ class Lights {
   uint64_t revision() const { return revision_; }
   // Changes with every light added or taken away, and the carried one moving kWalkStep.
   uint64_t walkRevision() const { return walkRevision_; }
+  // Changes with the others only: the carried one lit, moved or put out leaves it.
+  uint64_t fixedRevision() const { return fixedRevision_; }
 
  private:
   void refresh();
   std::vector<Light> placed_, models_, lights_;
   std::optional<Light> carried_;
-  uint64_t revision_ = 0, walkRevision_ = 0;
+  uint64_t revision_ = 0, walkRevision_ = 0, fixedRevision_ = 0;
   Vec3 walkedAt_;  // the carried light, when walkRevision_ last changed for it
 };
 

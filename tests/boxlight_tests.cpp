@@ -655,6 +655,37 @@ TEST_CASE("a rig's shadow box holds every cell it shades, the sun overhead too")
   CHECK_FALSE(rigShadowBox(r, centre, radius, Vec3{0.3, -0.5, 0.2}, lo, hi));
 }
 
+TEST_CASE("a lamp's shadow box holds every cell a caster shades from it") {
+  const World w = strip(0, 24, 0, 24);
+  const BoxRegion r = boxLightRegion(w, kLightCells);
+  const Vec3 centre{12 * kBlockMetres, 1.0, 12 * kBlockMetres};
+  const double radius = 1.1, cell = r.cellMetres(), reach = 12.0;
+  // In the sphere (a torch in the hand), at its side, near, far, above, and nearly out of reach.
+  for (const Vec3& off : {Vec3{0.4, 0.5, 0.3}, Vec3{1.12, 0, 0}, Vec3{-1.5, 0.6, 1.0}, Vec3{5, 1.5, -4}, Vec3{0.1, 3, 0}, Vec3{0, 1, 12.5}}) {
+    const Vec3 light = centre + off;
+    std::array<int, 3> lo{}, hi{};
+    REQUIRE(lampShadowBox(r, centre, radius, light, reach, lo, hi));
+    int outside = 0, inside = 0;
+    for (int z = 0; z < r.dims[2]; ++z)
+      for (int y = 0; y < r.dims[1]; ++y)
+        for (int x = 0; x < r.dims[0]; ++x) {
+          const Vec3 p{(x + r.box0[0] + r.offset()) * cell, (y + r.box0[1] + r.offset()) * cell, (z + r.box0[2] + r.offset()) * cell};
+          const Vec3 d = light - p;
+          const double len = d.length();
+          if (len >= reach) continue;
+          const Vec3 to = centre - p;
+          const double t = std::clamp((to.x * d.x + to.y * d.y + to.z * d.z) / std::max(len * len, 1e-9), 0.0, 1.0);
+          if ((to - d * t).length() > radius) continue;  // the way to the light misses the sphere
+          const bool in = x >= lo[0] && x <= hi[0] && y >= lo[1] && y <= hi[1] && z >= lo[2] && z <= hi[2];
+          (in ? inside : outside)++;
+        }
+    CHECK_MESSAGE(outside == 0, "light off ", off.x, " ", off.y, " ", off.z);
+    CHECK(inside > 0);
+  }
+  std::array<int, 3> lo{}, hi{};
+  CHECK_FALSE(lampShadowBox(r, centre, radius, centre + Vec3{0, 0, 14}, reach, lo, hi));
+}
+
 TEST_CASE("shadow boxes on the same rows are one, those apart stay apart") {
   const CellBox a{{{0, 0, 0}, {4, 4, 4}}}, b{{{50, 1, 4}, {60, 2, 9}}}, c{{{2, 0, 20}, {3, 1, 22}}};
   const std::vector<CellBox> out = mergeByRows({c, b, a});
