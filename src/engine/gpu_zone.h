@@ -20,6 +20,11 @@ tracy::VkCtx* gpuTracy();
 // overlapped zones took in their neighbours'). Slower; for measuring only.
 void setGpuSerial(bool on);
 void gpuSerialBarrier(VkCommandBuffer cmd);
+// No zones while it lives: commands for another queue than the graph's.
+struct GpuZonesOff {
+  GpuZonesOff();
+  ~GpuZonesOff();
+};
 struct GpuSerialScope {
   VkCommandBuffer cmd;
   ~GpuSerialScope() { gpuSerialBarrier(cmd); }

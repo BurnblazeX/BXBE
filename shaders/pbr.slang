@@ -122,6 +122,12 @@ void pbrBoxFrame(uint d, float3 n, out float3 T, out float3 B) {
   B = normalize(B - n * dot(B, n) - T * dot(B, T));
 }
 
+// The surface with its bump turned to n.
+Pbr pbrTurned(Pbr p, float3 n) {
+  p.n = n;
+  return p;
+}
+
 // A highlight from a light toward l: GGX x height-correlated Smith x Schlick, times N.L (capped).
 float3 pbrSpec(Pbr p, float3 l) {
   const float nl = dot(p.n, l);

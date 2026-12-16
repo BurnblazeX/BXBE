@@ -84,6 +84,7 @@ DeviceCaps probeDevice(VkPhysicalDevice pd, VkSurfaceKHR surface) {
   vkGetPhysicalDeviceQueueFamilyProperties(pd, &count, families.data());
   constexpr VkQueueFlags kGraphicsCompute = VK_QUEUE_GRAPHICS_BIT | VK_QUEUE_COMPUTE_BIT;
   for (uint32_t i = 0; i < count; ++i) {
+    if (c.computeFamily < 0 && (families[i].queueFlags & kGraphicsCompute) == VK_QUEUE_COMPUTE_BIT) c.computeFamily = static_cast<int>(i);
     if ((families[i].queueFlags & kGraphicsCompute) != kGraphicsCompute) continue;
     VkBool32 canPresent = VK_FALSE;
     if (surface) vkGetPhysicalDeviceSurfaceSupportKHR(pd, i, surface, &canPresent);

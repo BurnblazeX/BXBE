@@ -146,7 +146,8 @@ void pickMain(uint3 id: SV_DispatchThreadID) {
   const uint a = giAt(s);
   if (gi[a] == 0u) return;
   if (params.frame - gi[a + 1u] > kGiKeep && params.frame - gi[a + 2u] > kGiKeep) {
-    for (uint i = 0u; i < kGiWords; ++i) gi[a + i] = 0u;
+    // Its check last: a frame's blend may be asking for it meanwhile (a job on the compute queue).
+    for (uint i = kGiWords; i > 0u; --i) gi[a + i - 1u] = 0u;
     return;
   }
   InterlockedAdd(gi[8], 1u);
@@ -1046,8 +1047,8 @@ void updateLightMain(uint3 id: SV_DispatchThreadID, uint3 lid: SV_GroupThreadID)
 // share, passes on F of the next). A hit it can't read (no art) brings back
 // what GI knows there (giHitLight), else its albedo in the ambient's floor.
 // Through the leaves and glass it crossed; out of the field, the sky's view.
-// Times F and the ray's share (the rough band's rest is the blend's ambient),
-// into the slot's colour: after the blend wrote the light leaving the texel
+// Into the slot's lobe words: the blend puts it on the colour, times F and the
+// ray's share (the rough band's rest is its ambient), not in the light leaving the texel
 // (texelsun.slang), so what the rays of GI and of other reflections read never has it.
 [[vk::binding(29, 0)]] StructuredBuffer<int4> modelQuads;  // model.slang's quads
 [[vk::binding(30, 0)]] StructuredBuffer<uint> modelHits;   // the solid ones by tile (render/terrain.cpp writeModelHits)
@@ -1337,27 +1338,11 @@ bool traceSeen(float3 o0, float3 r0, out float3 L, bool inGlass = false) {
 // light (R11G11B10), [1] its way (octahedral, 11 bits a side) and the frame (10 bits); [2] [3] the
 // history (reflectResolveMain: RGB9E5; its spread, frames and the frame it was last taken). The camera
 // of each of the last 1024 frames after the glass's list (reflectResolveMain: the view's turn since).
-static const uint kLobeRing = 1024u;
-static const uint kGlassListMost = 65536;  // render/terrain.h kGlassMost
-uint lobeRingAt() { return params.giPad + 8u + 5u * kGlassListMost; }
 uint lobeWayBits(float3 d, uint frame) {
   d /= abs(d.x) + abs(d.y) + abs(d.z);
   const float2 o = d.z >= 0.0 ? d.xy : pbrOctWrap(d.xy);
   const uint2 q = uint2(round(saturate(o * 0.5 + 0.5) * 2047.0));
   return q.x | (q.y << 11) | ((frame & 1023u) << 22);
-}
-// The kept reflection, RGB9E5 (the shared-exponent format, D3D's rule).
-uint lobeKeptBits(float3 c) {
-  c = clamp(c, float3(0.0, 0.0, 0.0), float3(65408.0, 65408.0, 65408.0));
-  const float m = max(max(c.r, c.g), max(c.b, 1e-30));
-  int e = max(-16, int(floor(log2(m)))) + 16;
-  float denom = exp2(float(e - 24));
-  if (floor(m / denom + 0.5) >= 512.0) denom *= 2.0, ++e;
-  const uint3 q = uint3(min(floor(c / denom + 0.5), float3(511.0, 511.0, 511.0)));
-  return q.r | (q.g << 9) | (q.b << 18) | (uint(e) << 27);
-}
-float3 lobeKeptValue(uint w) {
-  return float3(float(w & 511u), float((w >> 9) & 511u), float((w >> 18) & 511u)) * exp2(float(int(w >> 27) - 24));
 }
 float3 lobeWayValue(uint w) {
   const float2 o = float2(float(w & 2047u), float((w >> 11) & 2047u)) / 2047.0 * 2.0 - 1.0;
@@ -1369,23 +1354,17 @@ float3 lobeWayValue(uint w) {
 [shader("compute")]
 [numthreads(64, 1, 1)]
 void reflectMain(uint3 id: SV_DispatchThreadID) {
-  if (id.x >= list[0]) return;
-  const uint e = 8u + id.x * 5u;
+  const uint wa = reflectWorkAt();
+  if (id.x >= list[wa]) return;
+  const uint e = 8u + list[wa + 12u + id.x] * 5u;
   const uint slot = list[e];
   const uint sa = (params.mask + 1u) * 28u + slot * 4u;
   const uint sw = table[texelRemap(sa + 1u, TEXEL_SLOTS)];
-  const float rough = float((sw >> 24) & 127u) / 127.0;
   const bool lobe = (params.flags & 16384u) != 0u;
-  if (sw == 0u || rough * rough >= (lobe ? kLobeRoughEnd : kReflectRoughEnd)) return;
-  // A debug view in the blend (sky_view, gi_view, pbr_view's normals, specular or mirror light): left as it showed it.
-  const uint view = (params.flags >> 6) & 3u;
-  if ((params.flags & (28u | 256u)) != 0u || (params.giFlags & 6u) != 0u || view == 1u || view == 2u) return;
   const float3 c = float3(asfloat(list[e + 1u]), asfloat(list[e + 2u]), asfloat(list[e + 3u]));
   const uint w = list[e + 4u];
   const float3 n = normalize(float3(snormOf(w), snormOf(w >> 8), snormOf(w >> 16)));
   const Pbr p = pbrFromBits(table[texelRemap(sa, TEXEL_SLOTS)], sw, n, normalize(sky.camera.xyz - c));
-  const float share = pbrRayShareFor(p, lobe);
-  if (share <= 0.0) return;
   // One traceSeen for both ways (each call site inlines the whole trace; on Tier A two ran the
   // driver's compiler out of memory on a cold pipeline build).
   float3 L, r;
@@ -1394,11 +1373,6 @@ void reflectMain(uint3 id: SV_DispatchThreadID) {
     // A ray from its lobe (R2 over the frames, turned by the texel's check hash), kept off the
     // face as pbrReflect's; its light and way for reflectResolveMain, which adds the reflection.
     const uint shift = table[texelRemap(slot * 4u, TEXEL_SLOTS)];
-    // texel_quality medium and low (kTexelQuality): a texel fires in its turn of every 2 or 3
-    // frames (its key's hash the phase); the resolve passes over a ray not of this frame's, so
-    // its neighbours' rays and its history fill the frames between (a new texel's first too).
-    // (Reading its history here to fire a new one at once lost the device on the 5060 Ti's driver.)
-    if (!qualityTurn((shift >> 8) + params.frame)) return;
     const float2 u = float2(float((params.frame * 3242174889u + shift) >> 8), float((params.frame * 2447445413u + shift * 0x9E3779B9u) >> 8)) / 16777216.0;
     const float a = max(pbrAlpha(p), kLobeMinAlpha);
     float3 l = pbrLobeSample(p.n, p.v, a, u);
@@ -1416,14 +1390,9 @@ void reflectMain(uint3 id: SV_DispatchThreadID) {
     table[texelRemap(ra + 1u, TEXEL_SLOTS)] = seen ? lobeWayBits(r, params.frame) : ((params.frame + 1u) & 1023u) << 22;  // not this frame's: passed over
     return;
   }
-  if (!seen) return;
-  const float3 add = p.F * share * L;
-  if (!any(add > 0.0)) return;
-  const uint d = params.data + slot * 4u;
-  const uint w0 = table[texelRemap(d, TEXEL_SLOTS)], w1 = table[texelRemap(d + 1u, TEXEL_SLOTS)];
-  const float3 base = float3(halfValue(w0 & 0xFFFFu), halfValue(w0 >> 16), halfValue(w1 & 0xFFFFu)) + add;
-  table[texelRemap(d, TEXEL_SLOTS)] = halfBits(base.r) | (halfBits(base.g) << 16);
-  table[texelRemap(d + 1u, TEXEL_SLOTS)] = halfBits(base.b) | (w1 & 0xFFFF0000u);
+  // A mirror's: as it is, where the lobe's history goes (the blend adds it; no history is kept).
+  table[texelRemap(ra + 2u, TEXEL_SLOTS)] = lobeKeptBits(L);
+  table[texelRemap(ra + 3u, TEXEL_SLOTS)] = seen ? (1u << 16) | ((params.frame & 1023u) << 22) : 0u;
 }
 
 // reflect_rough: a thread a listed texel, after reflectMain. Its reflection from its own and its
@@ -1455,23 +1424,19 @@ void reflectResolveMain(uint3 id: SV_DispatchThreadID) {
     const uint r = lobeRingAt() + (params.frame & (kLobeRing - 1u)) * 4u;
     list[r] = asuint(sky.camera.x), list[r + 1u] = asuint(sky.camera.y), list[r + 2u] = asuint(sky.camera.z);
   }
-  if (id.x >= list[0]) return;
-  const uint e = 8u + id.x * 5u;
+  // The texels that fired, then those whose turn it wasn't (texelsun.slang pickMain).
+  const uint wa = reflectWorkAt(), fired = list[wa];
+  if (id.x >= fired + list[wa + 1u]) return;
+  const uint e = 8u + (id.x < fired ? list[wa + 12u + id.x] : list[reflectWorkEnd() - (id.x - fired)]) * 5u;
   const uint slot = list[e];
   const uint sa = (params.mask + 1u) * 28u + slot * 4u;
   const uint sw = table[texelRemap(sa + 1u, TEXEL_SLOTS)];
-  const float rough = float((sw >> 24) & 127u) / 127.0;
-  if (sw == 0u || rough * rough >= kLobeRoughEnd) return;
-  const uint view = (params.flags >> 6) & 3u;  // reflectMain's debug views
-  if ((params.flags & (28u | 256u)) != 0u || (params.giFlags & 6u) != 0u || view == 1u || view == 2u) return;
   const float3 c = float3(asfloat(list[e + 1u]), asfloat(list[e + 2u]), asfloat(list[e + 3u]));
   const uint w = list[e + 4u];
   const uint face = (w >> 24) & 0x7Fu;
   const float3 n = normalize(float3(snormOf(w), snormOf(w >> 8), snormOf(w >> 16)));
   const float3 cam = sky.camera.xyz;
   const Pbr p = pbrFromBits(table[texelRemap(sa, TEXEL_SLOTS)], sw, n, normalize(cam - c));
-  const float share = pbrRayShareFor(p, true);
-  if (share <= 0.0) return;
   const float a = max(pbrAlpha(p), kLobeMinAlpha);
   const uint frame = params.frame & 1023u;
   // The history: [2] its light (RGB9E5), [3] the frames' means' variance (luma, a half; its low
@@ -1558,13 +1523,6 @@ void reflectResolveMain(uint3 id: SV_DispatchThreadID) {
   }
   table[texelRemap(ra + 2u, TEXEL_SLOTS)] = lobeKeptBits(kept);
   table[texelRemap(ra + 3u, TEXEL_SLOTS)] = (halfBits(min(spread, 60000.0)) & 0xFFF8u) | strayed | (frames << 16) | (frame << 22);
-  const float3 add = p.F * share * kept;
-  if (!any(add > 0.0)) return;
-  const uint d = params.data + slot * 4u;
-  const uint w0 = table[texelRemap(d, TEXEL_SLOTS)], w1 = table[texelRemap(d + 1u, TEXEL_SLOTS)];
-  const float3 base = float3(halfValue(w0 & 0xFFFFu), halfValue(w0 >> 16), halfValue(w1 & 0xFFFFu)) + add;
-  table[texelRemap(d, TEXEL_SLOTS)] = halfBits(base.r) | (halfBits(base.g) << 16);
-  table[texelRemap(d + 1u, TEXEL_SLOTS)] = halfBits(base.b) | (w1 & 0xFFFF0000u);
 }
 
 // --- Glass (WebBXB gpu/glass.js): shaded, not blended ---
@@ -1698,7 +1656,7 @@ void glassMain(uint3 id: SV_DispatchThreadID, uint3 lid: SV_GroupThreadID) {
   // fsBlend takes a trace that many frames old (the tag's age).
   if (active && kTexelQuality > 1) {
     const uint tag = table[texelRemap(params.data / 4u * 16u + slot, TEXEL_SLOTS)];
-    if (tag != 0u && (((params.frame & 511u) + 1u - tag) & 511u) < uint(kTexelQuality) && !qualityTurn(slot + params.frame))
+    if (tag != 0u && (((params.drawn & 511u) + 1u - tag) & 511u) < kGlassKept && !qualityTurn(slot + params.frame))
       active = false;
   }
   const uint glassView = (params.flags >> 11) & 7u;
@@ -1771,7 +1729,7 @@ void glassMain(uint3 id: SV_DispatchThreadID, uint3 lid: SV_GroupThreadID) {
   const uint q = params.data / 4u * 17u + slot * 2u;
   table[texelRemap(q, TEXEL_SLOTS)] = halfBits(colour.r) | (halfBits(colour.g) << 16);
   table[texelRemap(q + 1u, TEXEL_SLOTS)] = halfBits(colour.b);
-  table[texelRemap(params.data / 4u * 16u + slot, TEXEL_SLOTS)] = (params.frame & 511u) + 1u;
+  table[texelRemap(params.data / 4u * 16u + slot, TEXEL_SLOTS)] = (params.drawn & 511u) + 1u;
 }
 
 // --- Mirror light (render/mirrors.h, mirrorcommon.slang): each mirror texel's own terms ---

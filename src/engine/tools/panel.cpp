@@ -35,6 +35,7 @@ SidePanel::SidePanel(Host& host, Editor& editor, const Cvar& phone) : host_(host
   });
   addDebugSection("View", [&cvars] {
     cvarControl(cvars, "tier");
+    cvarControl(cvars, "texel_quality", "quality (tier b)");
     cvarControl(cvars, "render_scale", "render scale", true);
     cvarControl(cvars, "vsync");
     cvarControl(cvars, "perf_graph", "perf panel");
@@ -46,6 +47,7 @@ SidePanel::SidePanel(Host& host, Editor& editor, const Cvar& phone) : host_(host
     ImGui::SeparatorText("tier b");
     cvarControl(cvars, "field", "field (what's marched)");
     cvarControl(cvars, "texelcache", "texel cache");
+    cvarControl(cvars, "async_rays", "light beside the frames");
     cvarControl(cvars, "fieldsun", "sun through the field");
     cvarControl(cvars, "sun_shadow", "sun shadow");
     cvarControl(cvars, "sun_size", "sun size (rad)", true);

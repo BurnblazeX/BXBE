@@ -94,9 +94,6 @@ class Renderer {
   // Tier B's texel quality (cvar `texel_quality`): the texel cache's least
   // block side, 1 high, 2 medium, 3 low (render/scale_spec.h); the pipelines rebuild.
   void setTexelQuality(int block);
-  // texel_relight_ms: how long a cached texel keeps its light before it's lit
-  // again (below 0: high 0, medium 8, low 12); turned into frames each frame.
-  void setRelightMs(double ms) { relightMs_ = ms; }
   // The last frame's length (the frame loop's), for the work spread by rate (GI's slices).
   void noteFrameMs(double ms);
   int giSlicesNow() const { return giSlicesNow_; }
@@ -154,6 +151,10 @@ class Renderer {
 
   const std::vector<FrameGraph::Timing>& timings() const { return graph_.timings(); }
   double lastGpuMs() const { return graph_.lastGpuMs(); }
+  void setAsyncRays(bool on) { asyncRays_ = on; }
+  bool raysAside() const;
+  // light_hz: the most jobs of them a second (0 one after another; below 0 the texel quality's own: high 0, medium 120, low 90).
+  void setLightHz(double hz) { lightHz_ = hz; }
   uint64_t gpuFramesRead() const { return graph_.gpuFramesRead(); }
   size_t terrainTriangles() const { return terrain_.triangles(); }
   bool canReloadShaders() const { return shaders_.canRecompile(); }
@@ -183,8 +184,6 @@ class Renderer {
   int giSlices_ = 2, giView_ = 0, giSlicesNow_ = 2;
   double giHz_ = 0, frameMsEased_ = 0, giLevelPx_ = 16;
   bool giCascades_ = false;
-  double relightMs_ = -1;  // texel_relight_ms; below 0 the texel quality's own
-  int relightNow_ = 1;
   static constexpr int kGiMaxSlices = 8;
   int pbrView_ = 0;
   int glassDebugView_ = 0;
@@ -200,6 +199,8 @@ class Renderer {
   VkRenderPass renderPass_ = VK_NULL_HANDLE;
   uint64_t shaderGeneration_ = 0;
   uint64_t imageGeneration_ = 0;
+  bool asyncRays_ = true;  // cvar async_rays
+  double lightHz_ = -1, lightAt_ = -1, lightMsEased_ = 0;  // light_hz; when the last job began, and how far apart they are
   uint64_t startNs_ = 0;
   RecordFn uiPass_;
   std::vector<std::function<bool()>> jobs_;

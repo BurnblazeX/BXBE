@@ -54,6 +54,9 @@ class TexelCache {
     bool fieldSun = false;
     uint64_t fieldChanges = 0, blocks = 0;  // the field's changes, the blocks' revision
     uint32_t skip = 0;                      // terrain_skip
+    bool aside = false;     // the rays are a job on the compute queue (recordJob), not the frame's
+    bool lighting = true;   // they run with this frame (aside: the last job has ended)
+    bool sparse = false;    // a texel's light is put together only in those frames (texelcache.slang texelFresh)
   };
   // Makes the kernels' set too (WorldSets::kernel).
   bool create(Gpu& gpu, WorldSets& sets, const Pieces& pieces, VkDescriptorSetLayout smokeLayout, VkFormat depthFormat);
@@ -92,8 +95,9 @@ class TexelCache {
   void recordGlassLamps(VkCommandBuffer cmd);
   void recordReflect(VkCommandBuffer cmd);
   void recordGlass(VkCommandBuffer cmd);
-  void recordBlend(VkCommandBuffer cmd);  // and reflect_rough's resolve
-  void recordGi(VkCommandBuffer cmd);     // beside the main pass
+  void recordBlend(VkCommandBuffer cmd);  // and, in the frame, reflect_rough's resolve
+  void recordGi(VkCommandBuffer cmd);
+  void recordJob(VkCommandBuffer cmd);     // the rays, aside (their lists, marches and the resolve)
   void endFrame(VkCommandBuffer cmd) {
     if (wanted_) endSteps(cmd);
   }
@@ -127,9 +131,13 @@ class TexelCache {
   void drawGlass(VkCommandBuffer cmd, VkPipeline pipeline);
   void beginSteps(VkCommandBuffer cmd);
   void endSteps(VkCommandBuffer cmd);
+  // This frame shades only the texels new to it.
+  bool newOnly() const { return in_.sparse && in_.aside && !in_.lighting; }
   bool cascadesOn() const;  // gi_cascades
+  void recordWork(VkCommandBuffer cmd);
+  void recordResolve(VkCommandBuffer cmd);
   // The step queries keep a set for each of the last kRetireFrames frames.
-  static constexpr uint64_t kRetireFrames = RetireQueue::kFrames;
+  static constexpr uint64_t kRetireFrames = 4;
 
   Gpu* gpu_ = nullptr;
   WorldSets* sets_ = nullptr;
@@ -139,7 +147,7 @@ class TexelCache {
   // What the steps share this frame (recordShade on).
   struct CacheFrame {
     bool field = false;  // the field's sun, sky, lights (Tier B's), blend
-    bool pbr = false, mirrors = false, reflect = false, lobe = false, gi = false;
+    bool pbr = false, mirrors = false, reflect = false, lobe = false, gi = false, lamps = false, glass = false;
     std::array<uint8_t, 128> sunPush{};  // texel_cache.cpp SunPush
   } cf_;
   VkImageView depthView_ = VK_NULL_HANDLE;  // the scene's
@@ -164,6 +172,7 @@ class TexelCache {
   uint32_t lastMisses_ = 0;  // a frame or two back: past 0, out-of-view slots go after kPressureKeepFrames
   VmaAllocation tableMemory_ = VK_NULL_HANDLE, pixelSlotMemory_ = VK_NULL_HANDLE;
   uint32_t slots_ = 0;
+  VkDeviceSize slotBytes_ = 0;  // a slot's, as the table was made (texel_quality)
   VkExtent2D cacheExtent_{}, sceneExtent_{};
   bool wanted_ = false, built_ = false;
   VkDescriptorSetLayout insertSetLayout_ = VK_NULL_HANDLE;
@@ -181,9 +190,13 @@ class TexelCache {
   static constexpr uint32_t kGlassMost = 65536;
   static constexpr uint32_t kLobeRing = 1024;
   uint32_t glassAt() const { return workAt() + 2 * (8 + slots_); }
+  // The reflections' work list after those (texelparams.slang reflectWorkAt): 12 words, then a word a texel.
+  uint32_t reflectAt() const { return glassAt() + 8 + 5 * kGlassMost + 4 * kLobeRing; }
   uint64_t skyChanges_ = UINT64_MAX;    // the field's changes the sky's rays last saw
   bool tableFresh_ = false;     // the table just made: zeroed before its first use
   uint32_t cacheFrame_ = 0;     // frames recorded: when a slot was last seen
+  uint32_t lightFrame_ = 0;     // those whose rays ran: their slices, sequences and tags
+  uint32_t changedAt_ = 0;      // the frame the world last changed
   // A slot's claim carries the frame's tag (texeltable.slang texelClaim), so last frame's
   // lose without being emptied; every claim is emptied when the tag comes round to 0.
   static constexpr uint32_t kClaimTagMask = 511;
@@ -199,8 +212,13 @@ class TexelCache {
   bool sunSeen_ = false;
   Vec3 lastSun_{0, 1, 0};       // last frame's sun: a jump restarts the rays
   // The field's sun a listed texel (shaders/texelsun.slang).
-  VkBuffer list_ = VK_NULL_HANDLE;
-  VmaAllocation listMemory_ = VK_NULL_HANDLE;
+  // The texels' list: two, a job on the compute queue (async_queue.h) reading one while the frames fill the other.
+  VkBuffer lists_[2] = {};
+  VmaAllocation listMemory_[2] = {};
+  int listNow_ = 0;
+  bool listTaken_ = false;  // this frame's went to a job
+  VkBuffer list() const { return lists_[listNow_]; }
+  bool inJob_ = false;      // recording one: none of the graphics queue's stamps
   VkDescriptorSetLayout sunSetLayout_ = VK_NULL_HANDLE;
   VkPipelineLayout sunLayout_ = VK_NULL_HANDLE;
   VkPipeline argsPipeline_ = VK_NULL_HANDLE, texelSunPipeline_ = VK_NULL_HANDLE, texelBlendPipeline_ = VK_NULL_HANDLE;

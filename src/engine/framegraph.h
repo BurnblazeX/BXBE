@@ -67,6 +67,9 @@ inline constexpr Sync computeShared{kCompute, kReadWrite, true, true};
 // Indirect arguments and the shader: a list's dispatches.
 inline constexpr Sync computeIndirect{kCompute | VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT,
                                       kReadWrite | VK_ACCESS_INDIRECT_COMMAND_READ_BIT, true, true};
+// ... by a pass that isn't one of a shared run.
+inline constexpr Sync computeIndirectWrite{kCompute | VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT,
+                                           kReadWrite | VK_ACCESS_INDIRECT_COMMAND_READ_BIT, true, false};
 inline constexpr Sync fragmentWrite{kFragment, kReadWrite, true, false};
 inline constexpr Sync drawRead{kDraw, kRead, false, false};
 }  // namespace sync
@@ -122,7 +125,10 @@ class FrameGraph {
     std::string name;
     double ms = 0;
   };
-  // Each pass that ran, then "gpu" for the frame, averaged over half a second.
+  // Each pass that ran, then "gpu" for the frame, averaged over half a second. The passes are
+  // timed a frame in kTimedEvery: two timestamps round each of them hold their overlap back (0.2 ms
+  // a frame in Tier B, half a millisecond in some views). The whole frame is timed every frame.
+  static constexpr uint64_t kTimedEvery = 16;
   const std::vector<Timing>& timings() const { return timings_; }
   // The GPU's time for the last frame read back, and how many have been (the perf graph's line).
   double lastGpuMs() const { return lastGpuMs_; }
@@ -152,6 +158,7 @@ class FrameGraph {
     std::vector<std::string> names;  // pass i used queries 1 + 2i and 2 + 2i
     uint32_t written = 0;
     bool pending = false;
+    bool timed = false;  // its passes were (kTimedEvery), not the frame alone
     bool swapchainOpen = false;  // the swapchain pass's start is written, its end not yet
   };
 
@@ -194,6 +201,7 @@ class FrameGraph {
   std::vector<Timing> timings_;
   double lastGpuMs_ = 0;
   uint64_t gpuFramesRead_ = 0;
+  uint64_t frames_ = 0;  // recorded with timers
   tracy::VkCtx* tracy_ = nullptr;
 };
 

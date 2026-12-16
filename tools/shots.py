@@ -34,7 +34,7 @@ SHARE = 0.01  # at most this share of pixels may
 SETUP = ["time 15", "daycycle 0", "autoexposure 0", "exposure 0", "wind 0 0", "npcs 0"]
 # (name, the line that frames it); every view is shot at turns 0-3.
 VIEWS = [("spawn", None), ("church", "cam at 10 38 0")]
-SETTLE = 40  # frames before the first shot of a view (its texels' histories fill)
+SETTLE = 60  # frames before the first shot of a view (its texels' histories fill, the roof's gone; a light job can span 8 of these short frames)
 STEP = 24    # frames after each turn
 
 

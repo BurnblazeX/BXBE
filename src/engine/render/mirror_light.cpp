@@ -74,7 +74,7 @@ bool Mirrors::createBuffers(Gpu& gpu, VkDescriptorSet draw, VkDescriptorSet kern
     ai.usage = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE;
     return vmaCreateBuffer(gpu.allocator, &bi, &ai, out, memory, nullptr) == VK_SUCCESS;
   };
-  if (!buffer(VkDeviceSize{4 * 4} * (kMirrorHeader + kMaxMirrors * kMirrorRectFloat4s), VK_BUFFER_USAGE_TRANSFER_DST_BIT, &list_,
+  if (!buffer(VkDeviceSize{4 * 4} * (kMirrorHeader + kMaxMirrors * kMirrorRectFloat4s), VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT, &list_,
               &listMemory_) ||
       !buffer(VkDeviceSize{4} * kMirrorTexels * kMirrorWords, 0, &cache_, &cacheMemory_)) {
     return false;

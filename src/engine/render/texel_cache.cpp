@@ -28,7 +28,7 @@ namespace {
 constexpr VkFormat kKeyFormat = VK_FORMAT_R32G32_UINT;
 // The key pass's second target: per pixel, the art's far filtering on its
 // texel's colour (R11G11B10 in a word: terrain.slang artFarRatio; texelread.slang).
-constexpr VkFormat kFarFormat = VK_FORMAT_R32_UINT;
+constexpr VkFormat kFarFormat = VK_FORMAT_R32G32B32A32_UINT;
 
 // texeltable.slang's (insert and evict).
 struct InsertPush {
@@ -43,6 +43,7 @@ struct SunPush {
   uint32_t giMask, giFlags;
   float giStrength, giFloor;
   uint32_t giPad;
+  uint32_t drawn, pad;  // the frames drawn (frame counts the lighting)
   uint32_t boxes[kSunEditBoxes][2];  // the edits' tiles, packed (texelsun.slang editBox)
 };
 static_assert(sizeof(SunPush) <= 128);
@@ -60,6 +61,8 @@ constexpr VkDeviceSize kGiCards = 8;   // the sprites' cards' light after the sl
 // shadows (lanes 4-7: 32 bits a lane, its colour through glass), 4 of PBR's
 // surface (pbr.slang), 4 of reflect_rough's lobe (texelgi.slang) (texelslot.slang)
 constexpr VkDeviceSize kSlotBytes = 144;
+// ... and with texel_quality medium and low, the ten a key's block is drawn at its texels' scale with.
+constexpr VkDeviceSize kBlockSlotBytes = kSlotBytes + 40;
 constexpr uint32_t kKeepFrames = 600;    // a slot unseen this long is emptied (its rays forgotten); 30 until 2026-12-08
 // While the table is too full (last frame's pixels went without a slot: the
 // sky through them), a slot unseen this long is emptied, every slot aged each
@@ -130,7 +133,10 @@ bool TexelCache::create(Gpu& gpu, WorldSets& sets, const Pieces& pieces, VkDescr
   deps[1].dstStageMask = VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT;
   deps[1].srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
   deps[1].dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
-  keyRenderPass_ = makeRenderPass(dev, a, 2, true, deps);
+  {
+    const VkAttachmentDescription k[2] = {a[0], a[2]};
+    keyRenderPass_ = makeRenderPass(dev, k, 1, true, deps);
+  }
   // The glass key pass: the nearest glass's keys over the key pass's depth (loaded, tested).
   {
     VkAttachmentDescription g[2] = {a[0], a[2]};
@@ -139,17 +145,12 @@ bool TexelCache::create(Gpu& gpu, WorldSets& sets, const Pieces& pieces, VkDescr
     VkSubpassDependency gd[2] = {deps[0], deps[1]};
     glassKeyRenderPass_ = makeRenderPass(dev, g, 1, true, gd);
   }
-  // The shade pass: the key pass's depth, tested (not written) so hidden faces stop early.
-  VkAttachmentDescription sd = a[2];
-  sd.loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
-  sd.initialLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
-  VkSubpassDependency sdep{};
-  sdep.srcSubpass = VK_SUBPASS_EXTERNAL;
-  sdep.srcStageMask = VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT;
-  sdep.dstStageMask = VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT;
-  sdep.srcAccessMask = VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
-  sdep.dstAccessMask = VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT;
-  shadeRenderPass_ = makeRenderPass(dev, {&sd, 1}, 0, true, {&sdep, 1});
+  // The shade pass: the key pass's depth, tested (not written) so hidden faces stop early; the pixels' own out
+  // (texelcache.slang PixelOut), which the main pass's read takes.
+  VkAttachmentDescription sd[2] = {a[1], a[2]};
+  sd[1].loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
+  sd[1].initialLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
+  shadeRenderPass_ = makeRenderPass(dev, sd, 1, true, deps);
   // The main pass, its depth the key pass's.
   VkAttachmentDescription m[2] = {};
   for (VkAttachmentDescription& d : m) {
@@ -346,8 +347,10 @@ bool TexelCache::makeTarget(VkExtent2D extent) {
   // A slot a pixel where the device's buffers allow (far off, keys are blocks of
   // texels a pixel or more: terrain.slang kKeyPixels, so about half full at
   // most), else one for two pixels and blocks of 4 pixels (2-4 wide: visible).
+  slotBytes_ = texelBlockSetting() > 1 ? kBlockSlotBytes : kSlotBytes;
+  const VkDeviceSize slotBytes = slotBytes_;
   const uint32_t maxSlots = std::bit_floor(static_cast<uint32_t>(
-      std::min<uint64_t>(gpu_->caps.maxStorageBufferRange / kSlotBytes, UINT32_MAX)));
+      std::min<uint64_t>(gpu_->caps.maxStorageBufferRange / slotBytes, UINT32_MAX)));
   uint32_t wantedSlots = std::bit_ceil(std::max(pixels, 1u));
   if (wantedSlots > maxSlots) wantedSlots = std::bit_ceil(std::max(pixels / 2, 1u));
   if (maxSlots < 1024u || wantedSlots > maxSlots) {
@@ -355,18 +358,21 @@ bool TexelCache::makeTarget(VkExtent2D extent) {
     return false;
   }
   slots_ = std::max(1024u, wantedSlots);
-  if (VkDeviceSize{slots_} * kSlotBytes > gpu_->caps.maxStorageBufferRange) return false;
+  if (VkDeviceSize{slots_} * slotBytes > gpu_->caps.maxStorageBufferRange) return false;
   auto buffer = [&](VkDeviceSize size, VkBufferUsageFlags extra, VkBuffer* out, VmaAllocation* mem) {
     VkBufferCreateInfo bi{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
     bi.size = size;
     bi.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | extra;
     return vmaCreateBuffer(gpu_->allocator, &bi, &ai, out, mem, nullptr) == VK_SUCCESS;
   };
-  if (!buffer(VkDeviceSize{slots_} * kSlotBytes, VK_BUFFER_USAGE_TRANSFER_DST_BIT, &table_, &tableMemory_) ||
+  if (!buffer(VkDeviceSize{slots_} * slotBytes, VK_BUFFER_USAGE_TRANSFER_DST_BIT, &table_, &tableMemory_) ||
       !buffer((2 * VkDeviceSize{slots_} + pixels + 1) * 4, VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
               &pixelSlots_, &pixelSlotMemory_) ||  // the glass's from 2 x slots, then the insert's misses (missAt)
-      !buffer((glassAt() + 8 + 5 * VkDeviceSize{kGlassMost} + 4 * VkDeviceSize{kLobeRing}) * 4, VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT,
-              &list_, &listMemory_)) {
+      !buffer((glassAt() + 8 + 5 * VkDeviceSize{kGlassMost} + 4 * VkDeviceSize{kLobeRing} + 12 + slots_) * 4,
+              VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT,
+              &lists_[0], &listMemory_[0]) ||
+      !buffer((glassAt() + 8 + 5 * VkDeviceSize{kGlassMost} + 4 * VkDeviceSize{kLobeRing} + 12 + slots_) * 4,
+              VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT, &lists_[1], &listMemory_[1])) {
     log::error("texel cache: no memory for {} slots", slots_);
     return false;
   }
@@ -404,7 +410,7 @@ bool TexelCache::makeTarget(VkExtent2D extent) {
   tableFresh_ = true;
   // Bindings: the draws' 16, 17; the insert's keys, table, slots.
   const VkDescriptorBufferInfo tableInfo{table_, 0, VK_WHOLE_SIZE}, slotInfo{pixelSlots_, 0, VK_WHOLE_SIZE},
-      listInfo{list_, 0, VK_WHOLE_SIZE};
+      listInfo{list(), 0, VK_WHOLE_SIZE};
   const VkDescriptorImageInfo keyInfo{VK_NULL_HANDLE, keyImage_.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
   VkWriteDescriptorSet w[8] = {};
   const std::pair<VkDescriptorSet, uint32_t> where[8] = {{sets_->draw, 16}, {sets_->draw, 17}, {sets_->draw, 18},
@@ -461,10 +467,10 @@ bool TexelCache::makeKeyFramebuffer() {
       cacheExtent_.height != sceneExtent_.height) {
     return true;  // not for this picture yet
   }
-  const VkImageView views[3] = {keyImage_.view, farImage_.view, depthView_};
+  const VkImageView views[2] = {keyImage_.view, depthView_};
   VkFramebufferCreateInfo fb{VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO};
   fb.renderPass = keyRenderPass_;
-  fb.attachmentCount = 3;
+  fb.attachmentCount = 2;
   fb.pAttachments = views;
   fb.width = cacheExtent_.width;
   fb.height = cacheExtent_.height;
@@ -477,9 +483,10 @@ bool TexelCache::makeKeyFramebuffer() {
     fb.pAttachments = glassViews;
     if (vkCreateFramebuffer(gpu_->device, &fb, nullptr, &glassKeyFramebuffer_) != VK_SUCCESS) return false;
   }
-  fb.renderPass = shadeRenderPass_;  // the depth alone
-  fb.attachmentCount = 1;
-  fb.pAttachments = &depthView_;
+  const VkImageView shadeViews[2] = {farImage_.view, depthView_};
+  fb.renderPass = shadeRenderPass_;
+  fb.attachmentCount = 2;
+  fb.pAttachments = shadeViews;
   return vkCreateFramebuffer(gpu_->device, &fb, nullptr, &shadeFramebuffer_) == VK_SUCCESS;
 }
 
@@ -501,8 +508,10 @@ void TexelCache::freeTarget() {
   farImage_ = GpuImage{};
   if (table_) vmaDestroyBuffer(gpu_->allocator, table_, tableMemory_);
   if (pixelSlots_) vmaDestroyBuffer(gpu_->allocator, pixelSlots_, pixelSlotMemory_);
-  if (list_) vmaDestroyBuffer(gpu_->allocator, list_, listMemory_);
-  list_ = VK_NULL_HANDLE, listMemory_ = VK_NULL_HANDLE;
+  for (int i = 0; i < 2; ++i) {
+    if (lists_[i]) vmaDestroyBuffer(gpu_->allocator, lists_[i], listMemory_[i]);
+    lists_[i] = VK_NULL_HANDLE, listMemory_[i] = VK_NULL_HANDLE;
+  }
   if (gi_) vmaDestroyBuffer(gpu_->allocator, gi_, giMemory_);
   if (giRead_) vmaDestroyBuffer(gpu_->allocator, giRead_, giReadMemory_);
   gi_ = giRead_ = VK_NULL_HANDLE, giMemory_ = giReadMemory_ = VK_NULL_HANDLE;
@@ -555,7 +564,8 @@ bool TexelCache::fit(VkExtent2D scene, VkImageView depth) {
   const bool newDepth = depth != depthView_;
   sceneExtent_ = scene, depthView_ = depth;
   const VkExtent2D want = wanted_ && scene.width ? scene : VkExtent2D{1, 1};
-  if (want.width == cacheExtent_.width && want.height == cacheExtent_.height) {
+  const bool sized = !table_ || slotBytes_ == (texelBlockSetting() > 1 ? kBlockSlotBytes : kSlotBytes);
+  if (want.width == cacheExtent_.width && want.height == cacheExtent_.height && sized) {
     if (newDepth && table_) makeKeyFramebuffer();
     return false;
   }
@@ -579,6 +589,21 @@ void TexelCache::dropDepth() {
 
 void TexelCache::beginFrame(VkCommandBuffer cmd) {
   cached_ = cf_.field = false;  // till begin and the shade pass say
+  if (listTaken_ && list()) {  // last frame's job reads the list: this one fills the other
+    listTaken_ = false;
+    listNow_ ^= 1;
+    const VkDescriptorBufferInfo info{list(), 0, VK_WHOLE_SIZE};
+    VkWriteDescriptorSet w[2] = {};
+    for (int i = 0; i < 2; ++i) {
+      w[i].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+      w[i].dstSet = i == 0 ? sets_->draw : sets_->kernel;
+      w[i].dstBinding = i == 0 ? 18 : 1;
+      w[i].descriptorCount = 1;
+      w[i].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+      w[i].pBufferInfo = &info;
+    }
+    vkUpdateDescriptorSets(gpu_->device, 2, w, 0, nullptr);
+  }
   if (wanted_) beginSteps(cmd);
 }
 
@@ -675,13 +700,13 @@ void TexelCache::recordKeys(VkCommandBuffer cmd) {
   const VkExtent2D extent = in_.extent;
   // Timestamps a step (texelcache prints the last ones read; beginSteps): profiling.
   vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, stepQueries_, stepBase_ + 0);
-  VkClearValue clears[3]{};
-  clears[2].depthStencil = {0.0f, 0};  // reversed Z
+  VkClearValue clears[2]{};
+  clears[1].depthStencil = {0.0f, 0};  // reversed Z
   VkRenderPassBeginInfo rb{VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO};
   rb.renderPass = keyRenderPass_;
   rb.framebuffer = keyFramebuffer_;
   rb.renderArea = {{0, 0}, extent};
-  rb.clearValueCount = 3;
+  rb.clearValueCount = 2;
   rb.pClearValues = clears;
   vkCmdBeginRenderPass(cmd, &rb, VK_SUBPASS_CONTENTS_INLINE);
   if ((in_.skip & 512u) == 0) drawFaces(cmd, keyPipeline, keyCutPipeline, keyModelPipeline);  // terrain_skip 512: no keys
@@ -711,6 +736,7 @@ void TexelCache::recordInsert(VkCommandBuffer cmd) {
   lastSun_ = p_.frame->sunDir;
   sunSeen_ = true;
   ++cacheFrame_;
+  if (in_.lighting) ++lightFrame_;
   VkMemoryBarrier mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
   mb.srcAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
   mb.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_TRANSFER_READ_BIT;
@@ -734,8 +760,15 @@ void TexelCache::recordInsert(VkCommandBuffer cmd) {
   vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 1, &mb, 0, nullptr, 0, nullptr);
   vkCmdFillBuffer(cmd, pixelSlots_, missAt() * 4, 4, 0u);
   tableFresh_ = false;
-  vkCmdFillBuffer(cmd, gi_, 0, 4 * kGiHeader, 0u);  // GI's update list and counters
-  vkCmdFillBuffer(cmd, list_, 0, 16, 0u);
+  // GI's update list and counters: a job's own till the next one is due.
+  if (in_.lighting) vkCmdFillBuffer(cmd, gi_, 0, 4 * kGiHeader, 0u);
+  vkCmdFillBuffer(cmd, list(), 0, 16, 0u);
+  if (in_.aside && in_.lighting) {
+    // The last job's list keeps the lobes' cameras (texelgi.slang lobeRingAt): into this one's.
+    const VkDeviceSize ring = VkDeviceSize{glassAt() + 8 + 5 * kGlassMost} * 4;
+    const VkBufferCopy copy{ring, ring, VkDeviceSize{4} * 4 * kLobeRing};
+    vkCmdCopyBuffer(cmd, lists_[listNow_ ^ 1], list(), 1, &copy);
+  }
   // The zeros in before the words written over them (transfers may run in any order).
   mb.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
   mb.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
@@ -747,6 +780,7 @@ void TexelCache::recordInsert(VkCommandBuffer cmd) {
                        texelSunPipeline_ && texelBlendPipeline_ && texelSkyPipeline_ && giPickPipeline_ &&
                        giArgsPipeline_ && giPipeline_;
     const float gain = giNow ? static_cast<float>(p_.frame->giStrength) : 0.0f;
+    vkCmdFillBuffer(cmd, gi_, 44, 4, giSlots_ - 1);
     vkCmdFillBuffer(cmd, gi_, 48, 4, std::bit_cast<uint32_t>(gain));
     // GI's levels (gicommon.slang giLevelAt): where level 1 starts, metres from the camera (word
     // 7): where a Grid cell shows gi_level_px pixels high (the projection's y row over its w row:
@@ -761,10 +795,11 @@ void TexelCache::recordInsert(VkCommandBuffer cmd) {
     const float eye[3] = {static_cast<float>(p_.frame->eye.x), static_cast<float>(p_.frame->eye.y), static_cast<float>(p_.frame->eye.z)};
     for (int i = 0; i < 3; ++i) vkCmdFillBuffer(cmd, gi_, 52 + 4 * i, 4, std::bit_cast<uint32_t>(eye[i]));
   }
-  vkCmdFillBuffer(cmd, list_, 4, 4, static_cast<uint32_t>(std::clamp(p_.frame->relightFrames, 1, 8)));  // texelcache.slang texelFresh
-  vkCmdFillBuffer(cmd, list_, VkDeviceSize{workAt()} * 4, 16, 0u);              // the sun's work list
-  vkCmdFillBuffer(cmd, list_, (VkDeviceSize{workAt()} + 8 + slots_) * 4, 16, 0u);  // the sky's
-  vkCmdFillBuffer(cmd, list_, VkDeviceSize{glassAt()} * 4, 16, 0u);                // the glass's
+  if (newOnly()) vkCmdFillBuffer(cmd, list(), 4, 4, 1u);                         // texelcache.slang texelFresh
+  vkCmdFillBuffer(cmd, list(), VkDeviceSize{workAt()} * 4, 16, 0u);              // the sun's work list
+  vkCmdFillBuffer(cmd, list(), (VkDeviceSize{workAt()} + 8 + slots_) * 4, 16, 0u);  // the sky's
+  vkCmdFillBuffer(cmd, list(), VkDeviceSize{glassAt()} * 4, 16, 0u);                // the glass's
+  vkCmdFillBuffer(cmd, list(), VkDeviceSize{reflectAt()} * 4, 16, 0u);              // the reflections'
   mb.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
   mb.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
   vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT,
@@ -779,7 +814,10 @@ void TexelCache::recordInsert(VkCommandBuffer cmd) {
   // The insert's misses a frame or two back (giRead_ after GI's counters): the table too full.
   lastMisses_ = giReadMapped_ ? giReadMapped_[kGiHeader] : 0u;
   const bool pressed = lastMisses_ > 0;
-  const uint32_t keep = worldNow != keptWorld_ ? 1u : pressed ? kPressureKeepFrames : kKeepFrames;
+  // (Those a job under way may be writing stay: it lists only texels its own frame saw.)
+  if (worldNow != keptWorld_) changedAt_ = cacheFrame_;
+  const uint32_t jobFrames = in_.aside ? static_cast<uint32_t>(AsyncQueue::kMostFrames) + 1 : 1u;
+  const uint32_t keep = cacheFrame_ - changedAt_ < jobFrames ? jobFrames : pressed ? std::max(kPressureKeepFrames, jobFrames) : kKeepFrames;
   keptWorld_ = worldNow;
   // Every slot's claim emptied and every slot aged when the claims' tag comes round, the world
   // changed (keep 1) or the rays restart; else only a slice ages (the claims' tags do the rest).
@@ -821,7 +859,7 @@ void TexelCache::recordShade(VkCommandBuffer cmd) {
   rb.renderArea = {{0, 0}, extent};
   vkCmdBeginRenderPass(cmd, &rb, VK_SUBPASS_CONTENTS_INLINE);
   if ((in_.skip & 2048u) == 0) drawFaces(cmd, shadePipeline, shadeCutPipeline, shadeModelPipeline);  // terrain_skip 2048: no shading
-  if (glassClaimed_) drawGlass(cmd, glassShadePipeline);  // the glass's claiming pixels: its sun and lights
+  if (glassClaimed_ && !newOnly()) drawGlass(cmd, glassShadePipeline);  // the glass's claiming pixels: its sun and lights
   vkCmdEndRenderPass(cmd);
   vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, stepQueries_, stepBase_ + 3);
   // The field's sun, a thread a listed texel (Tier B's field sun only).
@@ -847,8 +885,8 @@ void TexelCache::recordShade(VkCommandBuffer cmd) {
   // An edit's tiles also go to the pass, so the texels whose way to the
   // sun goes by them are marched again at once (the rest in their slice).
   const Vec3& es = epochSun_;
-  if (fieldWhole_ || !fieldBoxes_.empty() || p_.sunMap->centre() != epochMapCentre_ || p_.sunMap->side() != epochMapSide_ ||
-      s.x * es.x + s.y * es.y + s.z * es.z < kSunStoreCos) {
+  if (in_.lighting && (fieldWhole_ || !fieldBoxes_.empty() || p_.sunMap->centre() != epochMapCentre_ || p_.sunMap->side() != epochMapSide_ ||
+      s.x * es.x + s.y * es.y + s.z * es.z < kSunStoreCos)) {
     sunEpoch_ = (sunEpoch_ + 1) & 0x7FFFu;
     if (fieldWhole_) fieldEpoch_ = sunEpoch_;
     epochMapCentre_ = p_.sunMap->centre(), epochMapSide_ = p_.sunMap->side(), epochSun_ = s;
@@ -871,9 +909,12 @@ void TexelCache::recordShade(VkCommandBuffer cmd) {
     sp.boxes[i][0] = pack(b[0], b[1], b[2]);
     sp.boxes[i][1] = pack(b[3], b[4], b[5]);
   }
-  fieldWhole_ = false;
-  fieldBoxes_.clear();
-  sp.frame = cacheFrame_;
+  if (in_.lighting) {  // the rays take them now
+    fieldWhole_ = false;
+    fieldBoxes_.clear();
+  }
+  sp.frame = lightFrame_;
+  sp.drawn = cacheFrame_;
   sp.mask = slots_ - 1;
   sp.epoch = sunEpoch_;
   sp.fieldEpoch = fieldEpoch_;
@@ -898,12 +939,19 @@ void TexelCache::recordShade(VkCommandBuffer cmd) {
              (glassLayers_ > 1 ? 512u : 0u) | (glassDispersion_ ? 1024u : 0u) |  // texelgi.slang glassMain
              (static_cast<uint32_t>(std::clamp(p_.frame->glassView, 0, 5)) << 11) |  // glass_view
              (reflectLobe_ && texelReflectResolvePipeline_ ? 16384u : 0u);         // reflect_rough
-  skyChanges_ = in_.fieldChanges;
+  if (in_.lighting) skyChanges_ = in_.fieldChanges;
   cf_.pbr = pbr;
   cf_.gi = gi;
   cf_.mirrors = pbr && p_.mirrors->texels() > 0 && texelMirrorPipeline_;
   cf_.reflect = pbr && texelReflectPipeline_ && (in_.skip & 16384u) == 0;
   cf_.lobe = (sp.flags & 16384u) != 0u;
+  cf_.lamps = (!p_.lights->list().empty() || cf_.mirrors || (sp.flags & 256u) != 0u) && texelLampPipeline_;
+  if ((in_.skip & (1u | 16u)) == 0) sp.flags |= 32768u;  // the cards shadow the lights (terrain.slang kSkipSpriteShadow, kSkipLampCards)
+  if (cf_.lamps) sp.flags |= 65536u;
+  if (cf_.reflect) sp.flags |= 131072u;
+  if (in_.sparse && in_.aside) sp.flags |= 262144u;
+  cf_.glass = pbr && glassClaimed_ && texelGlassPipeline_ && (in_.skip & (16384u | 131072u)) == 0;
+  glassTraced_ = cf_.glass;
   std::memcpy(cf_.sunPush.data(), &sp, sizeof sp);
 }
 
@@ -916,27 +964,36 @@ void bindSun(VkCommandBuffer cmd, VkPipelineLayout layout, const VkDescriptorSet
 }
 }  // namespace
 
-// The mirror texels' own terms (texelgi.slang mirrorCacheMain), before the lamp
-// pass gathers them; then the texels with sun or sky work onto their lists.
+// The listed texels' dispatch, the blend's; then the rays' (recordWork) unless they're a job's.
 void TexelCache::recordLists(VkCommandBuffer cmd) {
   if (!cached_ || !cf_.field) return;
   const VkDescriptorSet sunSets[2] = {sets_->bound(sets_->kernel), sets_->bound(sets_->smoke)};
-  if (cf_.mirrors) {
-    bindSun(cmd, sunLayout_, sunSets, cf_.sunPush.data(), texelMirrorPipeline_);
-    vkCmdDispatch(cmd, (p_.mirrors->texels() + 63) / 64, 1, 1);
-  }
   bindSun(cmd, sunLayout_, sunSets, cf_.sunPush.data(), argsPipeline_);
   vkCmdDispatch(cmd, 1, 1, 1);
+  if (in_.aside) return;
   VkMemoryBarrier mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
   mb.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
   mb.dstAccessMask = VK_ACCESS_INDIRECT_COMMAND_READ_BIT | VK_ACCESS_SHADER_READ_BIT;
   vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
                        VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &mb, 0, nullptr, 0,
                        nullptr);
+  recordWork(cmd);
+}
+
+// The mirror texels' own terms (texelgi.slang mirrorCacheMain), before the lamp
+// pass gathers them; and the texels with sun or sky work onto their lists.
+void TexelCache::recordWork(VkCommandBuffer cmd) {
+  const VkDescriptorSet sunSets[2] = {sets_->bound(sets_->kernel), sets_->bound(sets_->smoke)};
+  if (cf_.mirrors) {
+    bindSun(cmd, sunLayout_, sunSets, cf_.sunPush.data(), texelMirrorPipeline_);
+    vkCmdDispatch(cmd, (p_.mirrors->texels() + 63) / 64, 1, 1);
+  }
   // The texels with sun or sky work onto their lists, then those marched
   // (the sun's and the sky's: other words of the slots, no barrier between them).
-  vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, texelPickPipeline_);
-  vkCmdDispatchIndirect(cmd, list_, 16);
+  bindSun(cmd, sunLayout_, sunSets, cf_.sunPush.data(), texelPickPipeline_);
+  vkCmdDispatchIndirect(cmd, list(), 16);
+  VkMemoryBarrier mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+  mb.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
   mb.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
   vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &mb, 0, nullptr, 0,
                        nullptr);
@@ -948,25 +1005,22 @@ void TexelCache::recordSun(VkCommandBuffer cmd) {
   if (!cached_ || !cf_.field) return;
   const VkDescriptorSet sunSets[2] = {sets_->bound(sets_->kernel), sets_->bound(sets_->smoke)};
   bindSun(cmd, sunLayout_, sunSets, cf_.sunPush.data(), texelSunPipeline_);
-  vkCmdDispatchIndirect(cmd, list_, (VkDeviceSize{workAt()} + 4) * 4);
+  vkCmdDispatchIndirect(cmd, list(), (VkDeviceSize{workAt()} + 4) * 4);
 }
 
 void TexelCache::recordSky(VkCommandBuffer cmd) {
   if (!cached_ || !cf_.field) return;
   const VkDescriptorSet sunSets[2] = {sets_->bound(sets_->kernel), sets_->bound(sets_->smoke)};
   bindSun(cmd, sunLayout_, sunSets, cf_.sunPush.data(), texelSkyPipeline_);
-  vkCmdDispatchIndirect(cmd, list_, (VkDeviceSize{workAt()} + 8 + slots_ + 4) * 4);
+  vkCmdDispatchIndirect(cmd, list(), (VkDeviceSize{workAt()} + 8 + slots_ + 4) * 4);
 }
 
 // The lights (texellamp.slang), every listed texel, while there are any, and the mirror light (or its view).
 void TexelCache::recordLamps(VkCommandBuffer cmd) {
-  if (!cached_ || !cf_.field) return;
-  SunPush sp;
-  std::memcpy(&sp, cf_.sunPush.data(), sizeof sp);
-  if (!((!p_.lights->list().empty() || cf_.mirrors || (sp.flags & 256u) != 0u) && texelLampPipeline_)) return;
+  if (!cached_ || !cf_.field || !cf_.lamps) return;
   const VkDescriptorSet sunSets[2] = {sets_->bound(sets_->kernel), sets_->bound(sets_->smoke)};
   bindSun(cmd, sunLayout_, sunSets, cf_.sunPush.data(), texelLampPipeline_);
-  vkCmdDispatchIndirect(cmd, list_, 16);
+  vkCmdDispatchIndirect(cmd, list(), 16);
 }
 
 // ... and the glass's listed texels' lights and sun (texellamp.slang glassLampMain), for its draw.
@@ -982,41 +1036,76 @@ void TexelCache::recordGlassLamps(VkCommandBuffer cmd) {
 // blend. Each is a few long serial chains (a march, the hit lit, a second
 // surface; a pane walked), so its time was its latency, stacked after the
 // rest; here it overlaps them. What they read where they hit (the texels'
-// light words, GI's entries) is then last frame's. With reflect_rough off a
-// ray adds itself to the texel's light, which the blend writes: after it.
+// light words, GI's entries) is then last frame's.
 void TexelCache::recordReflect(VkCommandBuffer cmd) {
-  if (!cached_ || !cf_.field || !cf_.reflect || !cf_.lobe) return;
+  if (!cached_ || !cf_.field || !cf_.reflect) return;
   const VkDescriptorSet sunSets[2] = {sets_->bound(sets_->kernel), sets_->bound(sets_->smoke)};
   bindSun(cmd, sunLayout_, sunSets, cf_.sunPush.data(), texelReflectPipeline_);
-  vkCmdDispatchIndirect(cmd, list_, 16);
+  vkCmdDispatchIndirect(cmd, list(), (VkDeviceSize{reflectAt()} + 4) * 4);
 }
 
 void TexelCache::recordGlass(VkCommandBuffer cmd) {
-  if (!cached_ || !cf_.field || !cf_.pbr || !glassClaimed_ || !texelGlassPipeline_ || (in_.skip & (16384u | 131072u)) != 0) return;
+  if (!cached_ || !cf_.field || !cf_.glass) return;
   const VkDescriptorSet sunSets[2] = {sets_->bound(sets_->kernel), sets_->bound(sets_->smoke)};
   bindSun(cmd, sunLayout_, sunSets, cf_.sunPush.data(), texelGlassPipeline_);
   vkCmdDispatch(cmd, 2 * kGlassMost / 64, 1, 1);  // two lanes a texel (texelgi.slang glassMain)
-  glassTraced_ = true;
 }
 
-// Each texel's shadow blended with its neighbours' (all marched first); then
-// reflect_rough's rays taken with their neighbours' into the kept reflection,
-// after the blend (it adds to the light the blend wrote); off, the rays
-// themselves, which add theirs.
+// The frame's rays as a job on the compute queue (async_queue.h): the frames
+// after it draw on, their blend taking what the last job to end left.
+void TexelCache::recordJob(VkCommandBuffer cmd) {
+  if (!cached_ || !cf_.field) return;
+  inJob_ = true;
+  listTaken_ = true;
+  recordWork(cmd);
+  VkMemoryBarrier mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+  mb.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+  mb.dstAccessMask = VK_ACCESS_INDIRECT_COMMAND_READ_BIT | VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
+  vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                       VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &mb, 0, nullptr, 0,
+                       nullptr);
+  recordSun(cmd);
+  recordSky(cmd);
+  recordLamps(cmd);
+  recordGlassLamps(cmd);
+  recordReflect(cmd);
+  recordGlass(cmd);
+  recordGi(cmd);
+  recordResolve(cmd);
+  inJob_ = false;
+}
+
+// reflect_rough's rays (all fired first) taken with their neighbours' into the kept reflections.
+void TexelCache::recordResolve(VkCommandBuffer cmd) {
+  if (!cf_.reflect || !cf_.lobe) return;
+  VkMemoryBarrier mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+  mb.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+  mb.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
+  vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &mb, 0, nullptr, 0,
+                       nullptr);
+  const VkDescriptorSet sunSets[2] = {sets_->bound(sets_->kernel), sets_->bound(sets_->smoke)};
+  bindSun(cmd, sunLayout_, sunSets, cf_.sunPush.data(), texelReflectResolvePipeline_);
+  vkCmdDispatchIndirect(cmd, list(), (VkDeviceSize{reflectAt()} + 8) * 4);
+}
+
+// The texels' light put together from what their rays left (this frame's, or the last job's to
+// end): each one's shadow blended with its neighbours' (texelsun.slang blendMain).
 void TexelCache::recordBlend(VkCommandBuffer cmd) {
   if (!cached_ || !cf_.field) return;
+  if (!in_.aside) {
+    recordResolve(cmd);
+    if (cf_.reflect && cf_.lobe) {
+      VkMemoryBarrier mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+      mb.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+      mb.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
+      vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &mb, 0, nullptr,
+                           0, nullptr);
+    }
+  }
   const VkDescriptorSet sunSets[2] = {sets_->bound(sets_->kernel), sets_->bound(sets_->smoke)};
   bindSun(cmd, sunLayout_, sunSets, cf_.sunPush.data(), texelBlendPipeline_);
-  vkCmdDispatchIndirect(cmd, list_, 16);
-  if (cf_.reflect) {
-    VkMemoryBarrier mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
-    mb.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
-    mb.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
-    vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &mb, 0, nullptr,
-                         0, nullptr);
-    vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, cf_.lobe ? texelReflectResolvePipeline_ : texelReflectPipeline_);
-    vkCmdDispatchIndirect(cmd, list_, 16);
-  }
+  vkCmdDispatchIndirect(cmd, list(), 16);
+  if (in_.aside) vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, stepQueries_, stepBase_ + 5);  // GI's: a job's
   vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, stepQueries_, stepBase_ + 8);
   giRan_ = cf_.gi;
   vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, stepQueries_, stepBase_ + 4);
@@ -1079,7 +1168,7 @@ void TexelCache::recordGi(VkCommandBuffer cmd) {
       vkCmdDispatchIndirect(cmd, gi_, 116);
     }
   }
-  vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, stepQueries_, stepBase_ + 5);
+  if (!inJob_) vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, stepQueries_, stepBase_ + 5);
 }
 
 // Profiling the terrain's steps: the last frame's times read, the queries

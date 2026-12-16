@@ -37,5 +37,9 @@ uint keySide(uint level) {
 bool qualityTurn(uint n) {
   return kTexelQuality == 3 ? n % 3u == 0u : (kTexelQuality == 2 ? (n & 1u) == 0u : true);
 }
+// Frames a glass texel's lights and traced view are good for (texellamp.slang glassLampMain, texelgi.slang
+// glassMain leave the frame's tag with them): past the longest gap between its
+// turns (texel_quality's, light_hz's); older, nothing lights them any more and each pixel works its own out.
+static const uint kGlassKept = 128u;
 // The least level opaque terrain and glass are keyed at.
 uint keyLevelMin() { return kTexelQuality > 1 ? 1u : 0u; }

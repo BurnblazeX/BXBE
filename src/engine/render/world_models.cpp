@@ -217,6 +217,12 @@ void WorldModels::sortBlend(const Vec3& forward) {
     int32_t* out = quads.data() + static_cast<size_t>(solidCount_) * 16;
     for (uint32_t i = 0; i < n; ++i) std::memcpy(out + i * 16, &blendQuads_[order[i] * 16], 16 * sizeof(int32_t));
   }
+  blendRuns_.clear();
+  for (uint32_t q = solidCount_; q < quadCount_; ++q) {
+    const bool flames = (quads[static_cast<size_t>(q) * 16 + 3] & 8) != 0;
+    if (blendRuns_.empty() || blendRuns_.back().flames != flames) blendRuns_.push_back({q, 0, flames});
+    ++blendRuns_.back().count;
+  }
   VkBuffer buffer = VK_NULL_HANDLE;
   VmaAllocation memory = VK_NULL_HANDLE;
   if (!makeBuffer(gpu_->allocator, quads.size() * sizeof(int32_t), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, quads.data(), &buffer,

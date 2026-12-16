@@ -32,6 +32,7 @@ struct DeviceCaps {
   // The queue family with graphics and compute (-1: none), and whether it can
   // present to the surface the probe was given.
   int queueFamily = -1;
+  int computeFamily = -1;  // one with compute and no graphics (async_queue.h)
   bool present = false;
 
   // Optional features: the extension (or core version) and its feature bit.

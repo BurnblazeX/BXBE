@@ -43,6 +43,7 @@ class FieldLights {
 
   const std::vector<Entry>& list() const { return list_; }  // row i of the GPU's is list()[i]
   VkBuffer buffer() const { return buffer_; }
+  static constexpr VkDeviceSize bytes() { return sizeof(float) * 4 * (1 + 3 * kSlots); }
   uint64_t uploads() const { return uploads_; }  // counted: the leaves and smoke relight their lamps on one
 
  private:

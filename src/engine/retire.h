@@ -17,8 +17,9 @@ namespace bxbe {
 
 class RetireQueue {
  public:
-  // The frames in flight (rendertarget.h kFramesInFlight, 2) and room over.
-  static constexpr uint64_t kFrames = 4;
+  // The frames in flight (rendertarget.h kFramesInFlight, 2), those a job on the
+  // compute queue may overlap (async_queue.h kMostFrames, 8) and room over.
+  static constexpr uint64_t kFrames = 11;
 
   void add(std::function<void()> free) { list_.push_back({std::move(free), frame_ + kFrames}); }
   // A frame begun: what was retired kFrames ago freed.

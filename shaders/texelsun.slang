@@ -26,9 +26,7 @@
 // changed since, or it's new; else an eighth of them an epoch (the sun
 // moving a penumbra on). Kept in the slot's tint word (from
 // params.tintAt; the top bit, RGB8 as fieldTint8 keeps it: a caustic can
-// focus it past 1). It goes to the blend in the slot's
-// visibility word too (top bit set; texelStore cleared it, so a white tint is
-// left 0), which colours the sun's share with it.
+// focus it past 1), where the blend colours the sun's share with it.
 //
 // Then the blend (blendMain): each listed texel's shadow is the 1-2-1 tent
 // over it and its 8 neighbours on its face (found by their keys), those that
@@ -106,6 +104,27 @@ void pickMain(uint3 id: SV_DispatchThreadID) {
     InterlockedAdd(list[skyWorkAt()], 1u, at);
     list[skyWorkAt() + 8u + at] = id.x;
   }
+  // Its reflection (texelgi.slang reflectMain): a surface smooth enough to trace, no debug view in
+  // the blend (sky_view, gi_view, pbr_view's normals, specular or mirror light: left as it shows it).
+  const uint view = (params.flags >> 6) & 3u;
+  if ((params.flags & 32u) != 0u && (params.flags & (28u | 256u)) == 0u && (params.giFlags & 6u) == 0u && view != 1u && view != 2u) {
+    const uint sw = table[texelRemap((params.mask + 1u) * 28u + slot * 4u + 1u, TEXEL_SLOTS)];
+    const float rough = float((sw >> 24) & 127u) / 127.0;
+    const bool lobe = (params.flags & 16384u) != 0u;
+    if (sw != 0u && rough * rough < (lobe ? kLobeRoughEnd : kReflectRoughEnd)) {
+      // texel_quality medium and low: a lobe's texel fires in its turn of every 2 or 3 frames (its
+      // key's hash the phase); the resolve passes over a ray not of this frame's, so its
+      // neighbours' rays and its history fill the frames between.
+      uint at;
+      if (!lobe || qualityTurn((table[texelRemap(slot * 4u, TEXEL_SLOTS)] >> 8) + params.frame)) {
+        InterlockedAdd(list[reflectWorkAt()], 1u, at);
+        list[reflectWorkAt() + 12u + at] = id.x;
+      } else {
+        InterlockedAdd(list[reflectWorkAt() + 1u], 1u, at);
+        list[reflectWorkEnd() - at] = id.x;
+      }
+    }
+  }
   if ((packed >> 31) == 0u) return;  // the sun doesn't reach it
   const float3 p = float3(asfloat(list[e + 1u]), asfloat(list[e + 2u]), asfloat(list[e + 3u]));
   const uint w = table[texelRemap(slot * 4u + 3u, TEXEL_SLOTS)];
@@ -121,9 +140,6 @@ void pickMain(uint3 id: SV_DispatchThreadID) {
     uint at;
     InterlockedAdd(list[params.workAt], 1u, at);
     list[params.workAt + 8u + at] = id.x | (edited ? 0x80000000u : 0u);
-  } else if (fieldTiles[13] != 0u) {
-    const float3 tint = tintOf(table[texelRemap(params.tintAt + slot, TEXEL_SLOTS)]);
-    if (any(abs(tint - 1.0) > 1e-3)) table[texelRemap(params.data + slot * 4u + 3u, TEXEL_SLOTS)] = tintBits(tint);  // dimmed or focused
   }
 }
 
@@ -137,6 +153,13 @@ void workArgsMain(uint3 id: SV_DispatchThreadID) {
     list[at + 5u] = 1u;
     list[at + 6u] = 1u;
   }
+  const uint r = reflectWorkAt();
+  list[r + 4u] = (list[r] + 63u) / 64u;
+  list[r + 5u] = 1u;
+  list[r + 6u] = 1u;
+  list[r + 8u] = max((list[r] + list[r + 1u] + 63u) / 64u, 1u);  // one at least: it keeps the frame's camera
+  list[r + 9u] = 1u;
+  list[r + 10u] = 1u;
 }
 
 // A texel on the sun's work list, marched.
@@ -198,7 +221,6 @@ void sunMain(uint3 id: SV_DispatchThreadID) {
   }
   table[texelRemap(slot * 4u + 3u, TEXEL_SLOTS)] = 0x80000000u | (epoch << 16) | (w & 0xFFFFu);
   if (glass) table[texelRemap(params.tintAt + slot, TEXEL_SLOTS)] = tintBits(tint);
-  if (any(abs(tint - 1.0) > 1e-3)) table[texelRemap(params.data + slot * 4u + 3u, TEXEL_SLOTS)] = tintBits(tint);  // dimmed or focused
 }
 
 // Whether the way to the sun from p (metres) goes within reach of an edit's
@@ -414,6 +436,22 @@ uint findTexel(uint2 key) {
   return 0xFFFFFFFFu;
 }
 
+// A texel just come into view, before its own rays are back: its sun by the sun map, whole (a tap,
+// hard; with no map, lit), its sky by GI's entry there (a quarter with none: a dark room's corner
+// and the open ground are about as far off, and it shows a frame or two).
+float sunMapNow(float3 p, float3 n) {
+  SunReach r = fieldSunReach(p);
+  if (!r.map) return 1.0;
+  r.fromM = 0.2, r.spanM = 0.1;
+  return sunMapFar(p + n * 0.1, r, true);
+}
+float skyNow(float3 c, float3 n) {
+  const float3 cb = c - n * (giCellMetres() * 0.25);
+  const uint level = giLevelOf(cb), face = giFaceOf(n);
+  const uint s = giFind(giPatchOf(cb, face, level), face, level);
+  return s != kGiNone && giLit(giAt(s)) ? halfValue(gi[giAt(s) + 7u] >> 16) : 0.25;
+}
+
 [shader("compute")]
 [numthreads(64, 1, 1)]
 void blendMain(uint3 id: SV_DispatchThreadID) {
@@ -426,9 +464,13 @@ void blendMain(uint3 id: SV_DispatchThreadID) {
   const uint face = (packed >> 24) & 0x7Fu;
   const float3 n = normalize(float3(snormOf(packed), snormOf(packed >> 8), snormOf(packed >> 16)));
   const uint own = table[texelRemap(slot * 4u + 3u, TEXEL_SLOTS)];
-  const float soft = lit ? rawSoft(own) : 0.0;
+  // Just come into view and not marched yet (its job ends a frame or two on: async_queue.h): its
+  // neighbours' shadow, else the sun map's, till then.
+  const uint step = (params.flags & 262144u) != 0u ? params.frame : params.drawn;  // the blends of it
+  const bool unmarched = lit && (own >> 31) == 0u;
+  const float soft = unmarched ? 1.0 : lit ? rawSoft(own) : 0.0;
   const bool skyOn = (params.flags & 1u) != 0u;
-  float sum = rawVis(own) * 4.0, weight = 4.0;
+  float sum = unmarched ? 0.0 : rawVis(own) * 4.0, weight = unmarched ? 0.0 : 4.0;
   // The sky: V, AO and the bent normal, weighted by the tent where there are rays.
   const uint at = params.skyAt + slot * 4u;
   float4 skySum = float4(0.0, 0.0, 0.0, 0.0);  // V, AO, weight, the lit ground
@@ -441,9 +483,20 @@ void blendMain(uint3 id: SV_DispatchThreadID) {
       bentSum = float3(halfValue(b0 & 0xFFFFu), halfValue(b0 >> 16), halfValue(b1 >> 16)) * 4.0;
     }
   }
+  // texel_quality medium and low, a key's block: its light's put back at its texels' scale at the read
+  // (texelread.slang), so here the shadow and the lights at its corners (each the mean of the blocks that
+  // meet there), its light by the face's own normal.
+  const bool block = kTexelQuality > 1 && (face >> 5) != 0u;
+  const bool lampsOn = (params.flags & 65536u) != 0u;
+  float bv[9], bl[9];  // the blocks round it: the sun's visibility, the lights' luminance (-1 none there)
+  float bt[9];  // ... and how much of it their glass lets through
+  for (int i = 0; i < 9; ++i) bv[i] = bl[i] = bt[i] = -1.0;
+  float3 tintSum = float3(0.0, 0.0, 0.0);
+  float3 lampNear = float3(0.0, 0.0, 0.0);
+  float softNear = 0.0, softOf = 0.0;
   // An axis face's neighbours on its plane (a model's too: its face code + 8,
   // keyed alike), so a model's top isn't each texel's own few rays.
-  if ((face & 7u) < 6u && (soft > 0.0 || skyOn)) {
+  if ((face & 7u) < 6u && (soft > 0.0 || skyOn || block)) {
     const float stride = kTexelMetres * float(keySide((face >> 5) & 3u));  // a key's block (terrain.slang gCoarse, kTexelQuality)
     const uint axis = (face & 7u) >> 1;
     const float3 a = axis == 0u ? float3(0.0, 1.0, 0.0) : float3(1.0, 0.0, 0.0);
@@ -454,6 +507,23 @@ void blendMain(uint3 id: SV_DispatchThreadID) {
         const uint s = findTexel(texelKey(c + (a * float(x) + b * float(y)) * stride, face));
         if (s == 0xFFFFFFFFu) continue;
         const float tent = float((2 - abs(x)) * (2 - abs(y)));
+        if (block) {
+          const uint sunWord = table[texelRemap(s * 4u + 3u, TEXEL_SLOTS)];
+          if ((sunWord >> 31) != 0u) {
+            bv[(y + 1) * 3 + x + 1] = rawVis(sunWord);
+            if (fieldTiles[13] != 0u) {
+              const float3 t = tintOf(table[texelRemap(params.tintAt + s, TEXEL_SLOTS)]);
+              bt[(y + 1) * 3 + x + 1] = dot(t, float3(0.2126, 0.7152, 0.0722));
+              tintSum += t * tent;
+            }
+            softNear += rawSoft(sunWord) * tent, softOf += tent;
+          }
+          if (lampsOn) {
+            const float3 l = rgbValue(table[texelRemap(params.lampAt + s * 2u, TEXEL_SLOTS)]);
+            bl[(y + 1) * 3 + x + 1] = dot(l, float3(0.2126, 0.7152, 0.0722));
+            lampNear += l;
+          }
+        }
         if (skyOn) {
           const uint sa = params.skyAt + s * 4u;
           const float3 kept = skyKept(table[texelRemap(sa + 2u, TEXEL_SLOTS)]);
@@ -467,27 +537,37 @@ void blendMain(uint3 id: SV_DispatchThreadID) {
         const uint w = table[texelRemap(s * 4u + 3u, TEXEL_SLOTS)];
         if ((w >> 31) == 0u) continue;  // no shadow kept
         // As much as the harder of the two lets: a contact edge stays hard on both sides.
-        const float k = tent * min(soft, rawSoft(w));
+        const float k = tent * (unmarched ? 1.0 : min(soft, rawSoft(w)));
         sum += rawVis(w) * k;
         weight += k;
       }
     }
   }
-  float sunVis = 0.0;
+  float sunVis = 0.0, blockSmoke = 1.0, blockPassed = 1.0;  // (blockPassed: of the sun, for the light leaving the block)
   float3 sunTint = float3(1.0, 1.0, 1.0);
   if (lit) {
     // The shadow, and the glass's tint (sunMain) into the sun's share.
     const uint sd = params.data + slot * 4u;
-    const uint tw = table[texelRemap(sd + 3u, TEXEL_SLOTS)];
+    const uint tw = fieldTiles[13] != 0u ? table[texelRemap(params.tintAt + slot, TEXEL_SLOTS)] : 0u;
     // The cloud spells' smoke on the way, every frame (it rolls out and drifts; never stored).
-    float vis = sum / weight;
-    if (vis > 0.0 && clouds.head.y > 0.5) vis *= smokeSun(c + n * 0.01, params.sun.xyz);
-    table[texelRemap(sd + 3u, TEXEL_SLOTS)] = asuint(vis);
+    float vis = weight > 0.0 ? sum / weight : sunMapNow(c, n);
+    const float smoke = vis > 0.0 && clouds.head.y > 0.5 ? smokeSun(c + n * 0.01, params.sun.xyz) : 1.0;
+    bv[4] = unmarched ? vis : rawVis(own);
+    softNear += soft * 4.0, softOf += 4.0;
+    vis *= smoke;
+    blockSmoke = smoke;
+    table[texelRemap(sd + 3u, TEXEL_SLOTS)] = asuint(block ? bv[4] : vis);
     sunVis = vis;
-    if ((tw >> 31) != 0u) {
-      sunTint = tintOf(tw);
+    if ((tw >> 31) != 0u) sunTint = tintOf(tw);
+    if (block) {
+      // How much gets through is drawn between the blocks at the read; the colour is theirs all round, at a luminance of 1.
+      blockPassed = bt[4] = dot(sunTint, float3(0.2126, 0.7152, 0.0722));
+      tintSum += sunTint * 4.0;
+      sunTint = tintSum / max(dot(tintSum, float3(0.2126, 0.7152, 0.0722)), 1e-4);
+    }
+    if ((tw >> 31) != 0u || block) {
       const uint w1 = table[texelRemap(sd + 1u, TEXEL_SLOTS)], w2 = table[texelRemap(sd + 2u, TEXEL_SLOTS)];
-      const float3 sun = float3(halfValue(w1 >> 16), halfValue(w2 & 0xFFFFu), halfValue(w2 >> 16)) * sunTint;
+      const float3 sun = float3(halfValue(w1 >> 16), halfValue(w2 & 0xFFFFu), halfValue(w2 >> 16)) * sunTint * (block ? smoke : 1.0);
       table[texelRemap(sd + 1u, TEXEL_SLOTS)] = (w1 & 0xFFFFu) | (halfBits(sun.r) << 16);
       table[texelRemap(sd + 2u, TEXEL_SLOTS)] = halfBits(sun.g) | (halfBits(sun.b) << 16);
     }
@@ -495,6 +575,7 @@ void blendMain(uint3 id: SV_DispatchThreadID) {
   // The sky's share, occluded, into the colour.
   float V = 1.0, ao = 1.0, groundLit = 1.0;
   float3 bentDir = n;
+  if (skyOn && skySum.z <= 0.0) V = skyNow(c, n);
   if (skySum.z > 0.0) {
     V = skySum.x / skySum.z;
     ao = skySum.y / skySum.z;
@@ -511,18 +592,18 @@ void blendMain(uint3 id: SV_DispatchThreadID) {
   const uint surfBits = (params.flags & 32u) != 0u ? table[texelRemap(surfAt + 1u, TEXEL_SLOTS)] : 0u;
   const Pbr pb = pbrFromBits(table[texelRemap(surfAt, TEXEL_SLOTS)], surfBits, n, normalize(sky.camera.xyz - c));
   if (pb.on) {
-    if (skySum.z > 0.0) V *= giTilt(bentDir, n, pb.n);
-    bentDir = normalize(bentDir + pb.n - n);
+    if (skySum.z > 0.0 && !block) V *= giTilt(bentDir, n, pb.n);
+    if (!block) bentDir = normalize(bentDir + pb.n - n);
   }
   // The sky through the cloud spells' smoke over its hemisphere (smokecommon.slang
   // smokeSky): a frame's rays, turned each frame, into a mean kept in the slot
   // (unorm16, and the frame it was kept in: a texel not seen last frame starts again).
   if (clouds.head.y > 0.5) {
     const uint sw = 19u * (params.mask + 1u) + slot, kept = table[texelRemap(sw, TEXEL_SLOTS)];
-    const float now = smokeSky(c + n * 0.01, n, kSmokeSkyTexelRays, params.frame);
-    const bool going = (kept >> 16) == ((params.frame - 1u) & 0xFFFFu);
+    const float now = smokeSky(c + n * 0.01, n, kSmokeSkyTexelRays, step);
+    const bool going = (kept >> 16) == ((step - 1u) & 0xFFFFu);
     const float s = going ? lerp(float(kept & 0xFFFFu) / 65535.0, now, kSmokeSkyEase) : now;
-    table[texelRemap(sw, TEXEL_SLOTS)] = ((params.frame & 0xFFFFu) << 16) | uint(round(saturate(s) * 65535.0));
+    table[texelRemap(sw, TEXEL_SLOTS)] = ((step & 0xFFFFu) << 16) | uint(round(saturate(s) * 65535.0));
     V *= s;
   }
   const uint d = params.data + slot * 4u;
@@ -540,10 +621,10 @@ void blendMain(uint3 id: SV_DispatchThreadID) {
     // two at most GI's slices, up to 4), in turn by slot, eased as often per frame.
     const uint slices = (params.giFlags >> 8) & 255u;
     const uint period = slices >= 4u ? 4u : slices >= 2u ? 2u : 1u;
-    if (kept == 0u || ((params.frame + slot) & (period - 1u)) == 0u) {
+    if (kept == 0u || ((step + slot) & (period - 1u)) == 0u) {
       float aoE;
       float3 now = float3(0.0, 0.0, 0.0);
-      if (giBounceAt(c, n, pb.n, now, aoE)) now *= min(ao / max(aoE, 0.05), 1.0);  // at the bumped normal
+      if (giBounceAt(c, n, block ? n : pb.n, now, aoE)) now *= min(ao / max(aoE, 0.05), 1.0);  // at the bumped normal
       const float ease = 1.0 - pow(1.0 - kGiTexelEase, float(period));
       bounce = kept != 0u ? lerp(rgbValue(kept), now, ease) : now;
       table[texelRemap(bw, TEXEL_SLOTS)] = rgbBits(bounce);
@@ -561,7 +642,7 @@ void blendMain(uint3 id: SV_DispatchThreadID) {
     float3 g = float3(1.0, 1.0, 1.0) * (((params.flags & 4u) != 0u ? V : (params.flags & 8u) != 0u ? ao : groundLit) * 0.3);  // tone mapped mid grey at 1
     if (pbrView == 1u) g = (pb.n * 0.5 + 0.5) * 0.3;
     if (pbrView == 2u) g = float3(dot(pb.f0, float3(0.2126, 0.7152, 0.0722)), pbrAlpha(pb), pb.metal ? 1.0 : 0.0) * 0.3;
-    if (mirrorView) g = rgbValue(table[texelRemap(surfAt + 3u, TEXEL_SLOTS)]);
+    if (mirrorView) g = rgbValue(table[texelRemap(params.lampAt + slot * 2u + 1u, TEXEL_SLOTS)]);
     if (sunGlassView) g = sunTint * (sunVis * 0.3);  // glass_view sun: the sun's visibility times the glass's tint and caustics
     if ((params.giFlags & 2u) != 0u) g = bounce * (params.giStrength * 0.5 / kGiPi);
     if ((params.giFlags & 4u) != 0u) {
@@ -579,38 +660,101 @@ void blendMain(uint3 id: SV_DispatchThreadID) {
   const float3 part = rgbValue(table[texelRemap(at, TEXEL_SLOTS)]);
   const uint w0 = table[texelRemap(d, TEXEL_SLOTS)], w1 = table[texelRemap(d + 1u, TEXEL_SLOTS)];
   float3 base = float3(halfValue(w0 & 0xFFFFu), halfValue(w0 >> 16), halfValue(w1 & 0xFFFFu));
+  // The lights and the mirror light (texellamp.slang) on what they light, their highlights below.
+  if (lampsOn && !block) base += rgbValue(table[texelRemap(surfAt + 3u, TEXEL_SLOTS)]) * rgbValue(table[texelRemap(params.lampAt + slot * 2u, TEXEL_SLOTS)]);
   float3 leaving = base;  // without gi_strength's gain: the light GI's rays bring back stays physical
+  float3 way = n;  // the ambient's, for the block's texels
+  float3 reflected = float3(0.0, 0.0, 0.0);
   if (any(part > 0.0)) {
     // The ambient at the bent normal, less the sun's bounce off ground in
     // shadow; the floor stands in for the bounce where GI is off (with it, gi_floor's little).
     const float3 amb = max(skyIrradiance(bentDir) - skyGroundLights(bentDir) * (1.0 - groundLit), float3(0.0, 0.0, 0.0));
     leaving = base + part * (amb * lerp((giOn ? params.giFloor : params.sun.w) * ao, 1.0, V) + bounce);
+    way = bentDir * (dot(amb, float3(0.2126, 0.7152, 0.0722)) * V) + n * (dot(bounce, float3(0.2126, 0.7152, 0.0722)) + 1e-4);
     base = leaving + part * bounce * (params.giStrength - 1.0);
-    table[texelRemap(d, TEXEL_SLOTS)] = halfBits(base.r) | (halfBits(base.g) << 16);
-    table[texelRemap(d + 1u, TEXEL_SLOTS)] = halfBits(base.b) | (w1 & 0xFFFF0000u);
   }
   if (pb.on) {
     // PBR's specular, into the colour, not the light leaving it (GI's rays
     // read that: a highlight goes with the view). The lights' highlights
     // (texellamp.slang), the sun's under its shadow and tint, and the
     // reflection's ambient part: the sky at R, occluded as the sky is, and
-    // the bounce (the ray's part comes after: texelgi.slang reflectMain).
-    float3 spec = rgbValue(table[texelRemap(surfAt + 3u, TEXEL_SLOTS)]) + rgbValue(table[texelRemap(surfAt + 2u, TEXEL_SLOTS)]) * (sunVis * sunTint);
+    // the bounce; the rest the rays' (texelgi.slang reflectResolveMain keeps their light in the
+    // slot's lobe words; the ambient's whole till one has come back).
+    float3 spec = (lampsOn ? rgbValue(table[texelRemap(params.lampAt + slot * 2u + 1u, TEXEL_SLOTS)]) : float3(0.0, 0.0, 0.0)) + rgbValue(table[texelRemap(surfAt + 2u, TEXEL_SLOTS)]) * (sunVis * sunTint);
     const float3 env = skyIrradiance(pbrReflect(pb, n)) * lerp((giOn ? params.giFloor : params.sun.w) * ao, 1.0, V) +
                        bounce * params.giStrength;
-    spec += pb.F * env * ((1.0 - pbrRayShareFor(pb, (params.flags & 16384u) != 0u)) / kPbrPi);
+    float share = (params.flags & 131072u) != 0u ? pbrRayShareFor(pb, (params.flags & 16384u) != 0u) : 0.0;
+    if (share > 0.0) {
+      const uint ra = (params.mask + 1u) * 32u + slot * 4u;
+      if (((table[texelRemap(ra + 3u, TEXEL_SLOTS)] >> 16) & 63u) != 0u) spec += pb.F * share * lobeKeptValue(table[texelRemap(ra + 2u, TEXEL_SLOTS)]);
+      else share = 0.0;
+    }
+    spec += pb.F * env * ((1.0 - share) / kPbrPi);
+    if (block) {
+      // Its texels' own surfaces reflect it (texelread.slang blockLight): what there is to reflect, F aside, at the face's normal.
+      const float3 flatEnv = skyIrradiance(pbrReflect(pbrTurned(pb, n), n)) * lerp((giOn ? params.giFloor : params.sun.w) * ao, 1.0, V) +
+                             bounce * params.giStrength;
+      reflected = flatEnv * ((1.0 - share) / kPbrPi);
+      if (share > 0.0) reflected += share * lobeKeptValue(table[texelRemap((params.mask + 1u) * 32u + slot * 4u + 2u, TEXEL_SLOTS)]);
+      if (lampsOn) reflected += rgbValue(table[texelRemap(params.lampAt + slot * 2u + 1u, TEXEL_SLOTS)]) / max(pb.F, float3(0.02, 0.02, 0.02));
+      spec = float3(0.0, 0.0, 0.0);
+    }
     if (pbrView == 3u) {  // pbr_view reflect: what the specular adds, alone (the sun's share off)
       base = spec;
       table[texelRemap(d + 3u, TEXEL_SLOTS)] = 0u;
     } else {
       base += spec;
     }
-    table[texelRemap(d, TEXEL_SLOTS)] = halfBits(base.r) | (halfBits(base.g) << 16);
-    table[texelRemap(d + 1u, TEXEL_SLOTS)] = halfBits(base.b) | (table[texelRemap(d + 1u, TEXEL_SLOTS)] & 0xFFFF0000u);
+  }
+  table[texelRemap(d, TEXEL_SLOTS)] = halfBits(base.r) | (halfBits(base.g) << 16);
+  table[texelRemap(d + 1u, TEXEL_SLOTS)] = halfBits(base.b) | (w1 & 0xFFFF0000u);
+  if (block) {
+    const uint x = texelBlockAt(slot, TEXEL_SLOTS);
+    const float3 ownLamp = lampsOn ? rgbValue(table[texelRemap(params.lampAt + slot * 2u, TEXEL_SLOTS)]) : float3(0.0, 0.0, 0.0);
+    bl[4] = dot(ownLamp, float3(0.2126, 0.7152, 0.0722));
+    lampNear += ownLamp;
+    if (!lit) bv[4] = 0.0;
+    if (!lit) bt[4] = 1.0;
+    float cv[4], cl[4], most = bl[4];
+    uint passes = blockPassBits(bt[4]) << 24u;
+    for (int k = 0; k < 4; ++k) {
+      float v = 0.0, vn = 0.0, l = 0.0, ln = 0.0, t = 0.0, tn = 0.0;
+      for (int q = 0; q < 4; ++q) {
+        const int i = ((k >> 1) + (q >> 1)) * 3 + (k & 1) + (q & 1);
+        if (bv[i] >= 0.0) v += bv[i], vn += 1.0;
+        if (bl[i] >= 0.0) l += bl[i], ln += 1.0;
+        if (bt[i] >= 0.0) t += bt[i], tn += 1.0;
+      }
+      cv[k] = v / max(vn, 1.0);
+      cl[k] = l / max(ln, 1.0);
+      passes |= blockPassBits(t / max(tn, 1.0)) << (6u * uint(k));
+      most = max(most, cl[k]);
+    }
+    uint corners = 0u, lamps = 0u;
+    for (uint k = 0u; k < 4u; ++k) {
+      corners |= uint(round(saturate(cv[k]) * 255.0)) << (8u * k);
+      if (most > 0.0) lamps |= uint(round(cl[k] / most * 63.0)) << (6u * k);
+    }
+    if (most > 0.0) lamps |= uint(round(bl[4] / most * 63.0)) << 24u;
+    const float3 lampPart = rgbValue(table[texelRemap(surfAt + 3u, TEXEL_SLOTS)]);
+    const float3 lampMost = most > 0.0 ? lampNear * (most / max(dot(lampNear, float3(0.2126, 0.7152, 0.0722)), 1e-9)) * lampPart : float3(0.0, 0.0, 0.0);
+    leaving = (leaving + lampPart * ownLamp) * pb.kd;
+    table[x + 1u] = corners;
+    table[x + 2u] = lamps;
+    table[x + 3u] = rgbBits(lampMost);
+    table[x + 5u] = rgbBits(reflected);
+    table[x + 9u] = passes;
+    // The light leaving it, all its texels': their cards' and rigs' shadow's mean.
+    const uint side = uint(kTexelQuality), c0 = table[x + 7u], c1 = table[x + 8u];
+    float cards = 0.0;
+    for (uint k = 0u; k < side * side; ++k) cards += float((k < 5u ? c0 >> (6u * k) : c1 >> (6u * (k - 5u))) & 63u);
+    blockPassed *= cards / (63.0 * float(side * side));
+    table[x + 6u] = lit && pb.on ? rgbBits(skyLight(params.sunLight) * sunTint * blockSmoke) : 0u;
+    table[x] = (table[x] & 1023u) | (uint(round(softNear / max(softOf, 1.0) * 15.0)) << 10) | (octByte(way) << 14) | 0x80000000u;
   }
   // The light leaving the texel (the view's parts aren't in it): the colour and the sun's share.
   const uint w2 = table[texelRemap(d + 2u, TEXEL_SLOTS)];
-  const float3 sun = lit ? float3(halfValue(w1 >> 16), halfValue(w2 & 0xFFFFu), halfValue(w2 >> 16)) * asfloat(table[texelRemap(d + 3u, TEXEL_SLOTS)])
+  const float3 sun = lit ? float3(halfValue(w1 >> 16), halfValue(w2 & 0xFFFFu), halfValue(w2 >> 16)) * (asfloat(table[texelRemap(d + 3u, TEXEL_SLOTS)]) * (block ? saturate(dot(n, params.sun.xyz)) * blockPassed : 1.0)) * (block ? pb.kd : float3(1.0, 1.0, 1.0))
                          : float3(0.0, 0.0, 0.0);
   table[texelRemap(lightAt, TEXEL_SLOTS)] = rgbBits(leaving + sun);
 }

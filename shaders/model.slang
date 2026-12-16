@@ -223,6 +223,14 @@ float4 fsBlend(VertexOut in) : SV_Target {
   return float4(skyAerial(c.rgb, in.world), c.a);
 }
 
+// ... a light's alone (a torch's flames: unlit, shadeModel's way out), without the rest of the shader.
+[shader("fragment")]
+float4 fsBlendFlame(VertexOut in) : SV_Target {
+  const float4 albedo = modelAlbedo(in);
+  if (albedo.a < 1.0 / 255.0) discard;
+  return float4(skyAerial(albedo.rgb * outsideShade(in.world, params.debug.yzw, params.light.w), in.world), albedo.a);
+}
+
 // --- The texel cache (Tier B, texelcache.slang: the visible-texel table) ---
 uint2 modelKey(VertexOut in, out float3 c) {
   const float3 n = normalOf(in.q0.w & 7);
@@ -235,17 +243,20 @@ KeyOut fsKey(VertexOut in) {
   float3 c;
   KeyOut o;
   o.key = modelKey(in, c);
-  o.far = rgbBits(float3(1.0, 1.0, 1.0));  // models' art isn't filtered far off (yet)
   if (modelAlbedo(in).a < 0.5) discard;
   return o;
 }
 
 [shader("fragment")]
-void fsShade(VertexOut in) {
+[earlydepthstencil]
+PixelOut fsShade(VertexOut in) {
   float3 c;
   const uint2 key = modelKey(in, c);
+  if (modelAlbedo(in).a < 0.5) discard;
+  PixelOut o;
+  o.far = uint4(rgbBits(float3(1.0, 1.0, 1.0)), 0u, 0u, 0u);  // models' art isn't filtered far off (yet)
   uint slot;
-  if (!texelClaimed(in.position.xy, uint(params.misc.y), key, slot) || texelFresh(slot)) return;
+  if (!texelClaimed(in.position.xy, uint(params.misc.y), key, slot) || texelFresh(slot)) return o;
   VertexOut v = in;
   v.world = c;
   gDeferSun = true;
@@ -254,7 +265,8 @@ void fsShade(VertexOut in) {
   float3 at, as;
   skyAerialParts(c, at, as);  // the view's parts: the read puts them on the texel's light
   const float outside = outsideShade(c, params.debug.yzw, params.light.w);
-  texelStore(slot, base, gSunPart, gSkyPart, gLampPart, gLampCards, c, n, faceCode(n) + 8u, at * outside, as, gPbr, gSunSpec);
+  texelStore(slot, base, gSunPart, gSkyPart, gLampPart, c, n, faceCode(n) + 8u, at * outside, as, gPbr, gSunSpec);
+  return o;
 }
 
 // The sun map (terrain.slang fsSunMap): the model's solid faces, through vsMain

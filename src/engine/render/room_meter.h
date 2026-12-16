@@ -19,7 +19,8 @@ class RoomMeter {
   void destroy();
   // Tier C's from the box light's cells, Tier B's (field) from the room's air.
   void record(VkCommandBuffer cmd, const TerrainFrame& frame, const InteriorFrame& interior, bool field,
-              const LightVolume& box, uint32_t smokeCubes);
+              const LightVolume& box, uint32_t smokeCubes,
+              bool aside = false);  // aside: in a job on the compute queue
   VkBuffer buffer() const { return buffer_; }
 
   // Its pipelines (TerrainPass::buildPipeline makes them): the sum and the ease, Tier C's then Tier B's.
@@ -27,6 +28,9 @@ class RoomMeter {
   VkPipeline fieldPipeline = VK_NULL_HANDLE, fieldEasePipeline = VK_NULL_HANDLE;
 
  private:
+  // The draws' stage, where the queue has one.
+  VkPipelineStageFlags fragments() const { return aside_ ? 0 : VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT; }
+  bool aside_ = false;
   void recordField(VkCommandBuffer cmd, const TerrainFrame& frame, const InteriorFrame& interior);
 
   static constexpr int kLevels = 8;  // block levels of a room's air sampled, at most

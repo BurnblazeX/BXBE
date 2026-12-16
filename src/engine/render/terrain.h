@@ -167,7 +167,11 @@ class TerrainPass {
   void recordRoomPass(VkCommandBuffer cmd);
   void recordCards(VkCommandBuffer cmd);
   void recordFrame(VkCommandBuffer cmd, VkExtent2D extent);
-  void recordRigLightPass(VkCommandBuffer cmd);  // Tier B's rigs' light, beside the cache (the graph's barrier before the draw)
+  // The rays (and the rigs' light) as a job on the compute queue, and whether this frame starts one.
+  // sparse: the texels' light put together only in those frames.
+  void setRays(bool aside, bool lighting, bool sparse) { aside_ = aside, lighting_ = lighting, sparse_ = sparse; }
+  void recordRays(VkCommandBuffer frame, VkCommandBuffer job);
+  void recordRigLightPass(VkCommandBuffer cmd, bool aside = false);  // Tier B's rigs' light, beside the cache (the graph's barrier before the draw)
   void recordDraw(VkCommandBuffer cmd, VkExtent2D extent);  // the main pass
   bool drawing() const { return drawing_; }
 
@@ -199,6 +203,7 @@ class TerrainPass {
   VkPipeline opaquePipeline_ = VK_NULL_HANDLE;  // the opaque faces: terrain.slang fsOpaque, no discard
   VkPipeline pipeline_ = VK_NULL_HANDLE, blendPipeline_ = VK_NULL_HANDLE, spritePipeline_ = VK_NULL_HANDLE;
   VkPipeline glassDrawPipeline_ = VK_NULL_HANDLE;  // the translucent faces, writing depth (glassTraced_)
+  VkPipeline glassTracedPipeline_ = VK_NULL_HANDLE;  // ... with no more than the traced glass needs (terrain.slang fsBlendTraced)
   VkPipeline markerPipeline_ = VK_NULL_HANDLE, outlinePipeline_ = VK_NULL_HANDLE,
              pathPipeline_ = VK_NULL_HANDLE;
   // The art and the sprite sheets: what's drawn from, and what's uploaded.
@@ -230,6 +235,13 @@ class TerrainPass {
   const Lights* lights_ = nullptr;
   VkBuffer cardBuffer_ = VK_NULL_HANDLE;  // the sprites' shadow cards and the rigs' boxes, updated every frame
   VmaAllocation cardMemory_ = VK_NULL_HANDLE;
+  VkDeviceSize cardBytes_ = 0;
+  // The rays' job's copies of what the frames write over: the cards, the lights, the mirrors (recordRays).
+  static constexpr int kRayInputs = 3;
+  VkBuffer rayInputs_[kRayInputs] = {};
+  VmaAllocation rayInputMemory_[kRayInputs] = {};
+  bool aside_ = false, lighting_ = true, sparse_ = false;
+  double roomDt_ = 0;  // since the room meter last ran
   uint64_t recordCount_ = 0;  // frames recorded
   uint32_t skip_ = 0;
   // The field's buffers (or a dummy), and the pipelines' variant.

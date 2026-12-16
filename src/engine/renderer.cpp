@@ -12,6 +12,7 @@
 #include <format>
 
 #include "engine/gpu.h"
+#include "engine/gpu_zone.h"
 #include "engine/log.h"
 #include "engine/module.h"
 #include "engine/rendertarget.h"
@@ -243,9 +244,11 @@ Renderer::Renderer(ModuleRegistry& modules, RecordFn uiPass)
   world("cards", [this](VkCommandBuffer cmd, const PassContext&) { terrain_.recordCards(cmd); });
   world("frame", [this](VkCommandBuffer cmd, const PassContext& ctx) { terrain_.recordFrame(cmd, ctx.extent); });
   world("rig light", [this](VkCommandBuffer cmd, const PassContext&) { terrain_.recordRigLightPass(cmd); },
-        [this] { return terrain_.drawing(); }, {{rigLight, sync::computeWrite}});
+        [this] { return terrain_.drawing() && !raysAside(); }, {{rigLight, sync::computeWrite}});
   const auto cached = [this] { return terrain_.texels().runs(); };
   const auto field = [this] { return terrain_.texels().fieldRuns(); };
+  // The rays: here only without a compute queue (recordOffscreen records them as its job).
+  const auto inFrame = [this] { return terrain_.texels().fieldRuns() && !raysAside(); };
   world("texel keys", [this](VkCommandBuffer cmd, const PassContext&) { terrain_.texels().recordKeys(cmd); }, cached);
   world("texel insert", [this](VkCommandBuffer cmd, const PassContext&) { terrain_.texels().recordInsert(cmd); }, cached,
         {{cache, sync::computeWrite}});
@@ -259,18 +262,18 @@ Renderer::Renderer(ModuleRegistry& modules, RecordFn uiPass)
   // The rig light's wait where it's read, though it splits the run: in the
   // run's first barrier instead it was 0.2-1 ms slower (Tier B, 1440p).
   const Syncs raysRig{{cache, sync::computeIndirect}, {rigLight, sync::computeRead}};
-  world("texel sun", [this](VkCommandBuffer cmd, const PassContext&) { terrain_.texels().recordSun(cmd); }, field, rays);
-  world("texel sky", [this](VkCommandBuffer cmd, const PassContext&) { terrain_.texels().recordSky(cmd); }, field, rays);
-  world("texel lamps", [this](VkCommandBuffer cmd, const PassContext&) { terrain_.texels().recordLamps(cmd); }, field, rays);
-  world("texel glass lamps", [this](VkCommandBuffer cmd, const PassContext&) { terrain_.texels().recordGlassLamps(cmd); }, field,
+  world("texel sun", [this](VkCommandBuffer cmd, const PassContext&) { terrain_.texels().recordSun(cmd); }, inFrame, rays);
+  world("texel sky", [this](VkCommandBuffer cmd, const PassContext&) { terrain_.texels().recordSky(cmd); }, inFrame, rays);
+  world("texel lamps", [this](VkCommandBuffer cmd, const PassContext&) { terrain_.texels().recordLamps(cmd); }, inFrame, rays);
+  world("texel glass lamps", [this](VkCommandBuffer cmd, const PassContext&) { terrain_.texels().recordGlassLamps(cmd); }, inFrame,
         rays);
-  world("texel reflections", [this](VkCommandBuffer cmd, const PassContext&) { terrain_.texels().recordReflect(cmd); }, field,
+  world("texel reflections", [this](VkCommandBuffer cmd, const PassContext&) { terrain_.texels().recordReflect(cmd); }, inFrame,
         raysRig);
-  world("texel glass", [this](VkCommandBuffer cmd, const PassContext&) { terrain_.texels().recordGlass(cmd); }, field, raysRig);
+  world("texel glass", [this](VkCommandBuffer cmd, const PassContext&) { terrain_.texels().recordGlass(cmd); }, inFrame, raysRig);
   world("texel blend", [this](VkCommandBuffer cmd, const PassContext&) { terrain_.texels().recordBlend(cmd); }, field,
-        {{cache, sync::computeWrite}});
+        {{cache, sync::computeIndirectWrite}});
   // GI beside the main pass: the graph puts the main pass's barriers in before it.
-  world("gi", [this](VkCommandBuffer cmd, const PassContext&) { terrain_.texels().recordGi(cmd); }, field,
+  world("gi", [this](VkCommandBuffer cmd, const PassContext&) { terrain_.texels().recordGi(cmd); }, inFrame,
         {{cache, sync::computeRead}, {rigLight, sync::computeRead}}, true);
   PassDesc terrain;
   terrain.name = "terrain";
@@ -649,22 +652,16 @@ void Renderer::noteFrameMs(double ms) {
   if (!(ms > 0) || ms > 1000) return;
   frameMsEased_ = frameMsEased_ <= 0 ? ms : frameMsEased_ + (ms - frameMsEased_) * 0.02;
   int s = giSlices_;
-  if (giHz_ > 0 && frameMsEased_ > 0) {
+  const double every = raysAside() && lightMsEased_ > 0 ? lightMsEased_ : frameMsEased_;  // how often the rays run
+  if (giHz_ > 0 && every > 0) {
     // The slices that keep an entry's updates near giHz_ a second, with a
     // quarter slice of hysteresis so a frame rate near a step doesn't flip it.
-    const double ideal = 1000.0 / (frameMsEased_ * giHz_);
+    const double ideal = 1000.0 / (every * giHz_);
     s = giSlicesNow_;
     if (ideal >= s + 1.0 || ideal < s - 0.25) s = static_cast<int>(ideal);
     s = std::clamp(s, giSlices_, std::max(giSlices_, kGiMaxSlices));
   }
   giSlicesNow_ = s;
-  // The texel cache's relight period in frames (texelcache.slang texelFresh), with the same hysteresis.
-  const int block = texelBlockSetting();
-  const double relight = relightMs_ >= 0 ? relightMs_ : block == 3 ? 12.0 : block == 2 ? 8.0 : 0.0;
-  const double frames = frameMsEased_ > 0 ? relight / frameMsEased_ : 1.0;
-  int r = relightNow_;
-  if (frames >= r + 1.0 || frames < r - 0.25) r = static_cast<int>(frames);
-  relightNow_ = std::clamp(r, 1, 8);
 }
 
 void Renderer::setScene(const World* world, const TerrainFrame& frame) {
@@ -674,7 +671,6 @@ void Renderer::setScene(const World* world, const TerrainFrame& frame) {
   f.voxelAO = modules_.active("voxelao");
   f.gi = modules_.active("gi");
   f.giStrength = giStrength_, f.giFloor = giFloor_, f.giSlices = giSlicesNow_, f.giView = giView_, f.giLevelPx = giLevelPx_, f.giCascades = giCascades_;
-  f.relightFrames = relightNow_;
   f.pbr = modules_.active("pbr");
   f.pbrView = pbrView_;
   f.glassView = glassDebugView_;
@@ -860,12 +856,35 @@ bool Renderer::buildMeter() {
   return true;
 }
 
+// Tier B and A: whether the rays run on the GPU's compute queue, beside the frames.
+bool Renderer::raysAside() const { return gpu_ && gpu_->async.ready() && asyncRays_; }
+
 void Renderer::recordOffscreen(VkCommandBuffer cmd, uint32_t frame) {
   if (gpu_) gpu_->retire.tick();  // a frame begun: what's retired long enough freed
   if (!ready()) return;  // warming up: the progress screen only
   updateExposure(frame);
   const double time = static_cast<double>(SDL_GetTicksNS() - startNs_) / 1e9;
+  // The rays: a job beside the frames, a new one once the last has ended.
+  const bool aside = raysAside();
+  if (gpu_) aside ? gpu_->async.frame() : gpu_->async.wait();
+  bool lighting = !aside || gpu_->async.idle();
+  const double hz = lightHz_ >= 0 ? lightHz_ : texelBlockSetting() == 1 ? 0.0 : texelBlockSetting() == 2 ? 120.0 : 90.0;
+  if (aside && lighting) {
+    const double since = (time - lightAt_) * 1000;
+    lighting = hz <= 0 || since >= 1000 / hz || since < 0;
+    if (lighting) {
+      if (since > 0 && since < 1000) lightMsEased_ = lightMsEased_ <= 0 ? since : lightMsEased_ + (since - lightMsEased_) * 0.04;
+      lightAt_ = time;
+    }
+  }
+  terrain_.setRays(aside, lighting, hz > 0 && texelBlockSetting() > 1);
   graph_.recordOffscreen(cmd, frame, time, modules_);
+  if (aside && lighting && modules_.active("terrain") && terrain_.texels().fieldRuns()) {
+    if (VkCommandBuffer job = gpu_->async.begin()) {
+      GpuZonesOff off;
+      terrain_.recordRays(cmd, job);
+    }
+  }
 }
 
 void Renderer::recordInPass(VkCommandBuffer cmd, uint32_t frame) {

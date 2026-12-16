@@ -134,6 +134,10 @@ float fieldLampSmoke(float3 p, float4 a) {
 #include "pbr.slang"
 static Pbr gLampPbr = pbrOff(float3(0.0, 1.0, 0.0));
 static float3 gLampSpec = float3(0.0, 0.0, 0.0);
+// A key's block (texel_quality medium and low): its light by the face's N.L, and the way it comes from
+// (gLampWay, its first moment); its texels turn it by their own normals (texelread.slang).
+static bool gLampFlat = false;
+static float3 gLampWay = float3(0.0, 0.0, 0.0);
 #endif
 
 // The lights at p on a face with normal n: their irradiance (rgb). wrap 0
@@ -197,7 +201,7 @@ float3 fieldLampsAt(float3 p, float3 n, bool cardsOn, float wrap = 0.0) {
     float v = fall * nl;
 #ifdef FIELD_LAMP_PBR
     const float3 toL = to / max(d, 1e-4);
-    if (gLampPbr.on) v = fall * saturate(dot(gLampPbr.n, toL));
+    if (gLampPbr.on && !gLampFlat) v = fall * saturate(dot(gLampPbr.n, toL));
     float through = fall;  // the highlight's: the falloff and the cards
 #endif
 #ifdef FIELD_LAMP_CARDS
@@ -238,6 +242,9 @@ float3 fieldLampsAt(float3 p, float3 n, bool cardsOn, float wrap = 0.0) {
     s *= fieldLampSmoke(p, a);
 #endif
     sum += b.rgb * (v * s);
+#ifdef FIELD_LAMP_PBR
+    if (gLampFlat) gLampWay += toL * (v / max(nl, 0.05) * dot(b.rgb * s, float3(0.2126, 0.7152, 0.0722)));
+#endif
     if (cut >= 0.0) {
       const float g = fall * nl * dot(b.rgb, float3(0.2126, 0.7152, 0.0722));
       restSeen += g * dot(s, float3(0.2126, 0.7152, 0.0722));

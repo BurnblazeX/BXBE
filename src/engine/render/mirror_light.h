@@ -35,6 +35,8 @@ class Mirrors {
   void record(VkCommandBuffer cmd, bool on, const TerrainFrame& frame, const FieldLights& lightList,
               const std::array<double, 6>& fieldBox, uint64_t fieldChanges);
   uint64_t artGeneration() const { return artGeneration_; }
+  VkBuffer list() const { return list_; }
+  static constexpr VkDeviceSize listBytes() { return VkDeviceSize{4 * 4} * (kMirrorHeader + kMaxMirrors * kMirrorRectFloat4s); }
   bool made() const { return list_ != VK_NULL_HANDLE; }  // the texel cache is on
   bool empty() const { return rects_.empty(); }
   uint32_t texels() const { return texels_; }  // packed this frame

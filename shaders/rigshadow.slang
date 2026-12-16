@@ -119,6 +119,15 @@ bool rigHit(float3 p, float3 d, float tMax, out float t, out float3 albedo, out 
   return found;
 }
 
+// Whether any rig could shade a point within r of p from a light along d (a unit, to len; the cone at most cap wide).
+bool rigsNear(float3 p, float3 d, float len, float cap, float r) {
+  const uint rigs = uint(cards[0].z);
+  for (uint k = 0u; k < rigs; ++k) {
+    if (rigNear(k, p, d, len, cap + r)) return true;
+  }
+  return false;
+}
+
 // What the boxes leave of a light from p along d (a unit) to len: per box, the
 // ray's least distance to it over the cone's width there (perMetre a metre of
 // the way, at most cap), 0 where it goes through one; the least of them all.

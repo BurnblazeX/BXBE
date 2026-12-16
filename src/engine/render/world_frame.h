@@ -90,9 +90,6 @@ struct TerrainFrame {
   double giStrength = 1;
   double giFloor = 0.05;  // the sky's floor with GI on
   int giSlices = 2;
-  // The texel cache's relight: a texel lit within this many frames keeps its light
-  // (texelcache.slang texelFresh; render/renderer.cpp from texel_relight_ms).
-  int relightFrames = 1;
   int giView = 0;
   double giLevelPx = 16;  // gi_level_px: an entry's size on screen past which it goes a level coarser (0: no levels)
   bool giCascades = false;  // gi_cascades (experimental): each level's rays its own interval, the next level's light past it (texelgi.slang)

@@ -70,8 +70,17 @@ bool RenderTarget::buildRenderPass(VkFormat format, VkImageLayout finalLayout) {
   rp.pAttachments = &color;
   rp.subpassCount = 1;
   rp.pSubpasses = &subpass;
-  rp.dependencyCount = 1;
-  rp.pDependencies = &dep;
+  // ... and on to a screenshot's copy (the target's last layout is a transition at the pass's end).
+  VkSubpassDependency out{};
+  out.srcSubpass = 0;
+  out.dstSubpass = VK_SUBPASS_EXTERNAL;
+  out.srcStageMask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
+  out.srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
+  out.dstStageMask = VK_PIPELINE_STAGE_TRANSFER_BIT;
+  out.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+  const VkSubpassDependency both[2] = {dep, out};
+  rp.dependencyCount = 2;
+  rp.pDependencies = both;
   return vkCreateRenderPass(dev, &rp, nullptr, &renderPass_) == VK_SUCCESS;
 }
 
@@ -193,8 +202,10 @@ RenderTarget::Frame RenderTarget::draw(const std::array<float, 4>& clear, const 
   submit.pWaitDstStageMask = &waitStage;
   submit.commandBufferCount = 1;
   submit.pCommandBuffers = &cmd;
-  submit.signalSemaphoreCount = a.signal ? 1u : 0u;
-  submit.pSignalSemaphores = &a.signal;
+  VkSemaphore signals[2];
+  if (a.signal) signals[submit.signalSemaphoreCount++] = a.signal;
+  if (VkSemaphore job = gpu_->async.semaphore()) signals[submit.signalSemaphoreCount++] = job;  // this frame's job on the compute queue
+  submit.pSignalSemaphores = signals;
   VkResult submitted;
   {
     ZoneScopedN("draw: submit");
@@ -205,6 +216,7 @@ RenderTarget::Frame RenderTarget::draw(const std::array<float, 4>& clear, const 
     log::error("vkQueueSubmit failed ({})", static_cast<int>(s));
     return Frame::Failed;
   }
+  if (!gpu_->async.submit()) return Frame::Failed;
   frame_ = (frame_ + 1) % kFramesInFlight;
   waited = Clock::now();
   Frame p;

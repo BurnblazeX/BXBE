@@ -287,7 +287,8 @@ bool TerrainPass::create(Gpu& gpu) {
   {
     VkBufferCreateInfo bi{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
     bi.size = sizeof(float) * 4 * (1 + 2 * kMaxSpriteCards + 2 * kMaxShadowRigs) + sizeof(float) * kRigBoxFloats * kMaxRigBoxes;
-    bi.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+    bi.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT;
+    cardBytes_ = bi.size;
     VmaAllocationCreateInfo ai{};
     ai.usage = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE;
     if (vmaCreateBuffer(gpu.allocator, &bi, &ai, &cardBuffer_, &cardMemory_, nullptr) != VK_SUCCESS) return false;
@@ -536,12 +537,11 @@ bool TerrainPass::buildPipeline(const ShaderLibrary& shaders, const PipelineCach
       attachment.dstAlphaBlendFactor = VK_BLEND_FACTOR_ONE;
       attachment.alphaBlendOp = VK_BLEND_OP_ADD;
     }
-    // Alike (no independentBlend on 1.1 devices): the id's missing channels aren't written. The key
-    // pass has two targets (the keys, the far filtering), neither blended.
-    const VkPipelineColorBlendAttachmentState attachments[2] = {attachment, attachment};
+    // One target each: the key pass's the keys, the shade pass's the pixels' own (the glass's shade draw writes none).
+    if (kind == Kind::GlassShade) attachment.colorWriteMask = 0;
     VkPipelineColorBlendStateCreateInfo blend{VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO};
-    blend.attachmentCount = shade ? 0 : key ? 2 : 1;
-    blend.pAttachments = shade ? nullptr : attachments;
+    blend.attachmentCount = 1;
+    blend.pAttachments = &attachment;
     const VkDynamicState dynamics[] = {VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR};
     VkPipelineDynamicStateCreateInfo dynamic{VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO};
     dynamic.dynamicStateCount = 2;
@@ -572,6 +572,7 @@ bool TerrainPass::buildPipeline(const ShaderLibrary& shaders, const PipelineCach
   ok = build("terrain.vert", "terrain.opaque", Kind::Solid, &opaquePipeline_) && ok;
   ok = build("terrain.vert", "terrain.blend", Kind::Blend, &blendPipeline_) && ok;
   ok = build("terrain.vert", "terrain.blend", Kind::GlassDraw, &glassDrawPipeline_) && ok;
+  if (fieldSun_) ok = build("terrain.vert", "terrain.blendtraced", Kind::GlassDraw, &glassTracedPipeline_) && ok;
   ok = build("sprite.vert", "sprite.frag", Kind::Sprite, &spritePipeline_) && ok;
   ok = build("marker.vert", "marker.frag", Kind::Marker, &markerPipeline_) && ok;
   ok = build("outline.vert", "outline.frag", Kind::Outline, &outlinePipeline_) && ok;
@@ -580,6 +581,7 @@ bool TerrainPass::buildPipeline(const ShaderLibrary& shaders, const PipelineCach
   ok = build("leaves.vert", "leaves.frag", Kind::Leaves, &leaves_.pipeline) && ok;
   ok = build("model.vert", "model.frag", Kind::Model, &models_.pipeline) && ok;
   ok = build("model.vert", "model.blend", Kind::ModelBlend, &models_.blendPipeline) && ok;
+  ok = build("model.vert", "model.flame", Kind::ModelBlend, &models_.flamePipeline) && ok;
   ok = build("rig.vert", "rig.frag", Kind::Rig, &rigs_.pipeline) && ok;
   ok = build("sky.vert", "sky.frag", Kind::Sky, &sky_.pipeline) && ok;
   if (texels_.on()) {
@@ -838,6 +840,7 @@ void TerrainPass::recordBegin(VkCommandBuffer cmd) {
 }
 
 void TerrainPass::recordSunMap(VkCommandBuffer cmd) {
+  if (!lighting_) return;  // a job is reading it
   sunMap_.record(cmd,
                  {.on = fieldSun_, .sunDir = frame_.sunDir, .around = frame_.focus ? *frame_.focus : frame_.eye, .mesh = &mesh_,
                   .modelBoxes = &models_.boxes(), .models = models_.built(), .modelSolidCount = models_.solidCount(), .layout = sets_.drawLayout,
@@ -894,7 +897,11 @@ void TerrainPass::recordLeavesSmoke(VkCommandBuffer cmd) {
 }
 
 void TerrainPass::recordRoomPass(VkCommandBuffer cmd) {
-  room_.record(cmd, frame_, interior_, fieldSun_, box_, smoke_.count());
+  roomDt_ += interior_.dt;
+  if (aside_ && fieldSun_) return;  // the job's (recordRays): its rays are as long as any
+  InteriorFrame interior = interior_;
+  interior.dt = std::exchange(roomDt_, 0.0);
+  room_.record(cmd, frame_, interior, fieldSun_, box_, smoke_.count());
 }
 
 std::string TerrainPass::boxLightStats() const {
@@ -953,7 +960,7 @@ void TerrainPass::recordCards(VkCommandBuffer cmd) {
 void TerrainPass::recordFrame(VkCommandBuffer cmd, VkExtent2D extent) {
   drawing_ = pipeline_ && mesh_.anyVertices() && box_.ready();
   texels_.begin({.extent = extent, .push = &framePush_, .drawing = drawing_, .fieldSun = fieldSun_, .fieldChanges = fieldChanges_,
-                 .blocks = world_ ? world_->blocks().revision() : 0, .skip = skip_});
+                 .blocks = world_ ? world_->blocks().revision() : 0, .skip = skip_, .lighting = lighting_, .aside = aside_, .sparse = sparse_});
   WorldPush push{};
   push.misc[1] = texels_.widthWord();
   push.misc[2] = texels_.dataWord();
@@ -988,18 +995,61 @@ void TerrainPass::recordFrame(VkCommandBuffer cmd, VkExtent2D extent) {
   }
   // Tier B's, with PBR (its maps say what reflects); terrain_skip 8192 (PBR's maps) or 65536 turns it off.
   // after the lights' list (it names lights in it); none packed when the cache doesn't run (nothing writes their texels)
-  mirrors_.record(cmd,
+  // Only as the rays run (they alone read it): the list a job is given is whole, and its "all this frame" isn't missed.
+  if (lighting_)
+    mirrors_.record(cmd,
                   texels_.runs() && fieldSun_ && frame_.pbr && (skip_ & (8192u | 65536u)) == 0 && texels_.takesMirrors() && !mirrors_.empty(),
                   frame_, fieldLights_, fieldBox_, fieldChanges_);
   framePush_ = push;
 }
 
+// The frame's rays as a job on the compute queue. What the frames after it
+// write over (the casters, the lights, the mirrors) is copied for it first, in
+// this frame's commands.
+void TerrainPass::recordRays(VkCommandBuffer frame, VkCommandBuffer job) {
+  struct Input {
+    VkBuffer from;
+    VkDeviceSize bytes;
+    uint32_t drawBinding, kernelBinding;
+  };
+  const Input inputs[kRayInputs] = {{cardBuffer_, cardBytes_, 5, 25},
+                                    {fieldLights_.buffer(), FieldLights::bytes(), 24, 24},
+                                    {mirrors_.list(), Mirrors::listBytes(), 37, 37}};
+  VkMemoryBarrier mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+  mb.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+  mb.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+  vkCmdPipelineBarrier(frame, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 1, &mb, 0, nullptr, 0, nullptr);
+  std::vector<DescriptorCopies::Swap> swaps;
+  for (int i = 0; i < kRayInputs; ++i) {
+    if (!inputs[i].from) continue;
+    if (!rayInputs_[i]) {
+      VkBufferCreateInfo bi{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
+      bi.size = inputs[i].bytes;
+      bi.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+      VmaAllocationCreateInfo ai{};
+      ai.usage = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE;
+      if (vmaCreateBuffer(gpu_->allocator, &bi, &ai, &rayInputs_[i], &rayInputMemory_[i], nullptr) != VK_SUCCESS) continue;
+    }
+    const VkBufferCopy copy{0, 0, inputs[i].bytes};
+    vkCmdCopyBuffer(frame, inputs[i].from, rayInputs_[i], 1, &copy);
+    swaps.push_back({sets_.draw, inputs[i].drawBinding, rayInputs_[i]});
+    swaps.push_back({sets_.kernel, inputs[i].kernelBinding, rayInputs_[i]});
+  }
+  sets_.copies.job(std::move(swaps));
+  recordRigLightPass(job, true);
+  InteriorFrame interior = interior_;
+  interior.dt = std::exchange(roomDt_, 0.0);
+  if (fieldSun_) room_.record(job, frame_, interior, true, box_, smoke_.count(), true);
+  texels_.recordJob(job);
+  sets_.copies.jobEnd();
+}
+
 // The rigs' light before the cache (its marches' latency beside the key and shade passes), waited for
 // only before the main pass draws them (the graph's barrier); the mirror texels it reads are last frame's.
-void TerrainPass::recordRigLightPass(VkCommandBuffer cmd) {
+void TerrainPass::recordRigLightPass(VkCommandBuffer cmd, bool aside) {
   if (!drawing_) return;
   const VkDescriptorSet sets[2] = {sets_.bound(sets_.draw), sets_.bound(sets_.smoke)};
-  rigs_.recordLight(cmd, sets_.computeLayout, sets, &framePush_, sizeof framePush_);
+  rigs_.recordLight(cmd, sets_.computeLayout, sets, &framePush_, sizeof framePush_, aside);
 }
 
 void TerrainPass::recordDraw(VkCommandBuffer cmd, VkExtent2D extent) {
@@ -1132,7 +1182,8 @@ void TerrainPass::recordDraw(VkCommandBuffer cmd, VkExtent2D extent) {
     };
     const bool translucent = blendPipeline_ && mesh_.blendCount() && mesh_.blendVertices();
     const bool traced = texels_.glassTraced() && glassDrawPipeline_;
-    if (translucent && traced) drawTranslucent(glassDrawPipeline_);
+    const bool plain = glassTracedPipeline_ && frame_.glassView == 0 && frame_.pbrView == 0;  // no debug view: fsBlendTraced
+    if (translucent && traced) drawTranslucent(plain ? glassTracedPipeline_ : glassDrawPipeline_);
     // 3. The smoke's cubes.
     if (smoke_.pipeline && smoke_.count()) {
       GPU_ZONE("draw: smoke");
@@ -1180,11 +1231,13 @@ void TerrainPass::recordDraw(VkCommandBuffer cmd, VkExtent2D extent) {
     // 5. The translucent faces, farthest first (unless drawn opaque before the smoke).
     if (translucent && !traced) drawTranslucent(blendPipeline_);
     // ... and the models' translucent faces, farthest first (after the solid quads in their buffer).
-    if (models_.blendPipeline && models_.quadCount() > models_.solidCount()) {
+    if (models_.blendPipeline && models_.flamePipeline && models_.quadCount() > models_.solidCount()) {
       GPU_ZONE("draw: model translucent");
-      vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, models_.blendPipeline);
       vkCmdPushConstants(cmd, sets_.drawLayout, kStages, 0, sizeof(push), &push);
-      vkCmdDraw(cmd, 6 * (models_.quadCount() - models_.solidCount()), 1, 6 * models_.solidCount(), 0);
+      for (const WorldModels::BlendRun& r : models_.blendRuns()) {
+        vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, r.flames ? models_.flamePipeline : models_.blendPipeline);
+        vkCmdDraw(cmd, 6 * r.count, 1, 6 * r.first, 0);
+      }
     }
     // 6. The outline round what's in reach to use, over everything (a lit
     // torch's flames too), a draw a box: only its rim (shaders/outline.slang).
@@ -1252,6 +1305,10 @@ void TerrainPass::destroy() {
   if (cardBuffer_) vmaDestroyBuffer(gpu_->allocator, cardBuffer_, cardMemory_);
   cardBuffer_ = VK_NULL_HANDLE;
   cardMemory_ = VK_NULL_HANDLE;
+  for (int i = 0; i < kRayInputs; ++i) {
+    if (rayInputs_[i]) vmaDestroyBuffer(gpu_->allocator, rayInputs_[i], rayInputMemory_[i]);
+    rayInputs_[i] = VK_NULL_HANDLE, rayInputMemory_[i] = VK_NULL_HANDLE;
+  }
   fieldLights_.destroy();
   smoke_.destroy();
   room_.destroy();
@@ -1260,10 +1317,10 @@ void TerrainPass::destroy() {
   gpu_->retire.flush();  // what was retired, freed while the allocator's still here
   sky_.destroy();
   sunMap_.destroy();
-  for (VkPipeline* p : {&pipeline_, &opaquePipeline_, &blendPipeline_, &glassDrawPipeline_, &spritePipeline_, &markerPipeline_, &outlinePipeline_, &pathPipeline_, &smoke_.pipeline, &box_.skyPipeline,
+  for (VkPipeline* p : {&pipeline_, &opaquePipeline_, &blendPipeline_, &glassDrawPipeline_, &glassTracedPipeline_, &spritePipeline_, &markerPipeline_, &outlinePipeline_, &pathPipeline_, &smoke_.pipeline, &box_.skyPipeline,
                         &box_.sunPipeline, &box_.composePipeline, &smoke_.boxPipeline, &room_.pipeline, &room_.easePipeline,
                         &room_.fieldPipeline, &room_.fieldEasePipeline,
-                        &box_.lampPipeline, &box_.cardPipeline, &models_.pipeline, &models_.blendPipeline, &leaves_.pipeline, &leaves_.lightPipeline,
+                        &box_.lampPipeline, &box_.cardPipeline, &models_.pipeline, &models_.blendPipeline, &models_.flamePipeline, &leaves_.pipeline, &leaves_.lightPipeline,
                         &smoke_.fieldPipeline,
                         &box_.carryBricksPipeline, &box_.carryRunsPipeline}) {
     if (*p) vkDestroyPipeline(dev, *p, nullptr);

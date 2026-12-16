@@ -29,7 +29,7 @@ class WorldRigs {
   // This frame's posed faces; lit: their texels' light is worked out in compute (Tier B).
   void recordFaces(VkCommandBuffer cmd, std::span<const RigDraw> draws, bool lit);
   // Tier B: the rigs' texels lit (rig.slang lightMain), with the draw's push.
-  void recordLight(VkCommandBuffer cmd, VkPipelineLayout layout, const VkDescriptorSet sets[2], const void* push, uint32_t pushSize);
+  void recordLight(VkCommandBuffer cmd, VkPipelineLayout layout, const VkDescriptorSet sets[2], const void* push, uint32_t pushSize, bool aside);
   // The rigs' boxes after the sprites' shadow cards (shaders/rigshadow.slang): cards [0].zw and on.
   void appendShadows(std::span<const RigDraw> draws, std::vector<float>& cards);
   uint32_t faceCount() const { return faceCount_; }

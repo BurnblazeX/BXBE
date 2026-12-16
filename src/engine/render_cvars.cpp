@@ -160,16 +160,21 @@ void addRenderCvars(CvarRegistry& cvars, Renderer& renderer, bool windowed) {
     renderer.setTexelQuality(v == "low" ? 3 : v == "medium" ? 2 : 1);
   };
   texelQuality.onChange(texelQualityChanged);
+  Cvar& asyncRays = cvars.addBool("async_rays", true,
+                                  "Tier B and A: the rays (sun, sky, lights, reflections, glass, GI, the rigs' light) on the GPU's "
+                                  "compute queue beside the frames, where it has one; off, in each frame");
+  asyncRays.onChange([&](Cvar& c) { renderer.setAsyncRays(c.getBool()); });
+  Cvar& lightHz = cvars.addFloat("light_hz", -1, -1, 1000,
+                                 "with async_rays: how often a second the rays run at most, the texels' light put together "
+                                 "only as often (0: one lot after another, the texels' light every frame); -1 the texel "
+                                 "quality's own: high 0, medium 120, low 90");
+  lightHz.onChange([&](Cvar& c) { renderer.setLightHz(c.getFloat()); });
+  renderer.setLightHz(lightHz.getFloat());
   Cvar& gpuSerial = cvars.addBool("gpu_serial", false,
                                   "profiling: a full barrier round every GPU zone outside a render pass, so trace's "
                                   "zones are each pass's own time (slower: measure with it, never judge fps by it)",
                                   CvarSession);
   gpuSerial.onChange([](Cvar& c) { setGpuSerial(c.getBool()); });
-  Cvar& texelRelight = cvars.addFloat("texel_relight_ms", -1, -1, 100,
-                                      "Tier B: how long a cached texel keeps its light before it's lit again, in ms "
-                                      "(at most 8 frames); -1 the texel quality's own: high 0 (every frame), medium 8, low 12");
-  texelRelight.onChange([&](Cvar& c) { renderer.setRelightMs(c.getFloat()); });
-  renderer.setRelightMs(texelRelight.getFloat());
   texelQualityChanged(texelQuality);
   Cvar& pbrView = cvars.addEnum("pbr_view", "off", {"off", "normals", "specular", "reflect", "mirror"},
                                 "debug view (Tier B's PBR): the bumped normals as colour, the specular (F0 red, roughness "

@@ -159,7 +159,7 @@ void WorldRigs::recordFaces(VkCommandBuffer cmd, std::span<const RigDraw> draws,
 // Tier B: the rigs' texels lit (rig.slang lightMain, a group a face's 64 texels), with the draw's push,
 // after last frame's fragments read them and before this frame's do.
 void WorldRigs::recordLight(VkCommandBuffer cmd, VkPipelineLayout layout, const VkDescriptorSet sets[2], const void* push,
-                            uint32_t pushSize) {
+                            uint32_t pushSize, bool aside) {
   if (!faceCount_ || !lit_ || !lightPipeline) return;
   GPU_ZONE("rig light");
   VkBufferMemoryBarrier b{VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER};
@@ -170,8 +170,10 @@ void WorldRigs::recordLight(VkCommandBuffer cmd, VkPipelineLayout layout, const 
   b.srcAccessMask = VK_ACCESS_SHADER_READ_BIT;
   b.dstAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
   // After the fragments and the kernels (reflections, GI's rays) that read them.
-  vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-                       VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 0, nullptr, 1, &b, 0, nullptr);
+  // (On the compute queue, aside, the job starts after its frame's.)
+  if (!aside)
+    vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                         VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 0, nullptr, 1, &b, 0, nullptr);
   vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, layout, 0, 2, sets, 0, nullptr);
   vkCmdPushConstants(cmd, layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, pushSize, push);
   vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, lightPipeline);

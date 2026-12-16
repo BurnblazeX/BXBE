@@ -71,6 +71,7 @@ add_library(bxbe_engine STATIC
   src/engine/renderer.cpp
   src/engine/rendertarget.cpp
   src/engine/offscreen.cpp
+  src/engine/async_queue.cpp
   src/engine/net.cpp
   src/engine/control.cpp
   src/engine/renderdoc.cpp

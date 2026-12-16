@@ -45,8 +45,9 @@ bool RoomMeter::create(Gpu& gpu, WorldSets& sets) {
 // on the room's surface cells, eased, for the faces lifted blocks hid. Tier
 // B has no box light: the room's air lit through the field (fieldroom.slang).
 void RoomMeter::record(VkCommandBuffer cmd, const TerrainFrame& frame, const InteriorFrame& interior, bool tierB,
-                       const LightVolume& box, uint32_t smokeCubes) {
+                       const LightVolume& box, uint32_t smokeCubes, bool aside) {
   if (!buffer_) return;
+  aside_ = aside;
   const bool field = tierB && fieldPipeline && fieldEasePipeline;
   // Out of a room: cleared, so the next room's mean is taken at once.
   if (!interior.active || (!field && (!box.made() || !pipeline || !easePipeline || !box.cells()))) {
@@ -56,7 +57,7 @@ void RoomMeter::record(VkCommandBuffer cmd, const TerrainFrame& frame, const Int
       mb.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
       mb.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
       vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT,
-                           VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, 0, 1, &mb, 0,
+                           VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | fragments(), 0, 1, &mb, 0,
                            nullptr, 0, nullptr);
       primed_ = false;
     }
@@ -119,7 +120,7 @@ void RoomMeter::recordField(VkCommandBuffer cmd, const TerrainFrame& frame, cons
   mb.srcAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
   mb.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
   // Last frame's reads (the fragments) done, and this frame's lift mask and field in.
-  vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT,
+  vkCmdPipelineBarrier(cmd, fragments() | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT,
                        VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &mb, 0, nullptr, 0, nullptr);
   const VkDescriptorSet sets[2] = {sets_->bound(sets_->draw), sets_->bound(sets_->smoke)};
   vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, sets_->computeLayout, 0, 2, sets, 0, nullptr);
@@ -135,7 +136,7 @@ void RoomMeter::recordField(VkCommandBuffer cmd, const TerrainFrame& frame, cons
   vkCmdDispatch(cmd, 1, 1, 1);
   mb.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
   mb.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
-  vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, 0, 1, &mb, 0,
+  vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | fragments(), 0, 1, &mb, 0,
                        nullptr, 0, nullptr);
   primed_ = true;
 }

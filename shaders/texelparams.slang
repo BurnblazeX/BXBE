@@ -10,7 +10,7 @@
 struct Params {
   float4 sun;    // xyz toward the sun; w the sky's floor (the ambient where none is seen)
   uint data;     // where the slots' data start in the table (4 x slots)
-  uint frame;    // a count of frames: whose slice it is
+  uint frame;    // a count of the lighting (a frame's rays, or a job of them on the compute queue): whose slice it is
   uint epoch;    // the sun store's (15 bits): what the stored sun depends on changed when it moved on
   uint mask;     // the table's slots less one
   uint skyAt;    // where the slots' sky words start (12 x slots)
@@ -19,7 +19,9 @@ struct Params {
                  // 32 PBR on (pbr.slang); bits 6-7 pbr_view (1 the normals, 2 the specular, 3 what it adds); 256 pbr_view mirror;
                  // 512 glass_layers 2 (glassMain: a second pane refracted), 1024 glass_dispersion;
                  // bits 11-13 glass_view (1 path, 2 thickness, 3 through, 4 reflect: glassMain; 5 sun: blendMain);
-                 // 16384 reflect_rough (texelgi.slang reflectMain / reflectResolveMain: the lobe's rays)
+                 // 16384 reflect_rough (texelgi.slang reflectMain / reflectResolveMain: the lobe's rays);
+                 // 32768 the cards shadow the lights; 65536 the lights' words are kept up (texellamp.slang runs); 131072 the reflections' are;
+                 // 262144 a texel is blended once a job, not every frame (texelcache.slang texelFresh)
   uint tintAt;   // where the slots' glass tints start (16 x slots)
   uint fieldEpoch;  // the epoch the field was last built in (the glass's tint: its disc rays again)
   uint boxCount;   // the edits this frame (render/texel_cache.cpp kSunEditBoxes at most)
@@ -31,6 +33,7 @@ struct Params {
   float giStrength;  // a gain on the bounce the texels show (gi_strength; the light that goes round stays physical)
   float giFloor;    // the sky's floor with GI on (gi_floor): a little of the ambient however shut in
   uint giPad;      // where the glass's list starts in the list (texellamp.slang glassLampMain: render/terrain.h glassAt)
+  uint drawn;      // a count of the frames drawn (frame's when the rays run in each): the glass's tags, what the blend eases
   uint2 boxes[4];  // their tiles (world blocks), each corner x + 1024 | (y + 512) << 11 | (z + 1024) << 21
 };
 [[vk::push_constant]] ConstantBuffer<Params> params;
@@ -41,5 +44,30 @@ struct Params {
 [[vk::binding(1, 0)]] RWStructuredBuffer<uint> list;
 [[vk::binding(2, 0)]] StructuredBuffer<uint> fieldTiles;
 [[vk::binding(3, 0)]] StructuredBuffer<uint> fieldBricks;
+
+// After the glass's list (params.giPad): reflect_rough's camera of each of the last kLobeRing
+// frames (texelgi.slang reflectResolveMain), 4 words each; then the reflections' work list
+// (texelsun.slang pickMain): [0] the texels that fire a ray this frame, from 12 on; [1] those that
+// reflect but don't (texel_quality's turns), from the list's end back; [4..6] the rays' dispatch,
+// [8..10] both's. A thread a ray, warps full: most listed texels are too rough to reflect.
+static const uint kLobeRing = 1024u;
+static const uint kGlassListMost = 65536;  // render/texel_cache.h kGlassMost
+uint lobeRingAt() { return params.giPad + 8u + 5u * kGlassListMost; }
+uint reflectWorkAt() { return lobeRingAt() + 4u * kLobeRing; }
+uint reflectWorkEnd() { return reflectWorkAt() + 12u + params.mask; }  // its last item
+
+// The kept reflection, RGB9E5 (the shared-exponent format, D3D's rule).
+uint lobeKeptBits(float3 c) {
+  c = clamp(c, float3(0.0, 0.0, 0.0), float3(65408.0, 65408.0, 65408.0));
+  const float m = max(max(c.r, c.g), max(c.b, 1e-30));
+  int e = max(-16, int(floor(log2(m)))) + 16;
+  float denom = exp2(float(e - 24));
+  if (floor(m / denom + 0.5) >= 512.0) denom *= 2.0, ++e;
+  const uint3 q = uint3(min(floor(c / denom + 0.5), float3(511.0, 511.0, 511.0)));
+  return q.r | (q.g << 9) | (q.b << 18) | (uint(e) << 27);
+}
+float3 lobeKeptValue(uint w) {
+  return float3(float(w & 511u), float((w >> 9) & 511u), float((w >> 18) & 511u)) * exp2(float(int(w >> 27) - 24));
+}
 
 float snormOf(uint v) { return float(int(v << 24) >> 24) / 127.0; }

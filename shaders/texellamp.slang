@@ -1,16 +1,16 @@
 // --- The visible-texel table's lights: Tier B's torches, a thread a listed texel (texelcache.slang) ---
 //
 // The shade pass leaves the lights out of a texel's colour and keeps what
-// they'd light (its albedo, AO, contact and the aerial's share: the slot's
-// lamp part, two words from params.lampAt, the fourth half 1 with the cards);
+// they'd light (its albedo, AO and contact: the slot's fourth surface word);
 // here each listed texel takes fieldLampsAt (fieldlamp.slang: the falloff,
 // N.L, the cards, each light's shadow, kept in the slot's lanes and
-// marched again when its light moved, and the smoke on its way, each frame) times its part into its colour. Before
-// the blend (texelsun.slang blendMain), alongside the sun's and sky's marches
-// (other words of the slot). Dispatched only while there are lights. With
-// PBR (pbr.slang) the texel's surface words give the lights' N.L its bumped
-// normal, and their highlights go in the slot's fourth surface word, which
-// the blend adds to the colour but not to the light leaving it (GI's).
+// marched again when its light moved, and the smoke on its way, each time) and
+// the mirror light into the slot's two words from params.lampAt: their
+// irradiance, and their highlights with PBR (pbr.slang: the texel's surface
+// words give the lights' N.L its bumped normal). The blend (texelsun.slang
+// blendMain) puts them on the colour, the highlights not in the light leaving
+// it (GI's). Alongside the sun's and sky's marches (other words of the slot).
+// Dispatched only while there are lights (params.flags 65536).
 
 #include "texelparams.slang"
 #include "fieldcommon.slang"
@@ -34,32 +34,29 @@ void lampMain(uint3 id: SV_DispatchThreadID) {
   const uint e = 8u + id.x * 5u;
   const uint slot = list[e];
   const uint pa = params.lampAt + slot * 2u;
-  const uint p0 = table[texelRemap(pa, TEXEL_SLOTS)], p1 = table[texelRemap(pa + 1u, TEXEL_SLOTS)];
-  const float3 part = float3(halfValue(p0 & 0xFFFFu), halfValue(p0 >> 16), halfValue(p1 & 0xFFFFu));
+  const bool lampCards = (params.flags & 32768u) != 0u && anyCasters();
   const float3 c = float3(asfloat(list[e + 1u]), asfloat(list[e + 2u]), asfloat(list[e + 3u]));
   const uint w = list[e + 4u];
   const float3 n = normalize(float3(snormOf(w), snormOf(w >> 8), snormOf(w >> 16)));
   gLampSlot = slot;
   const uint sa = (params.mask + 1u) * 28u + slot * 4u;
+  const float3 part = rgbValue(table[texelRemap(sa + 3u, TEXEL_SLOTS)]);
   if ((params.flags & 32u) != 0u) gLampPbr = pbrFromBits(table[texelRemap(sa, TEXEL_SLOTS)], table[texelRemap(sa + 1u, TEXEL_SLOTS)], n, normalize(sky.camera.xyz - c));
+  const bool block = kTexelQuality > 1 && (((w >> 24) >> 5) & 3u) != 0u;
+  gLampFlat = block;
   // Every listed texel, lit or not: a lane out of its light's reach is emptied (fieldlamp.slang).
-  float3 lamp = fieldLampList[0].x > 0.5 ? fieldLampsAt(c, n, (p1 >> 16) != 0u) : float3(0.0, 0.0, 0.0);
-  if (gLampPbr.on) table[texelRemap(sa + 3u, TEXEL_SLOTS)] = rgbBits(gLampSpec);  // the highlights (not the sprites' contact shade: the part has it folded in)
+  float3 lamp = fieldLampList[0].x > 0.5 ? fieldLampsAt(c, n, lampCards) : float3(0.0, 0.0, 0.0);
   // The mirror light (mirrorcommon.slang); pbr_view mirror shows it alone, as the light on albedo 0.5 grey (texelsun.slang blendMain).
   const float3 mirrored = any(part > 0.0) || (params.flags & kMirrorViewFlag) != 0u
-                              ? mirrorLightAt(c, n, gLampPbr.on ? gLampPbr.n : n, (p1 >> 16) != 0u, params.sun.xyz, params.sunLight)
+                              ? mirrorLightAt(c, n, gLampPbr.on && !block ? gLampPbr.n : n, lampCards, params.sun.xyz, params.sunLight)
                               : float3(0.0, 0.0, 0.0);
   if ((params.flags & kMirrorViewFlag) != 0u) {
-    table[texelRemap(sa + 3u, TEXEL_SLOTS)] = rgbBits(mirrored * (0.5 / kPbrPi));
+    table[texelRemap(pa + 1u, TEXEL_SLOTS)] = rgbBits(mirrored * (0.5 / kPbrPi));
     return;
   }
-  lamp += mirrored;
-  if (!any(lamp > 0.0) || !any(part > 0.0)) return;
-  const uint d = params.data + slot * 4u;
-  const uint w0 = table[texelRemap(d, TEXEL_SLOTS)], w1 = table[texelRemap(d + 1u, TEXEL_SLOTS)];
-  const float3 base = float3(halfValue(w0 & 0xFFFFu), halfValue(w0 >> 16), halfValue(w1 & 0xFFFFu)) + part * lamp;
-  table[texelRemap(d, TEXEL_SLOTS)] = halfBits(base.r) | (halfBits(base.g) << 16);
-  table[texelRemap(d + 1u, TEXEL_SLOTS)] = halfBits(base.b) | (w1 & 0xFFFF0000u);
+  table[texelRemap(pa, TEXEL_SLOTS)] = rgbBits(lamp + mirrored);
+  if (block) table[texelBlockAt(slot, TEXEL_SLOTS) + 4u] = octByte(gLampWay + n * 1e-6);
+  table[texelRemap(pa + 1u, TEXEL_SLOTS)] = gLampPbr.on ? rgbBits(gLampSpec) : 0u;  // (not the sprites' contact shade: the part has it folded in)
 }
 
 // Tier B's glass (terrain.slang fsShadeGlass lists the nearest glass's
@@ -99,5 +96,5 @@ void glassLampMain(uint3 id: SV_DispatchThreadID) {
   table[texelRemap(d, TEXEL_SLOTS)] = halfBits(lamp.r) | (halfBits(lamp.g) << 16);
   table[texelRemap(d + 1u, TEXEL_SLOTS)] = halfBits(lamp.b) | (halfBits(spec.r) << 16);
   table[texelRemap(d + 2u, TEXEL_SLOTS)] = halfBits(spec.g) | (halfBits(spec.b) << 16);
-  table[texelRemap(d + 3u, TEXEL_SLOTS)] = (params.frame & 511u) + 1u;
+  table[texelRemap(d + 3u, TEXEL_SLOTS)] = (params.drawn & 511u) + 1u;
 }

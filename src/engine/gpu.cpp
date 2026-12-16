@@ -131,16 +131,44 @@ std::vector<DeviceCaps> Gpu::probeAll(VkSurfaceKHR surface) {
   return probes_;
 }
 
+namespace {
+// With a second queue family in use, what VMA makes is shared between the two
+// (no ownership to hand over: a job reads what the frames wrote and back).
+uint32_t g_families[2];
+VKAPI_ATTR VkResult VKAPI_CALL createSharedBuffer(VkDevice device, const VkBufferCreateInfo* info, const VkAllocationCallbacks* a,
+                                                  VkBuffer* out) {
+  VkBufferCreateInfo shared = *info;
+  shared.sharingMode = VK_SHARING_MODE_CONCURRENT;
+  shared.queueFamilyIndexCount = 2;
+  shared.pQueueFamilyIndices = g_families;
+  return vkCreateBuffer(device, &shared, a, out);
+}
+VKAPI_ATTR VkResult VKAPI_CALL createSharedImage(VkDevice device, const VkImageCreateInfo* info, const VkAllocationCallbacks* a,
+                                                 VkImage* out) {
+  VkImageCreateInfo shared = *info;
+  shared.sharingMode = VK_SHARING_MODE_CONCURRENT;
+  shared.queueFamilyIndexCount = 2;
+  shared.pQueueFamilyIndices = g_families;
+  return vkCreateImage(device, &shared, a, out);
+}
+}  // namespace
+
 bool Gpu::createDevice(size_t index, Tier tier) {
   physical = physicals_.at(index);
   caps = probes_.at(index);
   queueFamily = static_cast<uint32_t>(caps.queueFamily);
 
   const float priority = 1.0f;
-  VkDeviceQueueCreateInfo queueInfo{VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO};
-  queueInfo.queueFamilyIndex = queueFamily;
-  queueInfo.queueCount = 1;
-  queueInfo.pQueuePriorities = &priority;
+  VkDeviceQueueCreateInfo queueInfos[2] = {};
+  for (VkDeviceQueueCreateInfo& q : queueInfos) {
+    q.sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO;
+    q.queueFamilyIndex = queueFamily;
+    q.queueCount = 1;
+    q.pQueuePriorities = &priority;
+  }
+  // Tier B and A: the rays on a compute-only family's queue (async_queue.h), where there's one.
+  const bool second = tier != Tier::C && caps.computeFamily >= 0;
+  if (second) queueInfos[1].queueFamilyIndex = static_cast<uint32_t>(caps.computeFamily);
 
   std::vector<const char*> exts;
   if (caps.present) exts.push_back(VK_KHR_SWAPCHAIN_EXTENSION_NAME);
@@ -168,8 +196,8 @@ bool Gpu::createDevice(size_t index, Tier tier) {
 
   VkDeviceCreateInfo info{VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO};
   info.pNext = &features;
-  info.queueCreateInfoCount = 1;
-  info.pQueueCreateInfos = &queueInfo;
+  info.queueCreateInfoCount = second ? 2u : 1u;
+  info.pQueueCreateInfos = queueInfos;
   info.enabledExtensionCount = static_cast<uint32_t>(exts.size());
   info.ppEnabledExtensionNames = exts.data();
   if (VkResult r = vkCreateDevice(physical, &info, nullptr, &device); r != VK_SUCCESS) {
@@ -178,10 +206,16 @@ bool Gpu::createDevice(size_t index, Tier tier) {
   }
   volkLoadDevice(device);
   vkGetDeviceQueue(device, queueFamily, 0, &queue);
+  const bool shared = second && async.create(device, queueInfos[1].queueFamilyIndex);
 
   VmaVulkanFunctions functions{};
   functions.vkGetInstanceProcAddr = vkGetInstanceProcAddr;
   functions.vkGetDeviceProcAddr = vkGetDeviceProcAddr;
+  if (shared) {
+    g_families[0] = queueFamily, g_families[1] = queueInfos[1].queueFamilyIndex;
+    functions.vkCreateBuffer = createSharedBuffer;
+    functions.vkCreateImage = createSharedImage;
+  }
   VmaAllocatorCreateInfo allocInfo{};
   allocInfo.instance = instance;
   allocInfo.physicalDevice = physical;
@@ -198,6 +232,7 @@ bool Gpu::createDevice(size_t index, Tier tier) {
 
 void Gpu::destroyDevice() {
   if (device) vkDeviceWaitIdle(device);
+  async.destroy();
   retire.flush();
   if (allocator) vmaDestroyAllocator(allocator);
   if (device) vkDestroyDevice(device, nullptr);

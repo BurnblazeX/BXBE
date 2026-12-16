@@ -17,7 +17,10 @@ namespace {
 tracy::VkCtx* g_gpuTracy = nullptr;  // the graph's, for GPU_ZONE inside its passes
 }
 
-tracy::VkCtx* gpuTracy() { return g_gpuTracy; }
+bool g_zonesOff = false;
+tracy::VkCtx* gpuTracy() { return g_zonesOff ? nullptr : g_gpuTracy; }
+GpuZonesOff::GpuZonesOff() { g_zonesOff = true; }
+GpuZonesOff::~GpuZonesOff() { g_zonesOff = false; }
 
 // gpu_serial: the render passes are told apart by wrapping volk's begin and end
 // (no barrier may go inside one; a zone there stays as it was).
@@ -316,10 +319,10 @@ void FrameGraph::readTimers(FrameQueries& q) {
   ++gpuFramesRead_;
   sum += lastGpuMs_;
   ++count;
-  order_ = q.names;
+  if (q.timed) order_ = q.names;
 
   const uint64_t now = SDL_GetTicks();
-  if (now - sumsStartMs_ >= kAverageMs) {
+  if (now - sumsStartMs_ >= kAverageMs && q.timed) {
     timings_.clear();
     for (const std::string& name : order_) {
       const auto& [s, c] = sums_[name];
@@ -356,6 +359,7 @@ void FrameGraph::recordOffscreen(VkCommandBuffer cmd, uint32_t frame, double tim
     vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, q->pool, 0);
     q->names.clear();
     q->written = 1;
+    q->timed = frames_++ % kTimedEvery == 0;
     q->pending = true;
   }
   if (tracy_) TracyVkCollect(tracy_, cmd);
@@ -383,7 +387,7 @@ void FrameGraph::recordOffscreen(VkCommandBuffer cmd, uint32_t frame, double tim
     for (const auto& [h, a] : *c.uses) transition(cmd, h, a);
     syncPass(cmd, i);
     HITCH_SCOPE(c.pass->name.c_str());
-    runPass(cmd, c, ctx, q);
+    runPass(cmd, c, ctx, q && q->timed ? q : nullptr);
   }
   // Barriers can't go inside the render pass: move the swapchain passes'
   // images into place now.

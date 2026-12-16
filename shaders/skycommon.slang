@@ -39,6 +39,12 @@ float3 skyIrradiance(float3 n) {
                    sky.sh[7].xyz * (n.x * n.z) + sky.sh[8].xyz * (n.x * n.x - n.y * n.y);
   return max(e, float3(0.0, 0.0, 0.0));
 }
+// Its green alone, for how much brighter one way is than another.
+float skyIrradianceGreen(float3 n) {
+  return max(sky.sh[0].y + sky.sh[1].y * n.y + sky.sh[2].y * n.z + sky.sh[3].y * n.x + sky.sh[4].y * (n.x * n.y) +
+             sky.sh[5].y * (n.y * n.z) + sky.sh[6].y * (3.0 * n.z * n.z - 1.0) + sky.sh[7].y * (n.x * n.z) +
+             sky.sh[8].y * (n.x * n.x - n.y * n.y), 0.0);
+}
 // The share of skyIrradiance(n) that the sun and moon's bounce off the
 // ground below gives (a uniform lower hemisphere: E = pi L (1 - n.y) / 2), so
 // a texel whose ground is in shadow can take it out.

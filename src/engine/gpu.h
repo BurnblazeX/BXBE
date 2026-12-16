@@ -11,6 +11,7 @@
 #include <cstdint>
 #include <vector>
 
+#include "engine/async_queue.h"
 #include "engine/caps.h"
 #include "engine/retire.h"
 #include "engine/tier.h"
@@ -36,6 +37,7 @@ class Gpu {
   VkDevice device = VK_NULL_HANDLE;
   VkQueue queue = VK_NULL_HANDLE;
   uint32_t queueFamily = 0;
+  AsyncQueue async;  // the compute-only family's, where there's one
   VmaAllocator allocator = VK_NULL_HANDLE;
   // What frames in flight may still read, freed a few frames on (retire.h).
   RetireQueue retire;

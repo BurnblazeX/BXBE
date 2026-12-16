@@ -10,6 +10,7 @@ terrain.vert terrain.slang      vsMain  vertex
 terrain.frag terrain.slang      fsMain  fragment a
 terrain.opaque terrain.slang    fsOpaque fragment a
 terrain.blend terrain.slang     fsBlend fragment a
+terrain.blendtraced terrain.slang fsBlendTraced fragment a
 sprite.vert  sprite.slang       vsMain  vertex a
 sprite.frag  sprite.slang       fsMain  fragment a
 marker.vert  marker.slang       vsMain  vertex
@@ -21,6 +22,7 @@ path.frag    path.slang         fsMain  fragment
 model.vert   model.slang        vsMain  vertex
 model.frag   model.slang        fsMain  fragment a
 model.blend  model.slang        fsBlend fragment a
+model.flame  model.slang        fsBlendFlame fragment a
 rig.vert     rig.slang          vsMain  vertex a
 rig.frag     rig.slang          fsMain  fragment a
 rig.light    rig.slang          lightMain compute a

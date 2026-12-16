@@ -15,7 +15,7 @@ bool FieldLights::create(Gpu& gpu, VkDescriptorSet drawSet) {
   gpu_ = &gpu;
   VkBufferCreateInfo bi{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
   bi.size = sizeof(float) * 4 * (1 + 3 * kSlots);
-  bi.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+  bi.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT;
   VmaAllocationCreateInfo ai{};
   ai.usage = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE;
   if (vmaCreateBuffer(gpu.allocator, &bi, &ai, &buffer_, &memory_, nullptr) != VK_SUCCESS) return false;
