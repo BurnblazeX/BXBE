@@ -339,3 +339,64 @@ TEST_CASE("cells of a metre don't leak either, wherever the walls fall in them")
     CHECK(rms < 1.5);
   }
 }
+
+TEST_CASE("a floor half way up a metre's cell bounces the sun as one at its bottom does") {
+  // The same floor with the cells starting half a metre apart: one lot has it half way up.
+  World w;
+  for (int x = -4; x <= 4; ++x) {
+    for (int z = -4; z <= 4; ++z) w.setBlock(x, 0, z, blockOf("stone"));
+  }
+  const BoxLightBuild box = buildBoxLight(w);
+  const auto& s = box.region.size;
+  float over[2] = {};
+  for (int k = 0; k < 2; ++k) {
+    Flood f = buildFlood(box, w, {0, k - 2, 0}, {s[0] * 3 / 2, s[1] * 3 / 2 + 3, s[2] * 3 / 2}, colours, floodSettings(2), 2);
+    injectSun(f, box, {0, 1, 0}, {1, 1, 1});
+    float put = 0;
+    for (int y = 0; y < f.dims[1]; ++y) put += f.inject[f.at(f.dims[0] / 2, y, f.dims[2] / 2)][1];
+    CHECK(put == doctest::Approx(0.5f));  // half grey, all of it, once
+    f.settle();
+    over[k] = f.light[f.at(f.dims[0] / 2, (6 - (k - 2)) / 2, f.dims[2] / 2)].bounce[1];
+  }
+  MESSAGE("just over the floor " << over[0] << " and " << over[1]);
+  CHECK(over[0] == doctest::Approx(over[1]).epsilon(0.35));
+}
+
+TEST_CASE("a grid that moves, or whose blocks change, is as one made from nothing") {
+  World w;
+  for (int x = -20; x <= 20; ++x) {
+    for (int z = -20; z <= 20; ++z) w.setBlock(x, 0, z, blockOf("stone"));
+  }
+  std::mt19937 g(5);
+  const auto r = [&](int a, int b) { return std::uniform_int_distribution<int>(a, b)(g); };
+  for (int i = 0; i < 900; ++i) w.setBlock(r(-18, 18), r(1, 7), r(-18, 18), blockOf(i % 5 ? "brick" : "glass"));
+  w.setBlock(-20, 9, -20, blockOf("stone"));  // keeps the region's height
+  const auto same = [](const Flood& a, const Flood& b) {
+    return a.open == b.open && a.tint == b.tint && a.albedo == b.albedo && a.solid == b.solid && a.inset == b.inset && a.skyOver == b.skyOver;
+  };
+  for (const int grids : {1, 2}) {
+    const std::array<int, 3> dims{24, 16, 24};
+    BoxLightBuild box = buildBoxLight(w);
+    std::array<int, 3> at{20, 0, 20};
+    Flood last = buildFlood(box, w, at, dims, colours, floodSettings(grids), grids);
+    CHECK(last.kept == 0);
+    size_t kept = 0;
+    for (int i = 0; i < 24; ++i) {
+      CAPTURE(i);
+      if (i % 3 == 0) at = {at[0] + r(-4, 4) * grids, at[1] + (i % 6 ? 0 : r(-2, 2) * grids), at[2] + r(-4, 4) * grids};
+      if (i % 3 == 1) {  // a block put, one recoloured, one gone
+        w.setBlock(r(-10, 10), r(1, 7), r(-10, 10), blockOf("brick"));
+        w.setBlock(r(-10, 10), 0, r(-10, 10), blockOf("glass"));
+        w.eraseBlock(r(-10, 10), r(1, 7), r(-10, 10));
+        box = buildBoxLight(w);
+      }
+      Flood next = buildFlood(box, w, at, dims, colours, floodSettings(grids), grids, &last, true);
+      const Flood whole = buildFlood(box, w, at, dims, colours, floodSettings(grids), grids);
+      CHECK(same(next, whole));
+      kept += next.kept;
+      last = std::move(next);
+    }
+    MESSAGE((100 * kept / (24 * last.solid.size())) << "% of the cells kept");
+    CHECK(kept > 12 * last.solid.size());
+  }
+}

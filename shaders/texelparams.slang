@@ -70,4 +70,14 @@ float3 lobeKeptValue(uint w) {
   return float3(float(w & 511u), float((w >> 9) & 511u), float((w >> 18) & 511u)) * exp2(float(int(w >> 27) - 24));
 }
 
+// What a texel's reflection's rays hit (texelslot.slang texelLobeHitAt): bits 0-9 how far this
+// frame's ray went (lobeFarOf), 10 whether it met something that moves (a rig); then the history's:
+// 11-20 its rays' mean, 21-25 the frames' spread round it (octaves, its root), 26 this frame's ray
+// stopped at a glass's solid texel (texelgi.slang lobeStale), 27-31 the share of the history's that
+// met something that moves.
+static const float kLobeFarSky = 512.0;  // metres: a ray out of the field
+float lobeFarOf(float metres) { return clamp(log2(max(metres, 1e-6)), -4.0, 9.0); }  // octaves
+uint lobeFarBits(float far) { return uint(round(saturate((far + 4.0) / 13.0) * 1023.0)); }
+float lobeFarValue(uint w) { return float(w & 1023u) / 1023.0 * 13.0 - 4.0; }
+
 float snormOf(uint v) { return float(int(v << 24) >> 24) / 127.0; }

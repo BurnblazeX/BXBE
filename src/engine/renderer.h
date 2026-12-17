@@ -129,6 +129,8 @@ class Renderer {
   void setInterior(const InteriorFrame& interior) { terrain_.setInterior(interior); }
   uint32_t smokeCubes() const { return terrain_.smokeCubes(); }
   std::string boxLightStats() const { return terrain_.boxLightStats(); }
+  // Tier C's GI (the `flood` module, render/world_flood.h).
+  WorldFlood& flood() { return terrain_.flood(); }
   std::string mirrorStats() const { return terrain_.mirrorStats(); }
   void boxLightWalkEveryFrame(int which) { terrain_.setWalkEveryFrame(which); }
 
@@ -151,8 +153,10 @@ class Renderer {
 
   const std::vector<FrameGraph::Timing>& timings() const { return graph_.timings(); }
   double lastGpuMs() const { return graph_.lastGpuMs(); }
-  void setAsyncRays(bool on) { asyncRays_ = on; }
+  void setAsyncRays(bool software, bool hardware) { asyncRays_ = software, asyncRaysHardware_ = hardware; }
+  bool raysHardware() const;  // Tier A's: the rays on the RT cores
   bool raysAside() const;
+  double lightJobMs() const { return raysAside() ? lightMsEased_ : 0; }  // how far apart the jobs begin, eased
   // light_hz: the most jobs of them a second (0 one after another; below 0 the texel quality's own: high 0, medium 120, low 90).
   void setLightHz(double hz) { lightHz_ = hz; }
   uint64_t gpuFramesRead() const { return graph_.gpuFramesRead(); }
@@ -180,11 +184,13 @@ class Renderer {
   uint64_t rtTlasGeneration_ = 0;  // the TLAS the sets were last given
   double agxPower_ = 1.1, agxSaturation_ = 1.05;
   double giStrength_ = 1;
+  double frameMsLast_ = 16;  // noteFrameMs
   double giFloor_ = 0.05;
   int giSlices_ = 2, giView_ = 0, giSlicesNow_ = 2;
   double giHz_ = 0, frameMsEased_ = 0, giLevelPx_ = 16;
   bool giCascades_ = false;
   static constexpr int kGiMaxSlices = 8;
+  static constexpr double kGiHzSoftware = 30, kGiHzHardware = 120;  // gi_hz -1: the tier's own
   int pbrView_ = 0;
   int glassDebugView_ = 0;
   Exposure exposure_;
@@ -199,7 +205,7 @@ class Renderer {
   VkRenderPass renderPass_ = VK_NULL_HANDLE;
   uint64_t shaderGeneration_ = 0;
   uint64_t imageGeneration_ = 0;
-  bool asyncRays_ = true;  // cvar async_rays
+  bool asyncRays_ = true, asyncRaysHardware_ = false;  // cvars async_rays, async_rays_a
   double lightHz_ = -1, lightAt_ = -1, lightMsEased_ = 0;  // light_hz; when the last job began, and how far apart they are
   uint64_t startNs_ = 0;
   RecordFn uiPass_;

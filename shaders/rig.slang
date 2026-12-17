@@ -143,6 +143,7 @@ float3 rigLight(float3 at, float3 n, float3 feet) {
   lit.sun = float3(1.0, 1.0, 1.0);
   lit.sky = 1.0;
   lit.lamp = float3(0.0, 0.0, 0.0);
+  lit.bounce = float3(0.0, 0.0, 0.0);
   if ((uint(params.light.z) & 1u) != 0 && (uint(params.debug.x) & 4u) == 0) {
     lit = boxLitAt(feet + float3(0.0, 0.01, 0.0), float3(0.0, 1.0, 0.0));
     // The sun half a metre toward it: at the feet the cells hold the rig's own shadow (rigshadow.slang).
@@ -156,7 +157,7 @@ float3 rigLight(float3 at, float3 n, float3 feet) {
   float3 bounce = float3(0.0, 0.0, 0.0);
   if (kFieldSun && gRigSky.w >= 0.0) lit.sky *= gRigSky.w, bounce = gRigSky.xyz;
   else if (kFieldSun) lit.sky *= rigSkyAt(at, n, bounce);  // Tier B: the field's sky and GI's bounce (Tier C: the box light's)
-  const float3 ambient = (skyIrradiance(n) * lerp(params.light.y, 1.0, lit.sky) + bounce) * (kAmbientDiffuse * cover);
+  const float3 ambient = (skyIrradiance(n) * lerp(params.light.y, 1.0, lit.sky) + bounce + lit.bounce) * (kAmbientDiffuse * cover);
   const float nl = max(dot(n, params.sun.xyz), 0.0);
   float3 sun = skyLight(params.sun.w) * lit.sun * nl;
   if (kFieldSun) {

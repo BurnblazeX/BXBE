@@ -118,7 +118,7 @@ bool TerrainPass::create(Gpu& gpu) {
   // what the walks read and write (masks, cells, sky, texture, bricks, the
   // tint texture and the glass's tints).
   constexpr VkShaderStageFlags kLightStages = VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT | VK_SHADER_STAGE_COMPUTE_BIT;
-  constexpr uint32_t kDrawBindings = 34;
+  constexpr uint32_t kDrawBindings = 36;
   const VkDescriptorSetLayoutBinding drawBindings[kDrawBindings] = {
       {0, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, kLightStages, nullptr},
       {1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, kLightStages, nullptr},
@@ -152,6 +152,8 @@ bool TerrainPass::create(Gpu& gpu) {
       {29, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},  // the model atlas's
       {30, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT | VK_SHADER_STAGE_COMPUTE_BIT, nullptr},  // the rigs' posed faces; Tier B their texels' light (rig.slang lightMain)
       {31, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},  // their skins
+      {32, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, kLightStages, nullptr},  // Tier C's GI: the flood's light (floodread.slang)
+      {33, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, kLightStages, nullptr},  // its grid
       {37, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},  // the mirror light's list (rig.slang lightMain: mirrorcommon.slang)
       {38, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr}};  // its mirror texels' cache
   // Tier A: 39 the field's scene, the TLAS (render/rt_pass.h; fieldcommon.slang's ray queries).
@@ -183,8 +185,8 @@ bool TerrainPass::create(Gpu& gpu) {
   if (vkCreateDescriptorSetLayout(dev, &dsl, nullptr, &smokeSetLayout_) != VK_SUCCESS) return false;
   // Each set and its frames' copies (set_copies.h).
   constexpr uint32_t kAllCopies = 1 + DescriptorCopies::kCopies;
-  const VkDescriptorPoolSize sizes[] = {{VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 6 * kAllCopies},
-                                        {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 36 * kAllCopies},
+  const VkDescriptorPoolSize sizes[] = {{VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 7 * kAllCopies},
+                                        {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 37 * kAllCopies},
                                         {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 3 * kAllCopies},
                                         {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 3 * kAllCopies},
                                         {VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 11 * kAllCopies},
@@ -259,7 +261,7 @@ bool TerrainPass::create(Gpu& gpu) {
   pl.pPushConstantRanges = &leafPush;
   if (vkCreatePipelineLayout(dev, &pl, nullptr, &sets_.computeLayout) != VK_SUCCESS) return false;
   if (!box_.create(gpu, sets_) || !smoke_.create(gpu, sets_) || !lift_.create(gpu, sets_.draw) || !room_.create(gpu, sets_) ||
-      !leaves_.create(gpu, sets_)) {
+      !leaves_.create(gpu, sets_) || !flood_.create(gpu, sets_, drawSetLayout_)) {
     return false;
   }
   mesh_.create(gpu);
@@ -677,6 +679,24 @@ bool TerrainPass::buildPipeline(const ShaderLibrary& shaders, const PipelineCach
     if (*slot) vkDestroyPipeline(dev, *slot, nullptr);
     *slot = built;
   }
+  // Tier C's GI: without its kernels it stays off.
+  for (auto [name, slot] : {std::pair{"flood.shift", &flood_.shiftPipeline}, std::pair{"flood.inject", &flood_.injectPipeline},
+                            std::pair{"flood.step", &flood_.stepPipeline}}) {
+    VkComputePipelineCreateInfo cp{VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO};
+    cp.stage = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO};
+    cp.stage.stage = VK_SHADER_STAGE_COMPUTE_BIT;
+    cp.stage.module = shaders.module(name);
+    cp.stage.pName = "main";
+    cp.stage.pSpecializationInfo = scaleSpecialization();
+    cp.layout = flood_.layout();
+    VkPipeline built = VK_NULL_HANDLE;
+    if (vkCreateComputePipelines(dev, cache.handle(), 1, &cp, nullptr, &built) != VK_SUCCESS) {
+      log::error("the {} pipeline didn't build", name);
+      continue;
+    }
+    if (*slot) vkDestroyPipeline(dev, *slot, nullptr);
+    *slot = built;
+  }
   // The carry's kernels: without them a moved window is walked whole.
   for (auto [name, slot] : {std::pair{"boxcarry.bricks", &box_.carryBricksPipeline}, std::pair{"boxcarry.runs", &box_.carryRunsPipeline}}) {
     VkComputePipelineCreateInfo cp{VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO};
@@ -804,6 +824,7 @@ void TerrainPass::update() {
   mesh_.sortFor(f);  // the old order retired, no wait
   models_.sortFor(f);
   box_.update();
+  flood_.update(floodOn_ && frame_.boxLight, world_, art_, artGeneration_, box_, frame_);
 }
 
 // The reflections' bindings in the texel cache's kernel set (texelgi.slang
@@ -869,6 +890,7 @@ void TerrainPass::recordLight(VkCommandBuffer cmd) {
     lift_.recordUpload(cmd, interior_);
   }
   walked_ = box_.record(cmd, newList_, interior_.active);
+  flood_.record(cmd, frame_);
   // Tier B's lights' list, before the leaves' and the smoke's light read it.
   {
     GPU_ZONE("field lamps");
@@ -978,7 +1000,8 @@ void TerrainPass::recordFrame(VkCommandBuffer cmd, VkExtent2D extent) {
     push.sun[2] = static_cast<float>(frame_.sunDir.z);
     push.sun[3] = static_cast<float>(frame_.sun);
     push.light[0] = static_cast<float>(frame_.ambient);
-    push.light[1] = static_cast<float>(frame_.skyFloor);
+    // With Tier C's GI what gets in is worked out: less is left for free.
+    push.light[1] = static_cast<float>(flood_.ready() ? std::min(frame_.skyFloor, frame_.giFloor) : frame_.skyFloor);
     // bits: box light, voxel AO, PBR (pbr.slang; 8 / 16 / 24 its debug views), glass_view's glassMain views (bits 5-7)
     push.light[2] = (frame_.boxLight ? 1.0f : 0.0f) + (frame_.voxelAO ? 2.0f : 0.0f) + (frame_.pbr ? 4.0f : 0.0f) +
                     static_cast<float>(8 * (frame_.pbrView <= 3 ? std::max(frame_.pbrView, 0) : 0)) +  // the mirror view: the texel cache's only
@@ -1298,6 +1321,7 @@ void TerrainPass::destroy() {
   freeMesh();
   mesh_.destroy();
   box_.destroy();
+  flood_.destroy();
   albedo_.destroy();
   sheets_.destroy();
   sheetDist_.destroy();

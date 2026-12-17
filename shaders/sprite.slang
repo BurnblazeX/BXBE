@@ -130,9 +130,10 @@ float4 fsMain(VertexOut in) : SV_Target {
   lit.sun = float3(1.0, 1.0, 1.0);
   lit.sky = in.sky;  // Tier B's (spriteSky, through the smoke); 1 else
   lit.lamp = float3(0.0, 0.0, 0.0);
+  lit.bounce = float3(0.0, 0.0, 0.0);
   if ((uint(params.light.z) & 1u) != 0) lit = boxLitAt(params.card.xyz + float3(0.0, 0.01, 0.0), float3(0.0, 1.0, 0.0));
   // A rounded body: the mean of the ambient over its normals.
-  const float3 ambient = skyIrradianceMean() * (kAmbientDiffuse * lerp(params.light.y, 1.0, lit.sky)) + in.bounce * kAmbientDiffuse;
+  const float3 ambient = skyIrradianceMean() * (kAmbientDiffuse * lerp(params.light.y, 1.0, lit.sky)) + (in.bounce + lit.bounce) * kAmbientDiffuse;
   if (kFieldSun && params.sun.w > 0.0 && params.sun.y > 0.0) {
     // The pixel's centre on the card (vsMain's mapping), a voxel toward the
     // sun: the field's shadow there, in whole sprite pixels.

@@ -60,7 +60,7 @@ constexpr VkDeviceSize kGiCards = 8;   // the sprites' cards' light after the sl
 // read), 2 of the view's parts, GI's bounce eased, then 4 more of the lights'
 // shadows (lanes 4-7: 32 bits a lane, its colour through glass), 4 of PBR's
 // surface (pbr.slang), 4 of reflect_rough's lobe (texelgi.slang) (texelslot.slang)
-constexpr VkDeviceSize kSlotBytes = 144;
+constexpr VkDeviceSize kSlotBytes = 148;
 // ... and with texel_quality medium and low, the ten a key's block is drawn at its texels' scale with.
 constexpr VkDeviceSize kBlockSlotBytes = kSlotBytes + 40;
 constexpr uint32_t kKeepFrames = 600;    // a slot unseen this long is emptied (its rays forgotten); 30 until 2026-12-08

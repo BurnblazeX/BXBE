@@ -25,6 +25,7 @@
 //   8  lanes 0-3     4            20
 //   24 lanes 4-7     4            24
 //   32 the lobe      4            28   (texelgi.slang reflectMain / reflectResolveMain)
+// After every slot's block, a word a slot more: what its reflection's rays hit (texelLobeHitAt; texelparams.slang).
 // texel_quality medium and low: ten more a slot after all those (kSlotBytes' rest, TexelCache::slotBytes),
 // not in the block, at texelBlockAt: what texelread.slang makes a key's block's light a texel's own again
 // with (texelsun.slang blendMain writes them, 0 its mark: texelcache.slang texelFresh):
@@ -37,11 +38,12 @@
 //   7, 8 what the cards and the rigs (Bob, who moves) leave of the sun at each of its texels (blockCell's, 6 bits
 //     each, five a word; a far block's 2 x 2 or 3 x 3 shares of it; the shade pass's)
 //   9 how much of the sun the glass and leaves let through, at its corners and its middle (6 bits each, blockPass)
-// slots is a power of two; the table is 36 words a slot either way (a block of
+// slots is a power of two; the runs are 36 words a slot either way (a block of
 // 32, 128 bytes: a slot's words share a cache line or two).
 static const uint kTexelBlock = 32u;
 
-uint texelBlockAt(uint slot, uint slots) { return 36u * slots + slot * 10u; }
+uint texelLobeHitAt(uint slot, uint slots) { return 36u * slots + slot; }
+uint texelBlockAt(uint slot, uint slots) { return 37u * slots + slot * 10u; }
 
 // A texel of a key's block (2 x 2 on medium, 3 x 3 on low): which of them u (0-1 across it, -a -b first) is in.
 uint blockCell(float2 u, uint side) {

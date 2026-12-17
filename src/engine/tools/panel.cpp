@@ -47,7 +47,8 @@ SidePanel::SidePanel(Host& host, Editor& editor, const Cvar& phone) : host_(host
     ImGui::SeparatorText("tier b");
     cvarControl(cvars, "field", "field (what's marched)");
     cvarControl(cvars, "texelcache", "texel cache");
-    cvarControl(cvars, "async_rays", "light beside the frames");
+    cvarControl(cvars, "async_rays", "light beside the frames (tier b)");
+    cvarControl(cvars, "async_rays_a", "light beside the frames (tier a)");
     cvarControl(cvars, "fieldsun", "sun through the field");
     cvarControl(cvars, "sun_shadow", "sun shadow");
     cvarControl(cvars, "sun_size", "sun size (rad)", true);
@@ -67,6 +68,9 @@ SidePanel::SidePanel(Host& host, Editor& editor, const Cvar& phone) : host_(host
     ImGui::SeparatorText("tier c");
     cvarControl(cvars, "boxlight", "box light");
     cvarControl(cvars, "voxelao", "voxel AO");
+    cvarControl(cvars, "flood", "GI (flood fill)");
+    cvarControl(cvars, "flood_strength", "GI bounce", true);
+    cvarControl(cvars, "flood_cells", "GI cells");
   });
   addDebugSection("Tone mapping", [&cvars] {
     cvarControl(cvars, "tonemap", "tone mapping (agx)");

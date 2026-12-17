@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <bit>
 #include <cmath>
+#include <memory>
 
 #include "engine/jobs.h"
 #include "engine/world/block.h"
@@ -14,15 +15,25 @@ bool bitOf(const uint32_t* words, int i) { return (words[i >> 5] >> (i & 31)) & 
 
 uint64_t lowBits(int n) { return n >= 64 ? ~0ull : (1ull << n) - 1; }
 
-// A tile's voxels as rows: rows[y F + z], bit x. Off the region: air.
-void tileRows(const Field& f, int tx, int ty, int tz, uint64_t* rows) {
-  const int F = f.layout.voxels, b = f.layout.brick, n = f.layout.bricks, W = f.layout.words;
-  std::fill(rows, rows + F * F, 0ull);
-  if (tx < 0 || ty < 0 || tz < 0 || tx >= f.region.size[0] || ty >= f.region.size[1] || tz >= f.region.size[2]) return;
+// What a tile holds, from its entry alone: nothing (off the region too), all solid, or some of it.
+enum class TileFill { Air, Solid, Some };
+TileFill tileFill(const Field& f, int tx, int ty, int tz) {
+  if (tx < 0 || ty < 0 || tz < 0 || tx >= f.region.size[0] || ty >= f.region.size[1] || tz >= f.region.size[2]) return TileFill::Air;
+  const int n = f.layout.bricks, W = f.layout.words;
   const uint32_t* entry = &f.tiles[static_cast<size_t>(f.region.block(tx, ty, tz)) * f.layout.stride()];
   bool any = false;
   for (int w = 0; w < 2 * W; ++w) any = any || entry[1 + w];
-  if (!any) return;
+  if (!any) return TileFill::Air;
+  int full = 0;
+  for (int w = 0; w < W; ++w) full += std::popcount(entry[1 + W + w]);
+  return full == n * n * n ? TileFill::Solid : TileFill::Some;
+}
+
+// Such a tile's voxels as rows: rows[y F + z], bit x.
+void tileRows(const Field& f, int tx, int ty, int tz, uint64_t* rows) {
+  const int F = f.layout.voxels, b = f.layout.brick, n = f.layout.bricks, W = f.layout.words;
+  std::fill(rows, rows + F * F, 0ull);
+  const uint32_t* entry = &f.tiles[static_cast<size_t>(f.region.block(tx, ty, tz)) * f.layout.stride()];
   const uint64_t run = lowBits(b);
   uint32_t index = entry[0];  // the next stored brick
   for (int bi = 0; bi < n * n * n; ++bi) {
@@ -44,26 +55,51 @@ void tileRows(const Field& f, int tx, int ty, int tz, uint64_t* rows) {
   }
 }
 
-// The rows of the tiles round a group (a tile of halo), worked out as they're asked for.
+// The rows of the tiles round a group (a tile of halo), worked out as they're asked for; a tile of
+// air or all solid shares one set. Memory comes in slabs, and the faces' scratch is here too, so a
+// tile allocates nothing: every worker doing so at once held the heap's lock, and the main thread
+// waited on it (a moved window, Debug: 15 s of it at a few frames a second).
 class RowCache {
  public:
   RowCache(const Field& f, int x0, int z0, int x1, int z1)
       : f_(f), F_(f.layout.voxels), x0_(x0 - 1), z0_(z0 - 1), nx_(x1 - x0 + 2), nz_(z1 - z0 + 2), ny_(f.region.size[1] + 2) {
-    rows_.resize(static_cast<size_t>(nx_) * ny_ * nz_);
+    rows_.assign(static_cast<size_t>(nx_) * ny_ * nz_, nullptr);
+    air_.assign(static_cast<size_t>(F_) * F_, 0ull);
+    solid_.assign(static_cast<size_t>(F_) * F_, lowBits(F_));
+    face.resize(static_cast<size_t>(F_) * F_);
+    mask.resize(static_cast<size_t>(F_));
   }
+  const uint64_t* air() const { return air_.data(); }
+  const uint64_t* solid() const { return solid_.data(); }
+  std::vector<uint64_t> face, mask;  // tileFaces' scratch
   const uint64_t* at(int tx, int ty, int tz) {
-    auto& r = rows_[static_cast<size_t>(((tz - z0_) * ny_ + (ty + 1)) * nx_ + (tx - x0_))];
-    if (r.empty()) {
-      r.resize(static_cast<size_t>(F_) * F_);
-      tileRows(f_, tx, ty, tz, r.data());
+    const uint64_t*& r = rows_[static_cast<size_t>(((tz - z0_) * ny_ + (ty + 1)) * nx_ + (tx - x0_))];
+    if (!r) {
+      const TileFill fill = tileFill(f_, tx, ty, tz);
+      if (fill == TileFill::Some) {
+        const size_t size = static_cast<size_t>(F_) * F_;
+        if (used_ == kSlab) {
+          slabs_.push_back(std::make_unique<uint64_t[]>(size * kSlab));
+          used_ = 0;
+        }
+        uint64_t* rows = slabs_.back().get() + size * used_++;
+        tileRows(f_, tx, ty, tz, rows);
+        r = rows;
+      } else {
+        r = fill == TileFill::Air ? air() : solid();
+      }
     }
-    return r.data();
+    return r;
   }
 
  private:
   const Field& f_;
   int F_, x0_, z0_, nx_, nz_, ny_;
-  std::vector<std::vector<uint64_t>> rows_;
+  static constexpr size_t kSlab = 64;  // tiles
+  std::vector<const uint64_t*> rows_;
+  std::vector<uint64_t> air_, solid_;
+  std::vector<std::unique_ptr<uint64_t[]>> slabs_;
+  size_t used_ = kSlab;
 };
 
 // Merges a plane's faces (mask[v], bit u; F x F) into rectangles, emptying it.
@@ -86,19 +122,19 @@ void mergePlane(uint64_t* mask, int F, Emit emit) {
 void tileFaces(const Field& f, RowCache& cache, int tx, int ty, int tz, std::vector<RtRect>& out) {
   const int F = f.layout.voxels;
   const uint64_t* r = cache.at(tx, ty, tz);
-  bool any = false;
-  for (int i = 0; i < F * F && !any; ++i) any = r[i] != 0;
-  if (!any) return;
+  if (r == cache.air()) return;
   const uint64_t* xLo = cache.at(tx - 1, ty, tz);
   const uint64_t* xHi = cache.at(tx + 1, ty, tz);
   const uint64_t* yLo = cache.at(tx, ty - 1, tz);
   const uint64_t* yHi = cache.at(tx, ty + 1, tz);
   const uint64_t* zLo = cache.at(tx, ty, tz - 1);
   const uint64_t* zHi = cache.at(tx, ty, tz + 1);
+  const uint64_t* in = cache.solid();
+  if (r == in && xLo == in && xHi == in && yLo == in && yHi == in && zLo == in && zHi == in) return;  // buried
   const uint64_t all = lowBits(F);
   const int base[3] = {tx * F, ty * F, tz * F};
-  std::vector<uint64_t> face(static_cast<size_t>(F) * F);  // a sign's faces, rows as r
-  std::vector<uint64_t> mask(static_cast<size_t>(F));
+  uint64_t* const face = cache.face.data();  // a sign's faces, rows as r
+  uint64_t* const mask = cache.mask.data();
   for (int axis = 0; axis < 3; ++axis) {
     for (int sign = 0; sign < 2; ++sign) {  // 0: looks along +axis
       for (int y = 0; y < F; ++y) {
@@ -118,7 +154,7 @@ void tileFaces(const Field& f, RowCache& cache, int tx, int ty, int tz, std::vec
       }
       // Each plane across the axis: mask[v] bit u, u = (axis + 1) % 3, v = (axis + 2) % 3.
       for (int i = 0; i < F; ++i) {
-        std::fill(mask.begin(), mask.end(), 0ull);
+        std::fill(mask, mask + F, 0ull);
         bool some = false;
         if (axis == 0) {  // u y, v z; the plane x = i
           for (int z = 0; z < F; ++z) {
@@ -139,7 +175,7 @@ void tileFaces(const Field& f, RowCache& cache, int tx, int ty, int tz, std::vec
         if (!some) continue;
         const int ua = (axis + 1) % 3, va = (axis + 2) % 3;
         const int k = base[axis] + i + (sign == 0 ? 1 : 0);
-        mergePlane(mask.data(), F, [&](int u0, int v0, int u1, int v1) {
+        mergePlane(mask, F, [&](int u0, int v0, int u1, int v1) {
           RtRect rect;
           rect.geometry = static_cast<uint8_t>(2 * axis + sign);
           rect.axis = static_cast<uint8_t>(axis);

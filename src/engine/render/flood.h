@@ -70,12 +70,24 @@ struct Flood {
   FloodSettings settings;
   int grids = 1;                  // Grid cells along a flood cell
   int per = 2;                    // light cells along one
-  std::array<int, 3> lo{}, dims{};  // the cells it covers, in flood cells of the region (0 at its low corner)
+  // Where it starts, in Grid cells of the region (0 at its low corner; it may
+  // reach past it: air), and its size in flood cells.
+  std::array<int, 3> lo{}, dims{};
   std::vector<std::array<float, 3>> open;                 // per cell: the open share toward +x, +y, +z
   std::vector<std::array<std::array<float, 3>, 3>> tint;  // and the glass's colour there
   std::vector<std::array<float, 3>> albedo;               // of what's solid in it
   std::vector<uint8_t> solid;                             // 1: no air in it
+  // Toward each way, how far in from that face (light cells) the surface is
+  // that light going that way meets: 0 at the face itself.
+  std::vector<std::array<uint8_t, 6>> inset;
   std::vector<float> skyOver;                             // what it gets of the open sky straight down, 0..1 (buildFlood)
+  std::vector<float> skyRaw;                              // the same straight up from it alone, before the patch round it counts
+  // The blocks it was made from (the world's; those round its cells, the whole
+  // of the region's height) as a hash each, and its low corner in the world's
+  // Grid cells: what the next build tells by which cells are as they were.
+  std::array<int, 3> blockLo{}, blockSize{}, worldLo{};
+  std::vector<uint64_t> blocks;
+  size_t kept = 0;  // cells taken from the last build
   std::vector<std::array<float, 3>> inject;               // the bounce added each step
   std::vector<FloodLight> light;
   FloodLight outside;  // what the cells past its sides hold: the open sky, as much as the cell inside has over it
@@ -97,15 +109,30 @@ struct Flood {
 // A material's mean colour, linear.
 using FloodAlbedo = std::function<Vec3(MaterialId)>;
 
-// Flood cells lo .. lo + dims - 1 (of the region's) of a box light's masks,
+// dims flood cells from Grid cell lo (of the region's) of a box light's masks,
 // dark: the geometry and the sky over each cell. A model's cubes are grey.
-// grids: Grid cells along a flood cell (lo and dims are in flood cells).
+// grids: Grid cells along a flood cell. last: the build before, with the same
+// albedos: only the cells it hasn't, or whose blocks changed, are worked out.
+// alone: on this thread only. A build behind the game's back goes slowly: on
+// every core it took them from the game's own threads (stutter as the grid moved).
 Flood buildFlood(const BoxLightBuild& box, const World& world, const std::array<int, 3>& lo, const std::array<int, 3>& dims,
-                 const FloodAlbedo& albedo, const FloodSettings& settings = {}, int grids = 1);
+                 const FloodAlbedo& albedo, const FloodSettings& settings = {}, int grids = 1, const Flood* last = nullptr,
+                 bool alone = false);
 // The sun's bounce into each cell off the surfaces against it: the sun on
 // them (boxSun's, at the light cells in front), its cosine, their colour.
 void injectSun(Flood& flood, const BoxLightBuild& box, const Vec3& sunDir, const Vec3& sunLight);
 // What an open sky over nothing settles to: every cell the same.
 FloodLight floodOpenSky(const FloodSettings& settings);
+
+// The geometry as the GPU reads it (shaders/floodcells.slang), kFloodWords a cell:
+//   0  the open share toward +x, +y, +z, the sky over it, a byte each
+//   1  the albedo, a byte each; bit 24 solid, bits 25-30 a face (the ways in
+//      order) more shut than open, bit 31 open all
+//      round and inside the grid: its neighbours' light is all there is to it
+//   2  the glass toward +x, rgb; then the insets toward the first four ways, 2 bits each
+//   3  toward +y; then the last two ways' insets
+//   4  toward +z; then the brightness its sky comes back at (the albedo's to the power FloodSettings::reflect)
+inline constexpr int kFloodWords = 5;
+std::vector<uint32_t> packFlood(const Flood& flood);
 
 }  // namespace bxbe

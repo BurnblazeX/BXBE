@@ -36,6 +36,9 @@ boxlight.room boxlight.slang roomMain compute
 boxlight.roomease boxlight.slang roomEase compute
 boxlight.lamp boxlight.slang lampMain compute
 boxlight.lampcard boxlight.slang lampCardMain compute
+flood.shift  flood.slang shiftMain compute
+flood.inject flood.slang injectMain compute
+flood.step   flood.slang stepMain compute
 boxcarry.bricks boxcarry.slang bricksMain compute
 boxcarry.runs boxcarry.slang runsMain compute
 smoke.vert   smoke.slang     vsMain  vertex
@@ -80,7 +83,7 @@ texel.caspick texelgi.slang  casPickMain compute
 texel.cas1   texelgi.slang   cas1Main compute a
 texel.cas2   texelgi.slang   cas2Main compute a
 texel.reflect texelgi.slang  reflectMain compute a
-texel.reflectresolve texelgi.slang  reflectResolveMain compute
+texel.reflectresolve texelgi.slang  reflectResolveMain compute a
 texel.glass texelgi.slang  glassMain compute a
 texel.mirror texelgi.slang  mirrorCacheMain compute a
 exposure.meter exposure.slang meterMain compute

@@ -122,6 +122,7 @@ add_library(bxbe_engine STATIC
   src/engine/render/skylight.cpp
   src/engine/render/boxlight.cpp
   src/engine/render/flood.cpp
+  src/engine/render/world_flood.cpp
   src/engine/render/field.cpp
   src/engine/render/field_band.cpp
   src/engine/render/field_pass.cpp

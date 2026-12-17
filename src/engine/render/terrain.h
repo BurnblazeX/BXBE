@@ -77,6 +77,7 @@
 #include "engine/render/skylight.h"
 #include "engine/render/sun_map.h"
 #include "engine/render/texel_cache.h"
+#include "engine/render/world_flood.h"
 #include "engine/render/world_frame.h"
 #include "engine/render/world_leaves.h"
 #include "engine/render/world_mesh.h"
@@ -180,6 +181,9 @@ class TerrainPass {
   // Smoke cubes listed to draw.
   uint32_t smokeCubes() const { return smoke_.count(); }
   std::string boxLightStats() const;
+  // Tier C's GI (the `flood` module).
+  void setFlood(bool on) { floodOn_ = on; }
+  WorldFlood& flood() { return flood_; }
 
  private:
   void freeTarget();
@@ -229,6 +233,8 @@ class TerrainPass {
   WorldLeaves leaves_;
   WorldSmoke smoke_;
   LightVolume box_;  // Tier C's box light
+  WorldFlood flood_;  // ... and its GI
+  bool floodOn_ = false;
   RoomMeter room_;
   LightVolume::Walked walked_;  // recordLight's, for the leaves and smoke
   bool newList_ = false;        // ... and whether the smoke's list changed

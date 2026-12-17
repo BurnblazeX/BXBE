@@ -26,6 +26,7 @@ struct LightGrid {
 [[vk::binding(9, 0)]] StructuredBuffer<float4> lamps;
 [[vk::binding(10, 0)]] Sampler3D<float4> lampLight;
 #include "lampcommon.slang"
+#include "floodread.slang"
 
 // A world point as light cell coordinates: cell centres on whole numbers.
 float3 cellAt(float3 q) { return q * grid.origin.w - grid.origin.xyz; }
@@ -112,12 +113,14 @@ struct BoxLit {
   float3 sun;
   float sky;
   float3 lamp;
+  float3 bounce;  // off other surfaces: the flood's (Tier C's GI), else none
 };
 BoxLit boxLitAt(float3 p, float3 n, bool tint = true, bool sharpen = true, bool lampShadows = false) {
   BoxLit out;
   out.sun = float3(1.0, 1.0, 1.0);
   out.sky = 1.0;
   out.lamp = float3(0.0, 0.0, 0.0);
+  out.bounce = float3(0.0, 0.0, 0.0);
   const float cell = 1.0 / grid.origin.w;
   float3 u = cellAt(p + n * (cell * 0.5));
   const float3 last = float3(grid.blocks.xyz * grid.blocks.w) - 0.5;
@@ -140,6 +143,15 @@ BoxLit boxLitAt(float3 p, float3 n, bool tint = true, bool sharpen = true, bool 
     // (A brick's border keeps the filter in its half.)
     const float3 to = float3(at.xy, (at.z + (lampShadows ? 1.0 : 0.0)) * 0.5);
     out.lamp = lampLight.SampleLevel(to, 0.0).rgb * (k * lamps[0].y);
+  }
+  // The flood: the sky that came round corners as well as what the cell's
+  // walks see straight, and the bounce.
+  if (floodOn()) {
+    float sky;
+    float3 bounce;
+    const float near = floodAt(p, n, sky, bounce);
+    out.sky = lerp(out.sky, max(out.sky, sky), near);
+    out.bounce = bounce * near;
   }
   return out;
 }

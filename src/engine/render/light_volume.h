@@ -92,6 +92,9 @@ class LightVolume {
   bool ready() const { return lightReady_; }  // walked at least once
   bool stub() const { return lightStub_; }
   uint32_t cells() const { return cellCount_; }
+  // The build installed, for what else is made from it off the main thread (the flood), and which it is.
+  std::shared_ptr<const BoxLightBuild> built() const { return lightBuild_; }
+  uint64_t builds() const { return installs_; }
   // What the walks are pushed: the region, the sun, the bricks, glass and the smoke cubes.
   WalkPush walkPush(const Vec3& sun, uint32_t smokeCubes) const;
   VkPipelineLayout carryLayout() const { return carryLayout_; }
@@ -191,6 +194,7 @@ class LightVolume {
   Scene scene_;
   // The last box light build, kept so an edit updates it rather than building
   // it all again (updateBoxLight): the world, revision and model boxes it was of.
+  uint64_t installs_ = 0;
   std::shared_ptr<BoxLightBuild> lightBuild_;  // a move's thread reads it (shared const)
   bool lightBuilt_ = false, lightFull_ = true;  // full: the next build is whole (new art)
   bool lightStub_ = false;  // Tier B's stand-in installed (stubBoxLight): no box light built, moved or walked

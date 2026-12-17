@@ -50,6 +50,17 @@ class BoxLightModule : public Module {
   ModuleNeeds needs() const override { return {{"terrain"}, Tier::C, {}, Tier::C}; }  // Tier B's field replaces it
 };
 
+class FloodModule : public Module {
+ public:
+  std::string_view name() const override { return "flood"; }
+  std::string_view help() const override {
+    return "Tier C's GI: light passed cell to cell round the player, through openings and off coloured walls (VFFGI's idea)";
+  }
+  std::string_view fallback() const override { return "no bounce (the sky's floor stands in)"; }
+  bool onByDefault() const override { return false; }
+  ModuleNeeds needs() const override { return {{"boxlight"}, Tier::C, {}, Tier::C}; }  // Tier B has its own
+};
+
 class VoxelAOModule : public Module {
  public:
   std::string_view name() const override { return "voxelao"; }
@@ -178,6 +189,7 @@ Renderer::Renderer(ModuleRegistry& modules, RecordFn uiPass)
   modules_.add(std::make_unique<TestPatternModule>());
   modules_.add(std::make_unique<TerrainModule>());
   modules_.add(std::make_unique<BoxLightModule>());
+  modules_.add(std::make_unique<FloodModule>());
   modules_.add(std::make_unique<VoxelAOModule>());
   modules_.add(std::make_unique<FieldModule>());
   modules_.add(std::make_unique<FieldSunModule>());
@@ -650,13 +662,15 @@ void Renderer::swapchainChanged(const RenderTarget& swapchain) {
 
 void Renderer::noteFrameMs(double ms) {
   if (!(ms > 0) || ms > 1000) return;
+  frameMsLast_ = ms;
   frameMsEased_ = frameMsEased_ <= 0 ? ms : frameMsEased_ + (ms - frameMsEased_) * 0.02;
   int s = giSlices_;
   const double every = raysAside() && lightMsEased_ > 0 ? lightMsEased_ : frameMsEased_;  // how often the rays run
-  if (giHz_ > 0 && every > 0) {
+  const double hz = giHz_ >= 0 ? giHz_ : raysHardware() ? kGiHzHardware : kGiHzSoftware;
+  if (hz > 0 && every > 0) {
     // The slices that keep an entry's updates near giHz_ a second, with a
     // quarter slice of hysteresis so a frame rate near a step doesn't flip it.
-    const double ideal = 1000.0 / (every * giHz_);
+    const double ideal = 1000.0 / (every * hz);
     s = giSlicesNow_;
     if (ideal >= s + 1.0 || ideal < s - 0.25) s = static_cast<int>(ideal);
     s = std::clamp(s, giSlices_, std::max(giSlices_, kGiMaxSlices));
@@ -670,6 +684,7 @@ void Renderer::setScene(const World* world, const TerrainFrame& frame) {
   f.boxLight = f.boxLight && modules_.active("boxlight");
   f.voxelAO = modules_.active("voxelao");
   f.gi = modules_.active("gi");
+  f.dt = exposure_.step > 0 ? exposure_.step : std::clamp(frameMsLast_ / 1000, 0.0, 0.25);
   f.giStrength = giStrength_, f.giFloor = giFloor_, f.giSlices = giSlicesNow_, f.giView = giView_, f.giLevelPx = giLevelPx_, f.giCascades = giCascades_;
   f.pbr = modules_.active("pbr");
   f.pbrView = pbrView_;
@@ -683,6 +698,7 @@ void Renderer::update(bool watchShaders) {
   if (!gpu_) return;
   terrain_.setTexelCache(modules_.active("texelcache"));
   terrain_.setNoBoxLight(modules_.active("fieldsun"));
+  terrain_.setFlood(modules_.active("flood"));
   {
     HITCH_SCOPE("terrain: update");
     terrain_.update();
@@ -857,7 +873,11 @@ bool Renderer::buildMeter() {
 }
 
 // Tier B and A: whether the rays run on the GPU's compute queue, beside the frames.
-bool Renderer::raysAside() const { return gpu_ && gpu_->async.ready() && asyncRays_; }
+bool Renderer::raysHardware() const { return gpu_ && gpu_->rayQuery && modules_.active("rt"); }
+
+// Tier A's rays are short enough for the frame: a job of them waits behind the drawing (5-12 ms for
+// 1-2 ms of rays), and what they show (a reflection above all) slid behind whatever moved.
+bool Renderer::raysAside() const { return gpu_ && gpu_->async.ready() && (raysHardware() ? asyncRaysHardware_ : asyncRays_); }
 
 void Renderer::recordOffscreen(VkCommandBuffer cmd, uint32_t frame) {
   if (gpu_) gpu_->retire.tick();  // a frame begun: what's retired long enough freed

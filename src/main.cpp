@@ -533,7 +533,10 @@ int run(const Args& args, const Store& store) {
   console.addCommand("sunmap", "sunmap", "Tier B's sun map: its size, texels, softening, reach and redraws",
                      [&](const CommandArgs&, CommandOutput& out) { out.print(renderer.sunMapSummary()); });
   console.addCommand("texelcache", "texelcache", "Tier B's texel cache: its visible-texel table",
-                     [&](const CommandArgs&, CommandOutput& out) { out.print(renderer.texelCacheSummary()); });
+                     [&](const CommandArgs&, CommandOutput& out) {
+                       out.print(renderer.texelCacheSummary());
+                       if (renderer.raysAside()) out.print(std::format("light job every {:.2f} ms", renderer.lightJobMs()));
+                     });
   console.addCommand("ae", "ae", "auto exposure: the exposure now, where it's easing to and what it metered",
                      [&](const CommandArgs&, CommandOutput& out) { out.print(renderer.exposureSummary()); });
   console.addCommand("gi", "gi [0|1]",
@@ -546,6 +549,13 @@ int run(const Args& args, const Store& store) {
                        }
                        if (a.size() > 1) return out.print("usage: gi [0|1]");
                        out.print(renderer.giSummary());
+                     });
+  console.addCommand("flood_stats", "flood_stats [check]",
+                     "Tier C's GI: its grid, builds and updates; check: its light against the CPU's, logged a few frames on",
+                     [&](const CommandArgs& a, CommandOutput& out) {
+                       if (a.size() == 2 && a[1] == "check") return renderer.flood().check();
+                       if (a.size() != 1) return out.fail("usage: flood_stats [check]");
+                       out.print(renderer.flood().stats());
                      });
   console.addCommand("field", "field [ray <px> <py>]",
                      "Tier B's field: its window, tiles, bricks, memory and build time; ray: what the CPU march of "

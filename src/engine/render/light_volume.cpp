@@ -463,6 +463,7 @@ bool LightVolume::installLight(BoxLightBuild build, uint64_t revision, bool carr
   freeLight();
   // Kept shared (no copy), for edits to update and the next move's thread to carry from.
   lightBuild_ = std::make_shared<BoxLightBuild>(std::move(build));
+  ++installs_;
   BoxLightBuild opened;  // too many bricks: a copy with none
   const BoxLightBuild* use = lightBuild_.get();
   lightBuilt_ = true;

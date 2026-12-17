@@ -140,6 +140,7 @@ float4 shadeModel(VertexOut in) {
   lit.sun = float3(1.0, 1.0, 1.0);
   lit.sky = 1.0;
   lit.lamp = float3(0.0, 0.0, 0.0);
+  lit.bounce = float3(0.0, 0.0, 0.0);
   if ((uint(params.light.z) & 1u) != 0 && (uint(params.debug.x) & 4u) == 0) lit = boxLitAt(texelCentre(in.world, n), n, true, true, (uint(params.debug.x) & (1u | 16u)) == 0);
   const float3 at = texelCentre(in.world, n);
   // PBR (pbr.slang): the face's frame is its pixel map's (the atlas's columns
@@ -157,6 +158,7 @@ float4 shadeModel(VertexOut in) {
   const float contact = cards[0].x > 0.5 ? spriteContact(at) : 1.0;  // a sprite beside or on it
   const float rigSky = cards[0].z > 0.5 && (uint(params.debug.x) & 1u) == 0 ? rigSkyOcclusion(at, n) : 1.0;  // a rig's boxes over it
   float3 ambient = skyIrradiance(pb.n) * (pb.ao * rigSky * kAmbientDiffuse * lerp(params.light.y, 1.0, lit.sky));
+  ambient += lit.bounce * (pb.ao * rigSky * kAmbientDiffuse);  // Tier C's (floodread.slang)
   // GI's bounce for a texel the cache has no slot for (misc.w its gain, 0 with no GI; terrain.slang has the same).
   float3 gE;
   float gAO;

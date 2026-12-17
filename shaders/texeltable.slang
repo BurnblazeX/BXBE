@@ -107,7 +107,7 @@ void evictMain(uint3 id: SV_DispatchThreadID) {
     table[texelRemap((params.mask + 1u) * 4u + s * 4u + 3u, TEXEL_SLOTS)] = 0u;  // a glass texel's lights' tag
     uint words, stride;
     table.GetDimensions(words, stride);
-    if (words > 40u * (params.mask + 1u)) table[texelBlockAt(s, params.mask + 1u)] = 0u;  // not put together yet
+    if (words > 41u * (params.mask + 1u)) table[texelBlockAt(s, params.mask + 1u)] = 0u;  // not put together yet
     table[texelRemap((params.mask + 1u) * 20u + s, TEXEL_SLOTS)] = 0u;  // its light: a new texel's starts at its base (texelcache.slang texelStore)
   } else if (params.restart != 0u) {
     table[texelRemap(s * 4u + 3u, TEXEL_SLOTS)] = 0u;

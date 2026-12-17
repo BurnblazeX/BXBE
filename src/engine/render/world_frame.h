@@ -99,6 +99,7 @@ struct TerrainFrame {
   bool pbr = false;
   int pbrView = 0;
   int glassView = 0;  // glass_view: 1 path, 2 thickness, 3 through, 4 reflect (texelgi.slang glassMain), 5 sun (blendMain)
+  double dt = 0;          // the frame's seconds (headless: a tick)
   bool boxLight = true;   // off: the sun unshadowed, the sky open
   bool voxelAO = true;    // the corners' Grid AO (Tier C)
   SkyFrame sky;                // the sky's light, its view and the aerial (render/skylight.h)

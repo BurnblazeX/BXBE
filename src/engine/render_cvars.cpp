@@ -122,9 +122,9 @@ void addRenderCvars(CvarRegistry& cvars, Renderer& renderer, bool windowed) {
                                "Tier B's GI: a share of the sky's ambient left however shut in (GI off has 0.1)");
   Cvar& giSlices = cvars.addInt("gi_slices", 2, 1, 64,
                                 "Tier B's GI: a surface cache entry is lit a frame in at least this many (new ones at once)");
-  Cvar& giHz = cvars.addFloat("gi_hz", 30, 0, 1000,
+  Cvar& giHz = cvars.addFloat("gi_hz", -1, -1, 1000,
                               "Tier B's GI: about how often a second an entry is lit, so a high frame rate spreads it over "
-                              "more frames (up to 8); 0 keeps gi_slices");
+                              "more frames (up to 8); 0 keeps gi_slices, -1 the tier's own (30; Tier A 120)");
   Cvar& giView = cvars.addEnum("gi_view", "off", {"off", "bounce", "entries"},
                                "debug view (Tier B's GI): the bounce alone on a grey surface, or the light leaving the "
                                "surface cache's entries (the half-metre faces the bounce comes from)",
@@ -140,6 +140,15 @@ void addRenderCvars(CvarRegistry& cvars, Renderer& renderer, bool windowed) {
   giHz.onChange(giChanged);
   giView.onChange(giChanged);
   giChanged(giView);
+  Cvar& floodStrength = cvars.addFloat("flood_strength", 1, 0, 8, "Tier C's GI (flood): a gain on the bounce you see");
+  Cvar& floodHz = cvars.addFloat("flood_hz", 30, 1, 240, "Tier C's GI (flood): how often a second its light moves on a step");
+  Cvar& floodCells = cvars.addEnum("flood_cells", "metre", {"metre", "half"},
+                                   "Tier C's GI (flood): its cells' size; half a metre shows more and reaches half as far");
+  auto floodChanged = [&](Cvar&) { renderer.flood().set(floodStrength.getFloat(), floodHz.getFloat(), floodCells.getString() == "half"); };
+  floodStrength.onChange(floodChanged);
+  floodHz.onChange(floodChanged);
+  floodCells.onChange(floodChanged);
+  floodChanged(floodHz);
   Cvar& giLevelPx = cvars.addFloat("gi_level_px", 16, 0, 256,
                                    "Tier B's GI: far off its entries go a level coarser (a tile's face, then three tiles') "
                                    "where a half-metre one would show fewer pixels high than this; 0 keeps them all half a metre");
@@ -161,11 +170,16 @@ void addRenderCvars(CvarRegistry& cvars, Renderer& renderer, bool windowed) {
   };
   texelQuality.onChange(texelQualityChanged);
   Cvar& asyncRays = cvars.addBool("async_rays", true,
-                                  "Tier B and A: the rays (sun, sky, lights, reflections, glass, GI, the rigs' light) on the GPU's "
+                                  "Tier B: the rays (sun, sky, lights, reflections, glass, GI, the rigs' light) on the GPU's "
                                   "compute queue beside the frames, where it has one; off, in each frame");
-  asyncRays.onChange([&](Cvar& c) { renderer.setAsyncRays(c.getBool()); });
+  Cvar& asyncRaysA = cvars.addBool("async_rays_a", false,
+                                   "async_rays for Tier A: its rays run in each frame, so the light and the reflections "
+                                   "keep up with what moves; on, beside the frames (a higher frame rate, older light)");
+  auto asyncChanged = [&](Cvar&) { renderer.setAsyncRays(asyncRays.getBool(), asyncRaysA.getBool()); };
+  asyncRays.onChange(asyncChanged);
+  asyncRaysA.onChange(asyncChanged);
   Cvar& lightHz = cvars.addFloat("light_hz", -1, -1, 1000,
-                                 "with async_rays: how often a second the rays run at most, the texels' light put together "
+                                 "with the rays beside the frames: how often a second the rays run at most, the texels' light put together "
                                  "only as often (0: one lot after another, the texels' light every frame); -1 the texel "
                                  "quality's own: high 0, medium 120, low 90");
   lightHz.onChange([&](Cvar& c) { renderer.setLightHz(c.getFloat()); });

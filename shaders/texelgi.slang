@@ -98,8 +98,16 @@ uint rigHitLight(float3 p, uint box, uint face, out float3 L, out float3 albedo,
 #include "gicommon.slang"
 #include "windcommon.slang"  // the leaf quads (sun set binding 13)
 
+#ifdef TIER_A
+// On the RT cores: twice the rays an update and a quarter of the updates kept (taken oftener too:
+// renderer.cpp kGiHzHardware), so a carried torch's bounce follows it, not trails it. Its means
+// never keep enough updates for the 4-ray ones (kGiLightAfter).
+static const uint kGiRays = 32;       // an 8 x 4 grid (updateMain)
+static const uint kGiHistory = 8;     // updates the means are kept over
+#else
 static const uint kGiRays = 16;       // a 4 x 4 grid (updateMain)
 static const uint kGiHistory = 32;    // updates the means are kept over
+#endif
 static const uint kGiGroupEntries = 64u / kGiRays;  // updateMain's group: a thread a ray
 static const uint kGiLightAfter = 16;  // updates an entry keeps before it may go down to 4 rays ...
 static const float kGiLightNoise = 0.5; // ... while an update's spread is under this share of its mean
@@ -675,7 +683,7 @@ groupshared float3 giLaneLamp[64];  // the lights this lane took (gLampFirst its
 groupshared float3 giCarried[16];   // an entry's carried light, fresh each update (its last lane's)
 groupshared float4 giLaneSun[64];   // lanes 0-3: a quarter's sun (w) and tint x it (rgb)
 
-// An entry's update, LANES threads (and rays) an entry: 16 (updateMain, the
+// An entry's update, LANES threads (and rays) an entry: 16 (32 on Tier A: kGiRays; updateMain, the
 // update list from the header's end) or 4 (updateLightMain, a settled entry's:
 // the list from the end back; pickMain chooses). A 4-ray update keeps its
 // history 4 times as long (kGiHistory x 16 / LANES), so the bounce is as smooth,
@@ -684,11 +692,11 @@ groupshared float4 giLaneSun[64];   // lanes 0-3: a quarter's sun (w) and tint x
 // one (a few long ones would hold the frame up); 4-ray entries 16 to a wave,
 // so a wave waits on 4 rays an entry, not 16.
 void giUpdate<let LANES : uint>(uint3 id, uint3 lid) {
-  const uint side = LANES == 16u ? 4u : 2u;  // the rays' grid over the hemisphere (and the face's for their origins)
-  const uint smokeSunLane = LANES == 16u ? 5u : 1u, smokeSkyLane = LANES == 16u ? 6u : 2u;
+  const uint side = LANES >= 16u ? 4u : 2u, wide = LANES / side;  // the rays' grid over the hemisphere, wide x side (and the face's for their origins)
+  const uint smokeSunLane = LANES >= 16u ? 5u : 1u, smokeSkyLane = LANES >= 16u ? 6u : 2u;
   const uint e = id.x / LANES, i = id.x % LANES, base = lid.x - i;
-  const bool live = e < (LANES == 16u ? gi[0] : gi[28]);
-  const uint slot = live ? gi[kGiHeader + (LANES == 16u ? e : params.giMask - e)] : 0u;
+  const bool live = e < (LANES >= 16u ? gi[0] : gi[28]);
+  const uint slot = live ? gi[kGiHeader + (LANES >= 16u ? e : params.giMask - e)] : 0u;
   const uint a = giAt(slot);
   const uint w3 = live ? gi[a + 3u] : 0u, w4 = live ? gi[a + 4u] : 0u;
   const int3 cell = int3(int(w3 & 0xFFFFu) - 32768, int(w4 & 0xFFFFu) - 32768, int(w3 >> 16) - 32768);
@@ -761,13 +769,13 @@ void giUpdate<let LANES : uint>(uint3 id, uint3 lid) {
     const float2 spot = giR2(params.frame + 0x5A5Au, shift ^ 0xC2B2AE35u);
     // Ray i: its cell of the hemisphere's grid (cosine-weighted), from its own
     // cell of the face's (the cells paired by a fixed shuffle, 5 i + 3 mod 16).
-    const float u = (float(i % side) + turn.x) / float(side), v = (float(i / side) + turn.y) / float(side);
-    const uint k = LANES == 16u ? (i * 5u + 3u) & 15u : (i * 3u + 1u) & 3u;
+    const float u = (float(i % wide) + turn.x) / float(wide), v = (float(i / wide) + turn.y) / float(side);
+    const uint k = LANES >= 16u ? (i * 5u + 3u) & (LANES - 1u) : (i * 3u + 1u) & 3u;
     const float r = sqrt(u), phi = 6.2831853 * v;
     const float3 d = tx * (r * cos(phi)) + ty * (r * sin(phi)) + n * sqrt(max(1.0 - u, 0.0));
     rayWay = d / max(sqrt(max(1.0 - u, 0.0)), 0.2);  // over its cosine, the grazing ones capped (noise)
-    const float3 p = mid + tx * (((float(k % side) + spot.x) / float(side) - 0.5) * gl * 0.9) +
-                     ty * (((float(k / side) + spot.y) / float(side) - 0.5) * gl * 0.9);
+    const float3 p = mid + tx * (((float(k % wide) + spot.x) / float(wide) - 0.5) * gl * 0.9) +
+                     ty * (((float(k / wide) + spot.y) / float(side) - 0.5) * gl * 0.9);
     float3 o = fieldSunOrigin(p, n);
     int lift = leaf ? 0 : giSurface(o, n, tiles);
     // A coarse patch's ray from where its plane has nothing solid behind (past a wall's end, over a
@@ -807,7 +815,7 @@ void giUpdate<let LANES : uint>(uint3 id, uint3 lid) {
             rayMisc.x = fieldPassOf(hit);
             raySky.rgb = hit.tint * hit.pass;
           } else if (merge) {  // past its interval: the next level's light along its way
-            const float4 m = casMerged(level + 1u, pa, pw, i % side, i / side, side);
+            const float4 m = casMerged(level + 1u, pa, pw, (i % wide) * side / wide, i / wide, side);
             rayLight.rgb = m.rgb * hit.tint * hit.pass;
             rayMisc.x = m.w * fieldPassOf(hit);
             raySky.rgb = hit.tint * hit.pass * m.w;
@@ -1022,7 +1030,7 @@ void giUpdate<let LANES : uint>(uint3 id, uint3 lid) {
 
 [shader("compute")]
 [numthreads(64, 1, 1)]
-void updateMain(uint3 id: SV_DispatchThreadID, uint3 lid: SV_GroupThreadID) { giUpdate<16>(id, lid); }
+void updateMain(uint3 id: SV_DispatchThreadID, uint3 lid: SV_GroupThreadID) { giUpdate<kGiRays>(id, lid); }
 [shader("compute")]
 [numthreads(64, 1, 1)]
 void updateLightMain(uint3 id: SV_DispatchThreadID, uint3 lid: SV_GroupThreadID) { giUpdate<4>(id, lid); }
@@ -1212,7 +1220,9 @@ float3 reflectHitLight(float3 c, float3 n, float3 nS, float ao) {
   E += skyIrradiance(nS) * (kGiAmbient * ao * lerp(giOn ? params.giFloor : params.sun.w, 1.0, V));
   if (fieldLampList[0].x > 0.5) {
     gLampDisc = false;
+#ifndef TIER_A  // the RT cores march every light's (the set of the brightest changing as the torch moved popped)
     gLampMarchMost = true;
+#endif
     E += fieldLampsAt(c, nS, anyCasters());
     gLampMarchMost = false;
   }
@@ -1231,6 +1241,10 @@ static bool gSeekGlass = false, gGlassMet = false;
 // its first hit's is wider than a Grid face, the hit takes GI's entry there, a face's light
 // already that blurred (a texel's art under a wide lobe was noise to average out).
 static float gReflectCone = 0.0;
+// What it met, for the lobe's history (reflectResolveMain): how far it went first (metres), whether it (or what it
+// reflected on to) was something that moves, whether it was a glass's solid texel.
+static float gSeenFar = 0.0;
+static bool gSeenMoves = false, gSeenGlass = false;
 static float3 gGlassAt = float3(0.0, 0.0, 0.0);
 static int3 gGlassVoxel = int3(0, 0, 0);
 static int gGlassAxis = 0;
@@ -1241,6 +1255,9 @@ bool traceSeen(float3 o0, float3 r0, out float3 L, bool inGlass = false) {
   float3 r = r0, o = o0;
   L = float3(0.0, 0.0, 0.0);
   float3 thr = float3(1.0, 1.0, 1.0);
+  gSeenFar = 0.0;
+  gSeenMoves = false;
+  gSeenGlass = false;
   for (uint b = 0u; b < kReflectSurfaces; ++b) {
     // As far as the field goes: a reach short of it ended rays bound for a tall
     // wall's upper part under its tops, and they took the ambient's floor (black).
@@ -1261,6 +1278,8 @@ bool traceSeen(float3 o0, float3 r0, out float3 L, bool inGlass = false) {
       uint rr, rb, rf;
       if (rigHit(wo, r, (h.hit ? h.t : max(exit, 0.0)) * asfloat(fieldTiles[3]), tr, ra, rr, rb, rf)) {
         const float3 at = wo + r * tr;
+        if (b == 0u) gSeenFar = tr;
+        gSeenMoves = true;
         float3 Lr, ar, nr;
         const uint known = rigHitLight(at, rb, rf, Lr, ar, nr);
         if (known == 1u) Lr = ar / kGiPi * reflectHitLight(at, nr, nr, 1.0);
@@ -1278,6 +1297,7 @@ bool traceSeen(float3 o0, float3 r0, out float3 L, bool inGlass = false) {
     }
     if (!h.hit) {
       L += thr * skyRadiance(r, false) * fieldThroughOf(h);  // out of the field
+      if (b == 0u) gSeenFar = kLobeFarSky;
       break;
     }
     if (h.axis < 0) {
@@ -1289,6 +1309,11 @@ bool traceSeen(float3 o0, float3 r0, out float3 L, bool inGlass = false) {
     const uint f = faceCode(hn);
     // The hit's texel centre (terrain.slang texelCentre: across the face, its middle; on the face's plane).
     const float3 ph = fieldWorld(o + r * h.t);
+    if (b == 0u) {
+      uint pane;
+      gSeenFar = h.t * asfloat(fieldTiles[3]);
+      gSeenGlass = fieldGlassyAt(h.voxel, pane);
+    }
     const float3 axisM = step(0.99, abs(hn));
     const float3 hc = lerp((floor((ph - hn * (kTexelMetres * 0.01)) / kTexelMetres) + 0.5) * kTexelMetres,
                            round(ph / kTexelMetres) * kTexelMetres, axisM);
@@ -1351,6 +1376,54 @@ float3 lobeWayValue(uint w) {
   return normalize(d);
 }
 
+#ifdef TIER_A
+static const uint kLobeRays = 4u;  // a lobe's rays a frame
+#else
+static const uint kLobeRays = 1u;
+#endif
+static const uint kLobeCutFrames = 2u;  // what a change in what they hit leaves of the history
+
+#ifdef TIER_A
+// Whether the last ray this texel fired (its way, how far it went: what its history holds) would
+// meet something else now: an opaque-only query along it to a little past where it ended. Nearer
+// (a door shut, Bob stepped in), or nothing where something was (a door opened): its history
+// shows what isn't there. Its distance is a thousandth of 13 octaves' steps and its way 11 bits a
+// side, so it's compared kLobeStaleSlack of the way loose. Not asked of a ray that met something
+// that moves (the resolve sees to those) or a glass's solid texel (no opaque face there).
+static const float kLobeStaleSlack = 0.04;
+static const float kLobeStaleAlpha = 0.08;
+bool lobeStale(uint slot, uint ra, float3 c, float3 n) {
+  const uint met = table[texelLobeHitAt(slot, TEXEL_SLOTS)];
+  const uint was = table[texelRemap(ra + 1u, TEXEL_SLOTS)] >> 22;
+  if (fieldTiles[17] == 0u || (met & (1024u | (1u << 26))) != 0u || ((params.frame - was) & 1023u) > 8u) return false;
+  const float3 l = lobeWayValue(table[texelRemap(ra + 1u, TEXEL_SLOTS)]);
+  if (dot(l, n) < 0.05) return false;  // along the face: its way's rounding is the surface's
+  const float voxel = asfloat(fieldTiles[3]);
+  const float3 o = fieldSunOrigin(c, n), D = float3(fieldTileCount() * kFieldVoxels);
+  float exit = 1.0e30;
+  [unroll] for (int a = 0; a < 3; ++a) {
+    if (l[a] != 0.0) exit = min(exit, ((l[a] > 0.0 ? D[a] : 0.0) - o[a]) / l[a]);
+  }
+  const float far = exp2(lobeFarValue(met)) / voxel, slack = far * kLobeStaleSlack + 2.0;
+  const bool sky = far * voxel > 0.9 * kLobeFarSky;
+  RayDesc ray;
+  ray.Origin = o;
+  ray.Direction = l;
+  ray.TMin = 0.0;
+  ray.TMax = max(min(sky ? exit : far + slack, exit), 0.0);
+  RayQuery<RAY_FLAG_CULL_NON_OPAQUE> q;
+  q.TraceRayInline(fieldScene, RAY_FLAG_CULL_NON_OPAQUE, 0xFF, ray);
+  q.Proceed();
+  const bool hit = q.CommittedStatus() == COMMITTED_TRIANGLE_HIT;
+  if (hit ? sky || q.CommittedRayT() < far - slack : !sky && far + slack < exit) return true;
+  if (cards[0].z < 0.5) return false;
+  float tr;
+  float3 ra3;
+  uint rr, rb, rf;
+  return rigHit(fieldWorld(o), l, max((sky ? exit : far) - slack, 0.0) * voxel, tr, ra3, rr, rb, rf);
+}
+#endif
+
 [shader("compute")]
 [numthreads(64, 1, 1)]
 void reflectMain(uint3 id: SV_DispatchThreadID) {
@@ -1366,28 +1439,59 @@ void reflectMain(uint3 id: SV_DispatchThreadID) {
   const float3 n = normalize(float3(snormOf(w), snormOf(w >> 8), snormOf(w >> 16)));
   const Pbr p = pbrFromBits(table[texelRemap(sa, TEXEL_SLOTS)], sw, n, normalize(sky.camera.xyz - c));
   // One traceSeen for both ways (each call site inlines the whole trace; on Tier A two ran the
-  // driver's compiler out of memory on a cold pipeline build).
-  float3 L, r;
+  // driver's compiler out of memory on a cold pipeline build): a mirror's ray, or kLobeRays of its
+  // lobe's, each weighted as the lobe would send it and kept as one, their mean way standing for
+  // them all where the neighbours take them (reflectResolveMain).
   const uint ra = (params.mask + 1u) * 32u + slot * 4u;
+  const uint shift = table[texelRemap(slot * 4u, TEXEL_SLOTS)];
+  const float a = max(pbrAlpha(p), kLobeMinAlpha);
+#ifdef TIER_A
   if (lobe) {
-    // A ray from its lobe (R2 over the frames, turned by the texel's check hash), kept off the
-    // face as pbrReflect's; its light and way for reflectResolveMain, which adds the reflection.
-    const uint shift = table[texelRemap(slot * 4u, TEXEL_SLOTS)];
-    const float2 u = float2(float((params.frame * 3242174889u + shift) >> 8), float((params.frame * 2447445413u + shift * 0x9E3779B9u) >> 8)) / 16777216.0;
-    const float a = max(pbrAlpha(p), kLobeMinAlpha);
-    float3 l = pbrLobeSample(p.n, p.v, a, u);
-    const float into = dot(l, n);
-    if (into < 0.02) l = normalize(l + n * (0.02 - into));
-    gReflectCone = 2.0 * a;
-    r = l;
-  } else {
-    r = pbrReflect(p, n);
+    // Its history checked against the world (a query a texel): stale, cut as the resolve cuts it,
+    // so this frame's rays take it over. A narrow lobe's only: a wide one's kept ray is its rays'
+    // mean, which meets other things than they did with nothing changed.
+    const uint h1 = table[texelRemap(ra + 3u, TEXEL_SLOTS)];
+    if (a < kLobeStaleAlpha && ((h1 >> 16) & 63u) > kLobeCutFrames && lobeStale(slot, ra, c, n)) {
+      table[texelRemap(ra + 3u, TEXEL_SLOTS)] = (h1 & ~(63u << 16)) | (kLobeCutFrames << 16);
+    }
   }
-  const bool seen = traceSeen(fieldSunOrigin(c, n), r, L);
+#endif
+  float3 sum = float3(0.0, 0.0, 0.0), way = float3(0.0, 0.0, 0.0);
+  float wsum = 0.0, far = 0.0;
+  bool moves = false, glass = false;
+  gReflectCone = lobe ? 2.0 * a : 0.0;
+  const uint rays = lobe ? kLobeRays : 1u;
+  [loop] for (uint k = 0u; k < rays; ++k) {
+    float3 l, L;
+    float wk = 1.0;
+    if (lobe) {
+      // A ray from its lobe (R2 over the frames, turned by the texel's check hash), kept off the
+      // face as pbrReflect's; its light and way for reflectResolveMain, which adds the reflection.
+      const uint f = params.frame * kLobeRays + k;
+      const float2 u = float2(float((f * 3242174889u + shift) >> 8), float((f * 2447445413u + shift * 0x9E3779B9u) >> 8)) / 16777216.0;
+      l = pbrLobeSample(p.n, p.v, a, u);
+      const float into = dot(l, n);
+      if (into < 0.02) l = normalize(l + n * (0.02 - into));
+      if (kLobeRays > 1u) wk = pbrLobeWeight(p.n, p.v, l, a) / max(pbrLobePdf(p.n, p.v, l, a), 1e-6);
+    } else {
+      l = pbrReflect(p, n);
+    }
+    if (!traceSeen(fieldSunOrigin(c, n), l, L) || !(wk > 0.0)) continue;
+    sum += L * wk;
+    way += l * wk;
+    far += lobeFarOf(gSeenFar) * wk;
+    wsum += wk;
+    moves = moves || gSeenMoves;
+    glass = glass || gSeenGlass;
+  }
   gReflectCone = 0.0;
+  const bool seen = wsum > 0.0;
+  const float3 L = seen ? sum / wsum : float3(0.0, 0.0, 0.0);
   if (lobe) {
     table[texelRemap(ra, TEXEL_SLOTS)] = seen ? rgbBits(L) : 0u;
-    table[texelRemap(ra + 1u, TEXEL_SLOTS)] = seen ? lobeWayBits(r, params.frame) : ((params.frame + 1u) & 1023u) << 22;  // not this frame's: passed over
+    table[texelRemap(ra + 1u, TEXEL_SLOTS)] = seen ? lobeWayBits(normalize(way), params.frame) : ((params.frame + 1u) & 1023u) << 22;  // not this frame's: passed over
+    const uint ha = texelLobeHitAt(slot, TEXEL_SLOTS);
+    table[ha] = (table[ha] & ~(2047u | (1u << 26))) | lobeFarBits(seen ? far / wsum : 0.0) | (moves ? 1024u : 0u) | (glass ? 1u << 26 : 0u);
     return;
   }
   // A mirror's: as it is, where the lobe's history goes (the blend adds it; no history is kept).
@@ -1410,13 +1514,34 @@ void reflectMain(uint3 id: SV_DispatchThreadID) {
 // the history has kLobeFireflyFrames, each ray is held to kLobeFirefly x its light (a low sun's
 // glow: the rays that met it were rare and many times the rest, and each one jolted the mean);
 // a real change strays every ray, so the history starts again, unclamped.
+// And what the rays hit (NVIDIA ReBLUR's hit distance): a frame whose rays went farther or less
+// far than the history's did (past kLobeFarSigma of the frames' spread and kLobeFarFloor), or met
+// Bob where it didn't, or the other way round, and whose light differs, shows something else: cut
+// to kLobeCutFrames at once, its rays not clamped (a lit thing coming into it isn't a stray ray).
+// While some of them meet something that moves, at most kLobeMovingFrames, so it leaves no trail.
+#ifdef TIER_A
+static const uint kLobeMostFrames = 16u;  // kLobeRays a frame: as steady over a quarter of the frames
+#else
 static const uint kLobeMostFrames = 63u;  // the history's 6 bits
+#endif
 static const float kLobeStray = 4.0;
 static const float kLobeSeedSpread = 0.5;
 static const uint kLobeStrayRun = 3u;  // frames in a row (two: a narrow lobe's neighbours' rays strayed by chance)
 static const float kLobeStrayFloor = 0.25; // ... and at least this share of its light (rays that agree keep no spread: any change restarted it)
 static const uint kLobeFireflyFrames = 4u;
 static const float kLobeFirefly = 8.0;
+static const float kLobeFarSigma = 3.0;
+static const float kLobeFarFloor = 0.25;   // octaves: 19% farther
+static const uint kLobeFarFrames = 8u;     // the rays' mean distance and its spread are over as many
+// How far its light must differ too, of the frames' spread and of itself: with one ray a texel the
+// edges of what moves flip by chance, and each cut shows as noise.
+#ifdef TIER_A
+static const float kLobeChangeSigma = 1.0, kLobeChangeFloor = 0.1;
+static const float kLobeMovingFrames = 6.0;
+#else
+static const float kLobeChangeSigma = 2.5, kLobeChangeFloor = 0.25;
+static const float kLobeMovingFrames = 16.0;
+#endif
 [shader("compute")]
 [numthreads(64, 1, 1)]
 void reflectResolveMain(uint3 id: SV_DispatchThreadID) {
@@ -1452,10 +1577,12 @@ void reflectResolveMain(uint3 id: SV_DispatchThreadID) {
     const float turn = acos(clamp(dot(then, p.v), -1.0, 1.0));
     frames = min(frames, uint(floor(float(kLobeMostFrames) * saturate(1.0 - turn / a))));
   }
-  const float cap = frames >= kLobeFireflyFrames ? kLobeFirefly * giLuma(kept) + 1e-4 : 1e30;
   // The rays: this texel's (tent 4) and its neighbours' (tent 2 or 1) on its plane.
-  float3 sum = float3(0.0, 0.0, 0.0), sum2 = float3(0.0, 0.0, 0.0);
-  float wsum = 0.0, ksum2 = 0.0;
+  float3 rays[9];
+  float weights[9];
+  uint rayCount = 0u;
+  float3 sum = float3(0.0, 0.0, 0.0);
+  float wsum = 0.0, ksum2 = 0.0, farSum = 0.0, farSum2 = 0.0, moves = 0.0;
   const bool axisFace = (face & 7u) < 6u;
   const float stride = kTexelMetres * float(keySide((face >> 5) & 3u));
   const uint axis = (face & 7u) >> 1;
@@ -1484,15 +1611,61 @@ void reflectResolveMain(uint3 id: SV_DispatchThreadID) {
       }
       const float k = float((2 - abs(x)) * (2 - abs(y))) * pbrLobeWeight(p.n, p.v, l, a) / max(pdf, 1e-6);
       if (!(k > 0.0)) continue;
-      float3 L = rgbValue(table[texelRemap(rs, TEXEL_SLOTS)]);
-      L *= min(1.0, cap / max(giLuma(L), 1e-8));
+      const float3 L = rgbValue(table[texelRemap(rs, TEXEL_SLOTS)]);
+      const uint met = table[texelLobeHitAt(s, TEXEL_SLOTS)];
+      const float far = lobeFarValue(met);
+      rays[rayCount] = L;
+      weights[rayCount] = k;
+      ++rayCount;
       sum += L * k;
-      sum2 += L * L * k;
+      farSum += far * k;
+      farSum2 += far * far * k;
+      moves += (met & 1024u) != 0u ? k : 0.0;
       wsum += k;
       ksum2 += k * k;
     }
   }
+  const uint ha = texelLobeHitAt(slot, TEXEL_SLOTS);
+  const uint met = table[ha];
   if (wsum > 0.0) {
+    // What they hit against what the history's did.
+    const float farNow = farSum / wsum, movesNow = moves / wsum;
+    float far = lobeFarValue(met >> 11), farVar = float((met >> 21) & 31u) / 31.0 * 3.0, movesKept = float(met >> 27) / 31.0;
+    farVar *= farVar;
+    bool changed = false;
+    if (frames > 0u) {
+      const float df = farNow - far, dl = giLuma(sum) / wsum - giLuma(kept), lk = giLuma(kept);
+      changed = (df * df > kLobeFarSigma * kLobeFarSigma * farVar + kLobeFarFloor * kLobeFarFloor || abs(movesNow - movesKept) > 0.5) &&
+                dl * dl > kLobeChangeSigma * kLobeChangeSigma * spread + kLobeChangeFloor * kLobeChangeFloor * lk * lk;
+      frames = min(frames, uint(lerp(float(kLobeMostFrames), kLobeMovingFrames, saturate(2.0 * max(movesNow, movesKept)))));
+      if (changed) {
+        frames = min(frames, kLobeCutFrames);
+        strayed = 0u;
+        far = farNow;
+        movesKept = movesNow;
+      } else {
+        const float t = 1.0 / float(min(frames + 1u, kLobeFarFrames));
+        farVar = lerp(farVar, df * df, t);
+        far += df * t;
+        movesKept += (movesNow - movesKept) * t;
+      }
+    } else {
+      far = farNow;
+      farVar = max((farSum2 / wsum - farNow * farNow) * ksum2 / (wsum * wsum), 0.01);
+      movesKept = movesNow;
+    }
+    // (The share rounded toward this frame's, so it gets there.)
+    const float share = movesKept * 31.0;
+    table[ha] = (met & (2047u | (1u << 26))) | (lobeFarBits(far) << 11) | (uint(round(saturate(sqrt(farVar) / 3.0) * 31.0)) << 21) |
+                (uint(clamp(movesNow > movesKept ? ceil(share) : floor(share), 0.0, 31.0)) << 27);
+    const float cap = frames >= kLobeFireflyFrames && !changed ? kLobeFirefly * giLuma(kept) + 1e-4 : 1e30;
+    sum = float3(0.0, 0.0, 0.0);
+    float3 sum2 = float3(0.0, 0.0, 0.0);
+    for (uint i = 0u; i < rayCount; ++i) {
+      const float3 L = rays[i] * min(1.0, cap / max(giLuma(rays[i]), 1e-8));
+      sum += L * weights[i];
+      sum2 += L * L * weights[i];
+    }
     const float3 mean = sum / wsum;
     bool fresh = frames == 0u;
     if (!fresh) {
