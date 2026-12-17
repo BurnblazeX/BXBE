@@ -25,6 +25,7 @@ class Gpu {
   std::vector<DeviceCaps> probeAll(VkSurfaceKHR surface);
   bool createDevice(size_t index, Tier tier);
   bool rayQuery = false;  // the device was made with acceleration structures and ray queries (Tier A)
+  bool independentBlend = false;  // targets blended apart (BXSS's codes beside the colour)
   void destroyDevice();
   void destroyInstance();
 

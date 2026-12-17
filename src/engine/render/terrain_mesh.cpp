@@ -200,7 +200,9 @@ class Builder {
       const auto [ux, uz] = turnDir(1, 0);
       const float k = static_cast<float>(rise) / static_cast<float>(kGrid), len = std::sqrt(k * k + 1);
       P36 c[4] = {turn({0, y0, 0}), turn({0, y0, kTile36}), turn({kTile36, y1, kTile36}), turn({kTile36, y1, 0})};
-      polygon(x, y, z, c, 4, {-k * ux / len, 1 / len, -k * uz / len}, {0, 1, 0});
+      const uint32_t facing = ux > 0 ? 0u : ux < 0 ? 1u : uz > 0 ? 2u : 3u;  // bxss.slang's E, W, S, N
+      polygon(x, y, z, c, 4, {-k * ux / len, 1 / len, -k * uz / len}, {0, 1, 0},
+              kBoxedLook | kLookSlope | (static_cast<uint32_t>(rise) << 17) | (facing << 20));
     }
     // The uphill side, full height.
     {
@@ -215,7 +217,9 @@ class Builder {
       const auto [dx, dz] = turnDir(0, side ? 1 : -1);
       if (!(mask & (1 << faceOf(dx, 0, dz)))) continue;
       P36 c[3] = {turn({0, y0, side}), turn({kTile36, y0, side}), turn({kTile36, y1, side})};
-      polygon(x, y, z, c, 3, {static_cast<float>(dx), 0, static_cast<float>(dz)}, {dx, 0, dz});
+      const auto [ux, uz] = turnDir(1, 0);
+      polygon(x, y, z, c, 3, {static_cast<float>(dx), 0, static_cast<float>(dz)}, {dx, 0, dz},
+              ux + uz > 0 ? kLookTriUp : kLookTriDown);
     }
     // The floor.
     if (mask & (1 << 3)) {
@@ -226,8 +230,9 @@ class Builder {
 
   // A triangle or quad of cell (x, y, z), wound to face along `normal`.
   // aoNormal is the axis its voxel AO is read along.
+  // shape: a slope's side or plane, for BXSS (terrain_mesh.h kLookTriUp on).
   void polygon(int x, int y, int z, P36* c, int count, const std::array<float, 3>& normal,
-               const std::array<int, 3>& aoNormal) {
+               const std::array<int, 3>& aoNormal, uint32_t shape = 0) {
     // The face's plane along aoNormal: its corners' farthest out (a slope's plane: its top).
     const int axis = aoNormal[0] ? 0 : aoNormal[1] ? 1 : 2, sign = aoNormal[axis];
     int plane = sign > 0 ? 0 : kTile36;
@@ -238,7 +243,18 @@ class Builder {
     const int d = faceOf(aoNormal);
     const uint16_t layer = art_ ? art_->layerFor(material_, d) : 0;
     const bool blend = art_ && art_->lookOf(material_) == Look::Translucent;
-    const uint32_t look = packLook(layer, d) | (blend ? kGlassLook : 0u);
+    uint32_t look = packLook(layer, d) | (blend ? kGlassLook : 0u);
+    if (count == 4 && std::abs(normal[axis]) > 0.999f) {
+      const auto [a0, a1] = std::minmax({c[0][t1], c[1][t1], c[2][t1], c[3][t1]});
+      const auto [b0, b1] = std::minmax({c[0][t2], c[1][t2], c[2][t2], c[3][t2]});
+      look |= packRect(a0, a1, b0, b1);
+    } else if (count == 3) {
+      const auto [a0, a1] = std::minmax({c[0][t1], c[1][t1], c[2][t1]});
+      const auto [b0, b1] = std::minmax({c[0][t2], c[1][t2], c[2][t2]});
+      if (const uint32_t rect = packRect(a0, a1, b0, b1)) look |= rect | shape;
+    } else {
+      look |= shape;
+    }
     // No art: whether it's cut out isn't known, so it is.
     const bool cut = !art_ || art_->lookOf(material_) == Look::Cutout;
     std::vector<uint32_t>& indices = blend ? out_.blendIndices : cut ? out_.cutIndices : out_.indices;

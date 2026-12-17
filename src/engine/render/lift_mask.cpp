@@ -31,6 +31,7 @@ namespace {
 constexpr VkDeviceSize kMaskBytes = static_cast<VkDeviceSize>(kInteriorDims[0]) * kInteriorDims[1] * kInteriorDims[2] +
                                     static_cast<VkDeviceSize>(kInteriorDims[0]) * kInteriorDims[2];
 constexpr uint32_t kRevealedFlag = 0x8000;
+constexpr uint32_t kRevealedCut = 0x2000000;  // over the normal: its art has holes (terrain.slang bxssCode)
 
 }  // namespace
 
@@ -152,7 +153,8 @@ void LiftMask::buildRevealed(const World* world, const TerrainArt* art, const In
           const auto snorm = [](int v) { return static_cast<uint32_t>(static_cast<uint8_t>(static_cast<int8_t>(v * 127))); };
           int n[3] = {0, 0, 0};
           n[axis] = plus ? 1 : -1;
-          const uint32_t packed = snorm(n[0]) | (snorm(n[1]) << 8) | (snorm(n[2]) << 16) | 0xFF000000u;
+          const uint32_t packed = snorm(n[0]) | (snorm(n[1]) << 8) | (snorm(n[2]) << 16) |
+                                  (!art || art->lookOf(part.material) == Look::Cutout ? kRevealedCut : 0u);
           const auto base = static_cast<uint32_t>(mesh.vertices.size());
           const int cell[3] = {ax, ay, az};
           const int uv[4][2] = {{box[2 * t1], box[2 * t2]}, {box[2 * t1 + 1], box[2 * t2]},
@@ -167,7 +169,8 @@ void LiftMask::buildRevealed(const World* world, const TerrainArt* art, const In
             v.ab[0] = q[0] / 36.0f;
             v.ab[1] = q[1] / 36.0f;
             v.packed = packed;
-            v.look = packLook(layer, d) | kRevealedFlag;
+            v.look = packLook(layer, d) | kRevealedFlag |
+                     (isSlope(part) ? 0u : packRect(box[2 * t1], box[2 * t1 + 1], box[2 * t2], box[2 * t2 + 1]));
             mesh.vertices.push_back(v);
           }
           // Counter-clockwise from outside: (t1 x t2) is +x, -y, +z.

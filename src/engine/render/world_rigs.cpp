@@ -41,10 +41,12 @@ bool WorldRigs::create(Gpu& gpu, VkDescriptorSet drawSet, VkDescriptorSet kernel
   drawSet_ = drawSet;
   VkBufferCreateInfo bi{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
   bi.size = kFaceBytes + kLightBytes;
-  bi.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+  bi.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT;
   VmaAllocationCreateInfo ai{};
   ai.usage = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE;
   if (vmaCreateBuffer(gpu.allocator, &bi, &ai, &faces_, &facesMemory_, nullptr) != VK_SUCCESS) return false;
+  bi.size = kFaceBytes;
+  if (vmaCreateBuffer(gpu.allocator, &bi, &ai, &last_, &lastMemory_, nullptr) != VK_SUCCESS) return false;
   const VkDescriptorBufferInfo info{faces_, 0, VK_WHOLE_SIZE};
   writeBinding(gpu, drawSet_, 30, &info, nullptr);
   faceCount_ = 0;
@@ -75,7 +77,8 @@ void WorldRigs::destroy() {
     *p = VK_NULL_HANDLE;
   }
   if (faces_) vmaDestroyBuffer(gpu_->allocator, faces_, facesMemory_);
-  faces_ = VK_NULL_HANDLE;
+  if (last_) vmaDestroyBuffer(gpu_->allocator, last_, lastMemory_);
+  faces_ = last_ = VK_NULL_HANDLE;
   faceCount_ = 0;
 }
 
@@ -120,7 +123,9 @@ void WorldRigs::recordFaces(VkCommandBuffer cmd, std::span<const RigDraw> draws,
     if (!d.rig || it == rigs_.end()) continue;
     appendRigFaces(*d.rig, d.pose, d.place, static_cast<int>(it - rigs_.begin()), faces, &cubeFaces_[i], d.frame, d.feet);
   }
+  const uint32_t before = faceCount_;
   faceCount_ = static_cast<uint32_t>(faces.size() / kRigFaceFloats);
+  same_ = keepLast_ && before == faceCount_;
   if (!faceCount_) return;
   // Tier B: where each face's texels' light goes (f5.w), and that it's there (f4.w), while they fit.
   lit_ = lit && lightPipeline;
@@ -147,6 +152,16 @@ void WorldRigs::recordFaces(VkCommandBuffer cmd, std::span<const RigDraw> draws,
   constexpr VkPipelineStageFlags kReads = VK_PIPELINE_STAGE_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT;
   vkCmdPipelineBarrier(cmd, kReads, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 1, &b, 0, nullptr);
   const size_t bytes = faces.size() * sizeof(float);
+  if (same_) {
+    VkMemoryBarrier mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+    mb.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+    mb.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
+    vkCmdPipelineBarrier(cmd, kReads | VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 1, &mb, 0, nullptr, 0, nullptr);
+    const VkBufferCopy copy{0, 0, bytes};
+    vkCmdCopyBuffer(cmd, faces_, last_, 1, &copy);
+    mb.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_SHADER_READ_BIT;
+    vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT | kReads, 0, 1, &mb, 0, nullptr, 0, nullptr);
+  }
   for (size_t at = 0; at < bytes; at += kUpdateMost) {
     vkCmdUpdateBuffer(cmd, faces_, at, std::min(kUpdateMost, bytes - at), reinterpret_cast<const uint8_t*>(faces.data()) + at);
   }

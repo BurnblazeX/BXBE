@@ -158,3 +158,17 @@ float4 fsMain(VertexOut in) : SV_Target {
   const float3 sun = skyLight(params.sun.w) * lit.sun * (0.5 + 0.5 * dot(toward, params.sun.xyz));
   return float4(skyAerial(albedo.rgb * (ambient + sun + lit.lamp) / kPi, params.card.xyz), 1.0);
 }
+
+// BXSS's word beside the colour (bxss.slang): which sprite (light.w its number, from 1) the pixel shows, and the alpha that says it's still it.
+struct CodeOut {
+  float4 colour : SV_Target0;
+  uint code : SV_Target1;
+};
+[shader("fragment")]
+CodeOut fsCode(VertexOut in) {
+  CodeOut o;
+  const uint number = uint(params.light.w);
+  o.colour = float4(fsMain(in).rgb, number > 0u ? 2.0 : 1.0);
+  o.code = number > 0u ? 0x70000000u | (number - 1u) : 0u;
+  return o;
+}

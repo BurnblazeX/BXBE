@@ -55,6 +55,7 @@ struct VertexOut {
   nointerpolation int4 q1 : TEXCOORD2;
   nointerpolation int4 q2 : TEXCOORD3;
   nointerpolation int4 q3 : TEXCOORD4;
+  nointerpolation uint quad : TEXCOORD5;
 };
 
 float3 normalOf(int dir) {
@@ -71,6 +72,7 @@ VertexOut vsMain(uint vid : SV_VulkanVertexID) {
   out.q1 = quads[4 * q + 1];
   out.q2 = quads[4 * q + 2];
   out.q3 = quads[4 * q + 3];
+  out.quad = q;
   const int dir = out.q0.w & 7;
   const int axis = dir >> 1, t1 = (axis + 1) % 3, t2 = (axis + 2) % 3;
   // Two triangles over (s, t) along t1 and t2: counter-clockwise seen from
@@ -218,6 +220,19 @@ float4 fsMain(VertexOut in) : SV_Target {
   return float4(skyAerial(c.rgb, in.world), 1.0);
 }
 
+// BXSS's word beside the colour (bxss.slang): which quad the pixel shows, and the alpha that says it's still it.
+struct CodeOut {
+  float4 colour : SV_Target0;
+  uint code : SV_Target1;
+};
+[shader("fragment")]
+CodeOut fsCode(VertexOut in) {
+  CodeOut o;
+  o.colour = float4(fsMain(in).rgb, 2.0);
+  o.code = 0x40000000u | in.quad;
+  return o;
+}
+
 [shader("fragment")]
 float4 fsBlend(VertexOut in) : SV_Target {
   const float4 c = shadeModel(in);
@@ -245,6 +260,19 @@ KeyOut fsKey(VertexOut in) {
   KeyOut o;
   o.key = modelKey(in, c);
   if (modelAlbedo(in).a < 0.5) discard;
+  return o;
+}
+
+// ... with BXSS's word (fsCode's).
+struct KeyCodeOut {
+  uint2 key : SV_Target0;
+  uint code : SV_Target1;
+};
+[shader("fragment")]
+KeyCodeOut fsKeyCode(VertexOut in) {
+  KeyCodeOut o;
+  o.key = fsKey(in).key;
+  o.code = 0x40000000u | in.quad;
   return o;
 }
 

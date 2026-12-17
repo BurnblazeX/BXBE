@@ -32,11 +32,16 @@ SidePanel::SidePanel(Host& host, Editor& editor, const Cvar& phone) : host_(host
     cvarControl(cvars, "gi_view", "GI (tier b)");
     cvarControl(cvars, "pbr_view", "PBR / mirror light (tier b)");
     cvarControl(cvars, "glass_view", "glass (tier b)");
+    cvarControl(cvars, "bxss_view", "BXSS");
   });
   addDebugSection("View", [&cvars] {
     cvarControl(cvars, "tier");
     cvarControl(cvars, "texel_quality", "quality (tier b)");
-    cvarControl(cvars, "render_scale", "render scale", true);
+    cvarControl(cvars, "bxss", "BXSS");
+    cvarControl(cvars, "bxss_temporal", "BXSS-T (over the frames)");
+    cvarControl(cvars, "bxss_edges", "BXSS texel edges");
+    cvarControl(cvars, "bxss_smooth", "BXSS outlines smoothed");
+    cvarControl(cvars, "render_scale", "render scale (BXSS off)", true);
     cvarControl(cvars, "vsync");
     cvarControl(cvars, "perf_graph", "perf panel");
     cvarControl(cvars, "overlay", "version label");

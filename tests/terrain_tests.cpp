@@ -1,6 +1,7 @@
 // --- The whiteworld's geometry: buried faces, the terrain mesh, the camera ---
 #include <doctest/doctest.h>
 
+#include <algorithm>
 #include <cmath>
 #include <format>
 
@@ -254,6 +255,59 @@ TEST_CASE("WebBXB's zones mesh whole") {
     CHECK(inRange);
     CHECK(woundOutward(m));
     MESSAGE(name << ": " << m.indices.size() / 3 << " triangles, " << m.vertices.size() << " vertices");
+  }
+}
+
+TEST_CASE("a face's look carries its rectangle on its block, for BXSS") {
+  for (const std::string name : {"dev_level", "test_b"}) {
+    CAPTURE(name);
+    const TerrainMesh m = meshAll(loadRaw(name));
+    size_t boxed = 0, slopes = 0, sides = 0, wrong = 0;
+    for (const auto* list : {&m.indices, &m.cutIndices, &m.blendIndices}) {
+      for (size_t i = 0; i + 2 < list->size(); i += 3) {
+        const uint32_t look = m.vertices[(*list)[i]].look;
+        const auto n = vertexNormal(m.vertices[(*list)[i]].packed);
+        const bool axis = std::max({std::abs(n[0]), std::abs(n[1]), std::abs(n[2])}) > 0.99f;
+        if (!(look & kBoxedLook)) {
+          ++wrong;
+          continue;
+        }
+        const uint32_t shape = look & kLookSlope;
+        if (shape == kLookSlope) {  // a slope's plane: its normal from its rise and the way up it
+          ++slopes;
+          static constexpr float kWays[4][2] = {{1, 0}, {-1, 0}, {0, 1}, {0, -1}};
+          const float* way = kWays[(look >> 20) & 3u];
+          const float k = static_cast<float>((look >> 17) & 7u) / static_cast<float>(kGrid), len = std::sqrt(k * k + 1);
+          if (std::abs(n[0] + k * way[0] / len) > 0.01f || std::abs(n[1] - 1 / len) > 0.01f || std::abs(n[2] + k * way[1] / len) > 0.01f) ++wrong;
+          continue;
+        }
+        if (shape) {  // a slope's side: every corner on or under its line, rising or falling along the level axis
+          ++sides;
+          const bool xFace = std::abs(n[0]) > 0.99f;
+          for (size_t j = i; j < i + 3; ++j) {
+            const auto& v = m.vertices[(*list)[j]];
+            const auto cell = [&](int shift) { return static_cast<float>((look >> shift) & 7u) / static_cast<float>(kGrid); };
+            const float level = v.ab[xFace ? 1 : 0], high = v.ab[xFace ? 0 : 1], from = cell(xFace ? 17 : 23), to = cell(xFace ? 20 : 26);
+            if (high > from + (to - from) * (shape == kLookTriUp ? level : 1 - level) + 1e-4f) ++wrong;
+          }
+          continue;
+        }
+        ++boxed;
+        // Two triangles of a rectangle: each spans the whole of it.
+        float lo[2] = {2, 2}, hi[2] = {-1, -1};
+        for (size_t k = i; k < i + 3; ++k) {
+          const auto& v = m.vertices[(*list)[k]];
+          for (int a = 0; a < 2; ++a) lo[a] = std::min(lo[a], v.ab[a]), hi[a] = std::max(hi[a], v.ab[a]);
+        }
+        const auto cell = [&](int shift) { return static_cast<float>((look >> shift) & 7u) / static_cast<float>(kGrid); };
+        const bool same = std::abs(cell(17) - lo[0]) < 1e-4f && std::abs(cell(20) - hi[0]) < 1e-4f &&
+                          std::abs(cell(23) - lo[1]) < 1e-4f && std::abs(cell(26) - hi[1]) < 1e-4f;
+        if (!axis || !same) ++wrong;
+      }
+    }
+    CHECK(wrong == 0);
+    CHECK(boxed > 10 * (slopes + sides));
+    MESSAGE(name << ": " << boxed << " triangles of rectangles, " << slopes << " of slopes, " << sides << " their sides");
   }
 }
 

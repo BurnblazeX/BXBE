@@ -105,6 +105,8 @@ struct VertexOut {
   nointerpolation uint4 ao : TEXCOORD4;
 };
 
+static const uint kBoxedLook = 0x20000000u;  // render/terrain_mesh.h: the look's bits 17-28 its rectangle
+
 // A Grid corner's openness, 0..1 (render/terrain_mesh.h aoCorner).
 float aoCorner(uint4 ao, int i, int j) {
   const int k = i + (kGridCells + 1) * j;
@@ -131,7 +133,7 @@ VertexOut vsMain(VertexIn in) {
   VertexOut out;
   out.position = float4(dot(params.row0, p), dot(params.row1, p), dot(params.row2, p), dot(params.row3, p));
   out.ab = in.ab;
-  out.packed = in.packed;
+  out.packed = lifted > 0.0 ? in.packed | 0x1000000u : in.packed;  // over the normal: shrinking (bxssCode)
   out.ao = in.ao;
   out.world = in.pos;
   out.look = in.look;
@@ -460,7 +462,8 @@ uint terrainKeyLevel(VertexOut in) {
   if (!gCoarse || (uint(params.debug.x) & 262144u) != 0u) return least;  // terrain_skip 262144: no far blocks
   const float keyPixels = (uint(params.misc.y) & 0x800000u) != 0u ? 1.0 : 4.0;
   const float area = length(cross(ddx(in.world), ddy(in.world)));  // a pixel's footprint on the face, m^2
-  const float perTexel = kTexelMetres * kTexelMetres / max(area, 1e-12);  // pixels a texel
+  // pixels a texel: the picture's, where it's drawn small for BXSS (light.z's bits 8-11, the picture's pixels a drawn one)
+  const float perTexel = kTexelMetres * kTexelMetres * float(max((uint(params.light.z) >> 8) & 15u, 1u)) / max(area, 1e-12);
   // The least level whose block has keyPixels pixels.
   uint level = least;
   [unroll] for (uint l = 1u; l <= kKeyLevels; ++l) {
@@ -765,6 +768,60 @@ float4 fsOpaque(VertexOut in) : SV_Target {
   return float4(skyAerial(shade(in).rgb * outsideShade(in.world, params.debug.yzw, params.light.w), in.world), 1.0);
 }
 
+// BXSS (bxss.slang; Tier C): the same two, with the word its resolve finds the face by beside the colour,
+// and the alpha that says the pixel is still this face when the frame's drawn. A lifting block's says it's one (bit 11: no art has 2048 layers).
+// Tier B: the key pass writes the words (fsKeyCode), the texel cache's read the alpha.
+static const float kBxssFace = 2.0;
+struct CodeOut {
+  float4 colour : SV_Target0;
+  uint code : SV_Target1;
+};
+// The word (bxss.slang): 0 for none. With the cut-out bit a stained window's face is its frame, without it its glass.
+uint bxssCode(VertexOut in, bool cut) {
+  const uint look = in.look;
+  if ((look & kBoxedLook) == 0u) return 0u;
+  if ((look & 0x8000u) != 0u) cut = (in.packed & 0x2000000u) != 0u;  // a face a lifted block hid: all drawn with the cut-outs
+  return (look & 0x77FFu) | ((in.packed & 0x1000000u) >> 13) | (((look >> 17) & 0xFFFu) << 15) | (cut ? 0x8000000u : 0u) | ((look >> 30) << 28) |
+         ((look & kGlassLook) != 0u ? 0x80000000u : 0u);
+}
+CodeOut coded(float4 colour, VertexOut in, bool cut) {
+  CodeOut o;
+  o.code = bxssCode(in, cut);
+  o.colour = float4(colour.rgb, o.code != 0u ? kBxssFace : 1.0);
+  return o;
+}
+[shader("fragment")]
+CodeOut fsOpaqueCode(VertexOut in) {
+  artFarAt(in.ab);
+  return coded(float4(skyAerial(shade(in).rgb * outsideShade(in.world, params.debug.yzw, params.light.w), in.world), 1.0), in, false);
+}
+[shader("fragment")]
+CodeOut fsCutCode(VertexOut in) {
+  artFarAt(in.ab);
+  const float4 c = shade(in);
+  if (cutGone(c.a, in.look)) discard;
+  return coded(float4(skyAerial(c.rgb * outsideShade(in.world, params.debug.yzw, params.light.w), in.world), 1.0), in, true);
+}
+
+struct KeyCodeOut {
+  uint2 key : SV_Target0;
+  uint code : SV_Target1;
+};
+[shader("fragment")]
+KeyCodeOut fsKeyCode(VertexOut in) {
+  KeyCodeOut o;
+  o.key = fsKey(in).key;
+  o.code = bxssCode(in, false);
+  return o;
+}
+[shader("fragment")]
+KeyCodeOut fsKeyCutCode(VertexOut in) {
+  KeyCodeOut o;
+  o.key = fsKeyCut(in).key;
+  o.code = bxssCode(in, true);
+  return o;
+}
+
 // The glass while it's traced (TexelCache::glassTraced; no debug view): the pixel's nearest glass takes its view
 // from its slot, its highlights over it, opaque; what's behind it isn't drawn. fsBlend without all a forward
 // glass needs (marches, GI, the lights), which made every pixel of it wait on a shader of that size. A texel not
@@ -797,6 +854,13 @@ float4 fsBlendTraced(VertexOut in) : SV_Target {
   const int2 pixel = artPixel(int2(floor(clamp(in.ab, 0.0, 0.99999) * kTexels)), (in.look >> 12) & 7u);
   const float3 tint = art.Load(int4(pixel, int(in.look & 0xFFFu), 0)).rgb;
   return float4(skyAerial(tint * skyIrradiance(n) * (0.25 / kPi) * outsideShade(in.world, params.debug.yzw, params.light.w), in.world), a);
+}
+
+// ... with its word for BXSS: a traced texel is one colour, as a solid one's is (not blended here: its tint over what's
+// behind it, the frame or two before it's traced, is its tint alone).
+[shader("fragment")]
+CodeOut fsBlendTracedCode(VertexOut in) {
+  return coded(fsBlendTraced(in), in, false);
 }
 
 [shader("fragment")]

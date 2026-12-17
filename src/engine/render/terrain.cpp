@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <chrono>
 #include <set>
+#include <array>
 #include <cmath>
 #include <cstring>
 #include <format>
@@ -67,6 +68,8 @@ VkFormat pickDepthFormat(VkPhysicalDevice pd) {
 
 }  // namespace
 
+static constexpr VkFormat kCodesFormat = VK_FORMAT_R32_UINT;
+
 bool TerrainPass::create(Gpu& gpu) {
   gpu_ = &gpu;
   VkDevice dev = gpu.device;
@@ -113,6 +116,44 @@ bool TerrainPass::create(Gpu& gpu) {
   rp.dependencyCount = 1;
   rp.pDependencies = &dep;
   if (vkCreateRenderPass(dev, &rp, nullptr, &renderPass_) != VK_SUCCESS) return false;
+  {  // BXSS's: the codes between the two, and the depth kept, both read by the output pass.
+    VkAttachmentDescription with[3] = {attachments[0], attachments[0], attachments[1]};
+    with[1].format = kCodesFormat;
+    with[1].loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
+    with[1].initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+    with[1].finalLayout = with[2].finalLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+    with[2].storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+    const VkAttachmentReference colours[2] = {colourRef, {1, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL}};
+    const VkAttachmentReference depth{2, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL};
+    VkSubpassDescription two = sub;
+    two.colorAttachmentCount = 2;
+    two.pColorAttachments = colours;
+    two.pDepthStencilAttachment = &depth;
+    VkSubpassDependency deps[2] = {dep, {}};
+    deps[0].srcStageMask |= VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT;  // last frame's output pass read them
+    deps[0].srcStageMask |= VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;  // the key pass wrote them
+    deps[0].srcAccessMask |= VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
+    deps[0].dstStageMask |= VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
+    deps[0].dstAccessMask |= VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
+    deps[1].srcSubpass = 0;
+    deps[1].dstSubpass = VK_SUBPASS_EXTERNAL;
+    deps[1].srcStageMask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT |
+                           VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT;
+    deps[1].srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
+    deps[1].dstStageMask = VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT;  // the tiles' sort
+    deps[1].dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+    VkRenderPassCreateInfo cp = rp;
+    cp.attachmentCount = 3;
+    cp.pAttachments = with;
+    cp.pSubpasses = &two;
+    cp.dependencyCount = 2;
+    cp.pDependencies = deps;
+    if (vkCreateRenderPass(dev, &cp, nullptr, &codesPass_) != VK_SUCCESS) return false;
+    with[1].loadOp = with[2].loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;  // the texel cache's key pass made both
+    with[1].initialLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+    with[2].initialLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
+    if (vkCreateRenderPass(dev, &cp, nullptr, &codesLoadPass_) != VK_SUCCESS) return false;
+  }
 
   // The box light (read by the fragments, and the leaves' corners): the texture, its bricks and their layout, and
   // what the walks read and write (masks, cells, sky, texture, bricks, the
@@ -475,7 +516,8 @@ bool TerrainPass::buildPipeline(const ShaderLibrary& shaders, const PipelineCach
       {4, 0, VK_FORMAT_R32G32B32A32_UINT, offsetof(TerrainVertex, ao)}};
   enum class Kind { Solid, Blend, Sprite, Marker, Smoke, Model, ModelBlend, Leaves, Outline, Path,
                     Key, KeyModel, Shade, ShadeModel, Read, Sky, SunMap, SunMapModel, Rig, GlassKey, GlassShade,
-                    GlassDraw };  // GlassDraw: Blend writing depth (the traced glass, drawn opaque)
+                    GlassDraw, GlassCode };  // GlassCode: GlassDraw with BXSS's word, not blended
+  //  // GlassDraw: Blend writing depth (the traced glass, drawn opaque)
   // One of the four: the terrain's solid and cut-out faces, its translucent
   // ones (blended, not writing depth), the sprites (no vertex buffer, both
   // sides), the hover border (no vertex buffer, both sides, blended).
@@ -496,7 +538,7 @@ bool TerrainPass::buildPipeline(const ShaderLibrary& shaders, const PipelineCach
     const bool read = kind == Kind::Read;
     const bool skyDraw = kind == Kind::Sky;  // a full-screen triangle where the depth is still far
     const bool sunMap = kind == Kind::SunMap || kind == Kind::SunMapModel;  // sun_map.cpp
-    const bool terrain = kind == Kind::Solid || kind == Kind::Blend || kind == Kind::GlassDraw || kind == Kind::Key || kind == Kind::Shade ||
+    const bool terrain = kind == Kind::Solid || kind == Kind::Blend || kind == Kind::GlassDraw || kind == Kind::GlassCode || kind == Kind::Key || kind == Kind::Shade ||
                          kind == Kind::SunMap || glassKey || kind == Kind::GlassShade;
     if (terrain) {
       vertexInput.vertexBindingDescriptionCount = 1;
@@ -524,9 +566,9 @@ bool TerrainPass::buildPipeline(const ShaderLibrary& shaders, const PipelineCach
         kind == Kind::Blend || kind == Kind::GlassDraw || kind == Kind::Marker || kind == Kind::ModelBlend || kind == Kind::Outline ||
         kind == Kind::Path;
     depth.depthWriteEnable =
-        shade || read || skyDraw || glassKey ? VK_FALSE : (blended && kind != Kind::Path && kind != Kind::GlassDraw ? VK_FALSE : VK_TRUE);
-    // Reversed Z; the path strictly, so a pixel it's drawn once stays drawn once.
-    depth.depthCompareOp = kind == Kind::Path || sunMap ? VK_COMPARE_OP_GREATER : VK_COMPARE_OP_GREATER_OR_EQUAL;
+        shade || read || skyDraw || glassKey ? VK_FALSE : (blended && kind != Kind::GlassDraw ? VK_FALSE : VK_TRUE);
+    // Reversed Z.
+    depth.depthCompareOp = sunMap ? VK_COMPARE_OP_GREATER : VK_COMPARE_OP_GREATER_OR_EQUAL;
     VkPipelineColorBlendAttachmentState attachment{};
     attachment.colorWriteMask =
         VK_COLOR_COMPONENT_R_BIT | VK_COLOR_COMPONENT_G_BIT | VK_COLOR_COMPONENT_B_BIT | VK_COLOR_COMPONENT_A_BIT;
@@ -541,9 +583,20 @@ bool TerrainPass::buildPipeline(const ShaderLibrary& shaders, const PipelineCach
     }
     // One target each: the key pass's the keys, the shade pass's the pixels' own (the glass's shade draw writes none).
     if (kind == Kind::GlassShade) attachment.colorWriteMask = 0;
+    // BXSS's words beside the main draw's colour; what's blended over a face takes its share of the alpha that
+    // says the pixel is one.
+    const bool main = !key && !glassKey && !shade && !sunMap;
+    VkPipelineColorBlendAttachmentState targets[2] = {attachment, {}};
+    if (main && codesOn_) {
+      targets[0].dstAlphaBlendFactor = VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA;
+      if (kind == Kind::Solid || kind == Kind::Model || kind == Kind::Rig || kind == Kind::Leaves || kind == Kind::Sprite ||
+          kind == Kind::GlassCode)
+        targets[1].colorWriteMask = VK_COLOR_COMPONENT_R_BIT;
+    }
     VkPipelineColorBlendStateCreateInfo blend{VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO};
-    blend.attachmentCount = 1;
-    blend.pAttachments = &attachment;
+    if (key) targets[1].colorWriteMask = VK_COLOR_COMPONENT_R_BIT;
+    blend.attachmentCount = (main || key) && codesOn_ ? 2 : 1;
+    blend.pAttachments = targets;
     const VkDynamicState dynamics[] = {VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR};
     VkPipelineDynamicStateCreateInfo dynamic{VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO};
     dynamic.dynamicStateCount = 2;
@@ -560,7 +613,7 @@ bool TerrainPass::buildPipeline(const ShaderLibrary& shaders, const PipelineCach
     gp.pColorBlendState = &blend;
     gp.pDynamicState = &dynamic;
     gp.layout = sets_.drawLayout;
-    gp.renderPass = key ? texels_.keyPass() : glassKey ? texels_.glassKeyPass() : shade ? texels_.shadePass() : read ? texels_.mainPass() : sunMap ? sunMap_.renderPass() : renderPass_;
+    gp.renderPass = key ? texels_.keyPass() : glassKey ? texels_.glassKeyPass() : shade ? texels_.shadePass() : read ? (codesOn_ ? codesLoadPass_ : texels_.mainPass()) : sunMap ? sunMap_.renderPass() : codesOn_ ? codesPass_ : renderPass_;
     VkPipeline built = VK_NULL_HANDLE;
     if (vkCreateGraphicsPipelines(dev, cache.handle(), 1, &gp, nullptr, &built) != VK_SUCCESS) {
       log::error("the {} pipeline didn't build", fs);
@@ -570,26 +623,26 @@ bool TerrainPass::buildPipeline(const ShaderLibrary& shaders, const PipelineCach
     *slot = built;
     return true;
   };
-  bool ok = build("terrain.vert", "terrain.frag", Kind::Solid, &pipeline_);
-  ok = build("terrain.vert", "terrain.opaque", Kind::Solid, &opaquePipeline_) && ok;
+  bool ok = build("terrain.vert", codesOn_ ? "terrain.cutcode" : "terrain.frag", Kind::Solid, &pipeline_);
+  ok = build("terrain.vert", codesOn_ ? "terrain.opaquecode" : "terrain.opaque", Kind::Solid, &opaquePipeline_) && ok;
   ok = build("terrain.vert", "terrain.blend", Kind::Blend, &blendPipeline_) && ok;
   ok = build("terrain.vert", "terrain.blend", Kind::GlassDraw, &glassDrawPipeline_) && ok;
-  if (fieldSun_) ok = build("terrain.vert", "terrain.blendtraced", Kind::GlassDraw, &glassTracedPipeline_) && ok;
-  ok = build("sprite.vert", "sprite.frag", Kind::Sprite, &spritePipeline_) && ok;
+  if (fieldSun_) ok = build("terrain.vert", codesOn_ ? "terrain.blendtracedcode" : "terrain.blendtraced", codesOn_ ? Kind::GlassCode : Kind::GlassDraw, &glassTracedPipeline_) && ok;
+  ok = build("sprite.vert", codesOn_ ? "sprite.code" : "sprite.frag", Kind::Sprite, &spritePipeline_) && ok;
   ok = build("marker.vert", "marker.frag", Kind::Marker, &markerPipeline_) && ok;
   ok = build("outline.vert", "outline.frag", Kind::Outline, &outlinePipeline_) && ok;
   ok = build("path.vert", "path.frag", Kind::Path, &pathPipeline_) && ok;
   ok = build("smoke.vert", "smoke.frag", Kind::Smoke, &smoke_.pipeline) && ok;
-  ok = build("leaves.vert", "leaves.frag", Kind::Leaves, &leaves_.pipeline) && ok;
-  ok = build("model.vert", "model.frag", Kind::Model, &models_.pipeline) && ok;
+  ok = build("leaves.vert", codesOn_ ? "leaves.code" : "leaves.frag", Kind::Leaves, &leaves_.pipeline) && ok;
+  ok = build("model.vert", codesOn_ ? "model.code" : "model.frag", Kind::Model, &models_.pipeline) && ok;
   ok = build("model.vert", "model.blend", Kind::ModelBlend, &models_.blendPipeline) && ok;
   ok = build("model.vert", "model.flame", Kind::ModelBlend, &models_.flamePipeline) && ok;
-  ok = build("rig.vert", "rig.frag", Kind::Rig, &rigs_.pipeline) && ok;
+  ok = build("rig.vert", codesOn_ ? "rig.code" : "rig.frag", Kind::Rig, &rigs_.pipeline) && ok;
   ok = build("sky.vert", "sky.frag", Kind::Sky, &sky_.pipeline) && ok;
   if (texels_.on()) {
-    ok = build("terrain.vert", "terrain.key", Kind::Key, &texels_.keyPipeline) && ok;
-    ok = build("terrain.vert", "terrain.keycut", Kind::Key, &texels_.keyCutPipeline) && ok;
-    ok = build("model.vert", "model.key", Kind::KeyModel, &texels_.keyModelPipeline) && ok;
+    ok = build("terrain.vert", codesOn_ ? "terrain.keycode" : "terrain.key", Kind::Key, &texels_.keyPipeline) && ok;
+    ok = build("terrain.vert", codesOn_ ? "terrain.keycutcode" : "terrain.keycut", Kind::Key, &texels_.keyCutPipeline) && ok;
+    ok = build("model.vert", codesOn_ ? "model.keycode" : "model.key", Kind::KeyModel, &texels_.keyModelPipeline) && ok;
     ok = build("terrain.vert", "terrain.shade", Kind::Shade, &texels_.shadePipeline) && ok;
     ok = build("terrain.vert", "terrain.shadecut", Kind::Shade, &texels_.shadeCutPipeline) && ok;  // the cut-outs: keyed a texel each
     if (fieldSun_) {  // the glass's sun and lights, a texel's once (Tier B)
@@ -731,7 +784,7 @@ bool TerrainPass::resize(VkExtent2D extent, VkImageView scene) {
   ci.arrayLayers = 1;
   ci.samples = VK_SAMPLE_COUNT_1_BIT;
   ci.tiling = VK_IMAGE_TILING_OPTIMAL;
-  ci.usage = VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT;
+  ci.usage = VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | (codesOn_ ? VK_IMAGE_USAGE_SAMPLED_BIT : 0u);
   VmaAllocationCreateInfo ai{};
   ai.usage = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE;
   if (vmaCreateImage(gpu_->allocator, &ci, &ai, &depth_, &depthMemory_, nullptr) != VK_SUCCESS) {
@@ -744,10 +797,21 @@ bool TerrainPass::resize(VkExtent2D extent, VkImageView scene) {
   vi.format = depthFormat_;
   vi.subresourceRange = {VK_IMAGE_ASPECT_DEPTH_BIT, 0, 1, 0, 1};
   if (vkCreateImageView(gpu_->device, &vi, nullptr, &depthView_) != VK_SUCCESS) return false;
-  const VkImageView views[2] = {scene, depthView_};
+  if (codesOn_) {
+    ci.format = vi.format = kCodesFormat;
+    ci.usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
+    if (vmaCreateImage(gpu_->allocator, &ci, &ai, &codes_, &codesMemory_, nullptr) != VK_SUCCESS) {
+      log::error("terrain: can't allocate BXSS's codes ({}x{})", extent.width, extent.height);
+      return false;
+    }
+    vi.image = codes_;
+    vi.subresourceRange.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+    if (vkCreateImageView(gpu_->device, &vi, nullptr, &codesView_) != VK_SUCCESS) return false;
+  }
+  const VkImageView views[3] = {scene, codesOn_ ? codesView_ : depthView_, depthView_};
   VkFramebufferCreateInfo fb{VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO};
-  fb.renderPass = renderPass_;
-  fb.attachmentCount = 2;
+  fb.renderPass = codesOn_ ? codesPass_ : renderPass_;
+  fb.attachmentCount = codesOn_ ? 3 : 2;
   fb.pAttachments = views;
   fb.width = extent.width;
   fb.height = extent.height;
@@ -765,7 +829,7 @@ void TerrainPass::setTexelCache(bool on) {
 }
 
 void TerrainPass::fitCache() {
-  if (!texels_.fit(sceneExtent_, depthView_)) return;
+  if (!texels_.fit(sceneExtent_, depthView_, codesView_)) return;
   writeField();  // the sun kernel's field
   sunMap_.bindTo(sets_.draw, sets_.kernel);  // and the sun map
   writeLampSet();  // and the lamp kernel's lights and cards
@@ -1006,6 +1070,7 @@ void TerrainPass::recordFrame(VkCommandBuffer cmd, VkExtent2D extent) {
     push.light[2] = (frame_.boxLight ? 1.0f : 0.0f) + (frame_.voxelAO ? 2.0f : 0.0f) + (frame_.pbr ? 4.0f : 0.0f) +
                     static_cast<float>(8 * (frame_.pbrView <= 3 ? std::max(frame_.pbrView, 0) : 0)) +  // the mirror view: the texel cache's only
                     static_cast<float>(32 * (frame_.glassView >= 1 && frame_.glassView <= 4 ? frame_.glassView : 0));
+    push.light[2] += static_cast<float>(256 * std::clamp(static_cast<int>(std::lround(pictureShare_)), 1, 15));  // terrain.slang terrainKeyLevel
     push.light[3] = static_cast<float>(interior_.dark);
     push.debug[0] = static_cast<float>(skip_);
     push.misc[0] = static_cast<float>(smoke_.now());
@@ -1083,15 +1148,15 @@ void TerrainPass::recordDraw(VkCommandBuffer cmd, VkExtent2D extent) {
   const bool drawing = drawing_, cached = texels_.runs();
   const WorldPush& push = framePush_;
   // The rigs' light: the graph's barrier (renderer.cpp, before GI so the main pass doesn't wait for it).
-  VkClearValue clears[2]{};
+  VkClearValue clears[3]{};
   clears[0].color = {{static_cast<float>(frame_.sky.horizon.x), static_cast<float>(frame_.sky.horizon.y),
                       static_cast<float>(frame_.sky.horizon.z), 1.0f}};
-  clears[1].depthStencil = {0.0f, 0};  // reversed Z: far is 0
+  clears[codesOn_ ? 2 : 1].depthStencil = {0.0f, 0};  // reversed Z: far is 0
   VkRenderPassBeginInfo rb{VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO};
-  rb.renderPass = cached ? texels_.mainPass() : renderPass_;
+  rb.renderPass = cached ? (codesOn_ ? codesLoadPass_ : texels_.mainPass()) : codesOn_ ? codesPass_ : renderPass_;
   rb.framebuffer = framebuffer_;
   rb.renderArea = {{0, 0}, extent};
-  rb.clearValueCount = 2;
+  rb.clearValueCount = codesOn_ ? 3 : 2;
   rb.pClearValues = clears;
   GPU_ZONE("draw");
   vkCmdBeginRenderPass(cmd, &rb, VK_SUBPASS_CONTENTS_INLINE);
@@ -1170,6 +1235,8 @@ void TerrainPass::recordDraw(VkCommandBuffer cmd, VkExtent2D extent) {
       if (frame_.skyOcclusion) sp.light[2] += 4.0f;  // bit 4: the sky's occlusion (Tier B, sprite.slang)
       for (const SpriteDraw& s : frame_.sprites) {
         if (s.hidden) continue;
+        const size_t number = static_cast<size_t>(&s - frame_.sprites.data()) + 1;
+        sp.light[3] = number <= 8 ? static_cast<float>(number) : 0.0f;  // BXSS's word (bxss.slang kSprites)
         sp.card[0] = static_cast<float>(s.feet.x);
         sp.card[1] = static_cast<float>(s.feet.y);
         sp.card[2] = static_cast<float>(s.feet.z);
@@ -1218,8 +1285,9 @@ void TerrainPass::recordDraw(VkCommandBuffer cmd, VkExtent2D extent) {
       vkCmdDraw(cmd, 36, smoke_.count(), 0, 0);
     }
     // 4. The hover border, and a clicked walk's destination's.
+    // (With BXSS's codes, the resolve draws these three at the picture's size: bxss.slang overlayAt.)
     for (const auto* marker : {&frame_.marker, &frame_.goal}) {
-      if (!markerPipeline_ || !*marker) continue;
+      if (!markerPipeline_ || !*marker || codesOn_) continue;
       const TileMarker& m = **marker;
       MarkerPush mp{};
       std::memcpy(mp.rows, push.rows, sizeof mp.rows);
@@ -1228,6 +1296,7 @@ void TerrainPass::recordDraw(VkCommandBuffer cmd, VkExtent2D extent) {
       mp.colour[2] = static_cast<float>(m.colour.z);
       mp.colour[3] = static_cast<float>(m.alpha);
       mp.centre[0] = static_cast<float>(m.centre.x);
+      mp.centre[1] = 2.0f / static_cast<float>(std::max(sceneExtent_.height, 1u));  // marker.slang's smoothing
       mp.centre[2] = static_cast<float>(m.centre.z);
       mp.centre[3] = static_cast<float>(m.half);
       for (int i = 0; i < 8; ++i) mp.heights[i] = static_cast<float>(m.heights[i]);
@@ -1235,20 +1304,33 @@ void TerrainPass::recordDraw(VkCommandBuffer cmd, VkExtent2D extent) {
       vkCmdPushConstants(cmd, sets_.drawLayout, kStages, 0, sizeof(mp), &mp);
       vkCmdDraw(cmd, 48, 1, 0, 0);
     }
-    // ... and its path, a draw a piece (writing depth, tested strictly, so
-    // where pieces overlap at a bend it isn't blended twice).
-    if (pathPipeline_ && frame_.pathLine.size() >= 2) {
+    // ... and its path, a draw a piece, each cut at its bends' mitres (path.slang), so they don't overlap.
+    if (pathPipeline_ && frame_.pathLine.size() >= 2 && !codesOn_) {
       vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pathPipeline_);
       const Vec3& c = frame_.pathColour;
-      for (size_t i = 0; i + 1 < frame_.pathLine.size(); ++i) {
-        const Vec3& a = frame_.pathLine[i];
-        const Vec3& b = frame_.pathLine[i + 1];
-        float pp[28] = {};
+      const std::vector<Vec3>& line = frame_.pathLine;
+      const auto way = [&](size_t i) {  // piece i's way over the ground (x, z)
+        const double x = line[i + 1].x - line[i].x, z = line[i + 1].z - line[i].z, l = std::hypot(x, z);
+        return l > 1e-6 ? std::array<double, 2>{x / l, z / l} : std::array<double, 2>{0, 0};
+      };
+      const auto mitre = [&](size_t i, float* out) {  // between pieces i - 1 and i
+        const auto p = way(i - 1), q = way(i);
+        const double x = p[0] + q[0], z = p[1] + q[1], l = std::hypot(x, z);
+        out[0] = l > 1e-6 ? static_cast<float>(x / l) : static_cast<float>(q[0]);
+        out[1] = l > 1e-6 ? static_cast<float>(z / l) : static_cast<float>(q[1]);
+      };
+      for (size_t i = 0; i + 1 < line.size(); ++i) {
+        const Vec3& a = line[i];
+        const Vec3& b = line[i + 1];
+        float pp[32] = {};
+        if (i > 0) mitre(i, pp + 28);
+        if (i + 2 < line.size()) mitre(i + 1, pp + 30);
         std::memcpy(pp, push.rows, sizeof(float) * 16);
         const float values[12] = {static_cast<float>(c.x), static_cast<float>(c.y), static_cast<float>(c.z),
                                   static_cast<float>(frame_.pathAlpha), static_cast<float>(a.x), static_cast<float>(a.y),
                                   static_cast<float>(a.z), static_cast<float>(frame_.pathWidth), static_cast<float>(b.x),
-                                  static_cast<float>(b.y), static_cast<float>(b.z), 0.0f};
+                                  static_cast<float>(b.y), static_cast<float>(b.z),
+                                  2.0f / static_cast<float>(std::max(sceneExtent_.height, 1u))};  // path.slang's smoothing
         std::memcpy(pp + 16, values, sizeof values);
         vkCmdPushConstants(cmd, sets_.drawLayout, kStages, 0, sizeof pp, pp);
         vkCmdDraw(cmd, 6, 1, 0, 0);
@@ -1267,7 +1349,7 @@ void TerrainPass::recordDraw(VkCommandBuffer cmd, VkExtent2D extent) {
     }
     // 6. The outline round what's in reach to use, over everything (a lit
     // torch's flames too), a draw a box: only its rim (shaders/outline.slang).
-    if (outlinePipeline_ && frame_.outline) {
+    if (outlinePipeline_ && frame_.outline && !codesOn_) {
       const ObjectOutline& o = *frame_.outline;
       vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, outlinePipeline_);
       for (const auto& [lo, hi] : o.boxes) {
@@ -1279,7 +1361,8 @@ void TerrainPass::recordDraw(VkCommandBuffer cmd, VkExtent2D extent) {
                                   static_cast<float>(lo.z),       static_cast<float>(o.grow),
                                   static_cast<float>(hi.x),       static_cast<float>(hi.y),
                                   static_cast<float>(hi.z),       0.0f};
-        const float eye[4] = {static_cast<float>(o.eye.x), static_cast<float>(o.eye.y), static_cast<float>(o.eye.z), 0.0f};
+        const float eye[4] = {static_cast<float>(o.eye.x), static_cast<float>(o.eye.y), static_cast<float>(o.eye.z),
+                               2.0f / static_cast<float>(std::max(sceneExtent_.height, 1u))};  // outline.slang's smoothing
         std::memcpy(op + 16, values, sizeof values);
         std::memcpy(op + 28, eye, sizeof eye);
         vkCmdPushConstants(cmd, sets_.drawLayout, kStages, 0, sizeof op, op);
@@ -1296,6 +1379,11 @@ void TerrainPass::freeTarget() {
   if (framebuffer_) vkDestroyFramebuffer(gpu_->device, framebuffer_, nullptr);
   if (depthView_) vkDestroyImageView(gpu_->device, depthView_, nullptr);
   if (depth_) vmaDestroyImage(gpu_->allocator, depth_, depthMemory_);
+  if (codesView_) vkDestroyImageView(gpu_->device, codesView_, nullptr);
+  if (codes_) vmaDestroyImage(gpu_->allocator, codes_, codesMemory_);
+  codesView_ = VK_NULL_HANDLE;
+  codes_ = VK_NULL_HANDLE;
+  codesMemory_ = VK_NULL_HANDLE;
   framebuffer_ = VK_NULL_HANDLE;
   depthView_ = VK_NULL_HANDLE;
   depth_ = VK_NULL_HANDLE;
@@ -1370,6 +1458,9 @@ void TerrainPass::destroy() {
   sets_.linear = VK_NULL_HANDLE;
   sets_.draw = sets_.walk = sets_.smoke = VK_NULL_HANDLE;
   if (renderPass_) vkDestroyRenderPass(dev, renderPass_, nullptr);
+  if (codesPass_) vkDestroyRenderPass(dev, codesPass_, nullptr);
+  if (codesLoadPass_) vkDestroyRenderPass(dev, codesLoadPass_, nullptr);
+  codesPass_ = codesLoadPass_ = VK_NULL_HANDLE;
   renderPass_ = VK_NULL_HANDLE;
   // A new device (a tier change) has none of the art: built again.
   atlasWritten_ = uploadedArt_ = uploadedSprites_ = UINT64_MAX;

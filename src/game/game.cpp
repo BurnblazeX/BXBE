@@ -123,7 +123,7 @@ Game::Game(Host& host)
                      });
   console.addCommand("interior", "interior", "the room the player is in: its roof, walls and inside (world/interior.h)",
                      [this](const CommandArgs&, CommandOutput& out) { out.print(lift_.describe()); });
-  console.addCommand("cam", "cam [turn <quarters> | at <x> <z> [y] | fov <degrees> | pitch <degrees> | zoom <0-1>]",
+  console.addCommand("cam", "cam [turn <quarters> | ease <quarters> | at <x> <z> [y] | fov <degrees> | pitch <degrees> | zoom <0-1>]",
                      "the camera: where it looks, or turn it (Q/E) or stand its pivot (and the player) on a column, settled at "
                      "once; fov sets its field of view, pitch its angle above the ground (tests: a close or side-on look; 0 the "
                      "framing's again); zoom from the explore framing (0) to close behind the player (1), as the wheel does",
@@ -139,13 +139,15 @@ Game::Game(Host& host)
                          rig_.zoom = fov;
                        } else if (a.size() == 3 && a[1] == "turn" && parseInt(a[2], &v[0])) {
                          rig_.rotationStep = v[0];
+                       } else if (a.size() == 3 && a[1] == "ease" && parseInt(a[2], &v[0])) {
+                         rig_.rotationStep = v[0];  // eased there as Q/E turns it (tests of a picture in motion)
                        } else if ((a.size() == 4 || a.size() == 5) && a[1] == "at" && parseInt(a[2], &v[0]) &&
                                   parseInt(a[3], &v[1])) {
                          standRig(v[0], v[1], a.size() == 5 && parseInt(a[4], &v[2]) ? std::optional<int>(v[2]) : std::nullopt);
                        } else if (a.size() != 1) {
-                         return out.fail("usage: cam [turn <quarters> | at <x> <z> [y] | fov <degrees> | pitch <degrees> | zoom <0-1>]");
+                         return out.fail("usage: cam [turn <quarters> | ease <quarters> | at <x> <z> [y] | fov <degrees> | pitch <degrees> | zoom <0-1>]");
                        }
-                       if (a.size() > 1) rig_.settle();
+                       if (a.size() > 1 && a[1] != "ease") rig_.settle();
                        out.print(std::format("pivot {:.2f} {:.2f} {:.2f}, turn {} (heading {:.1f} deg), {:.1f} m at {:.1f} deg, fov {:.0f}, zoom {:.2f}",
                                              rig_.pivot.x, rig_.pivot.y, rig_.pivot.z, rig_.rotationStep,
                                              rig_.heading * 180 / std::numbers::pi, rig_.distance,

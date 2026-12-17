@@ -108,6 +108,25 @@ class TerrainPass {
   void destroy();
   // Built beside the old one: a shader that fails keeps the last good pipeline.
   bool buildPipeline(const ShaderLibrary& shaders, const PipelineCache& cache);
+  // BXSS (shaders/bxss.slang): the draws leave a word a pixel beside the colour (the face it shows; the texel
+  // cache's key pass writes its faces') and the depth to read. Resize and build the pipelines after a change.
+  void setCodes(bool on) {
+    codesOn_ = on;
+    texels_.setCodes(on);
+  }
+  bool codes() const { return codesOn_; }
+  VkImageView codesView() const { return codesView_; }
+  VkImageView depthView() const { return depthView_; }
+  // The draws' set this frame and its layout: the resolve reads the faces and their art from it.
+  VkDescriptorSetLayout drawSetLayout() const { return drawSetLayout_; }
+  VkDescriptorSet drawSet() { return sets_.bound(sets_.draw); }
+  const TerrainFrame& frame() const { return frame_; }
+  // BXSS: the picture's pixels a drawn one, which the texel keys' far blocks go by.
+  void setPictureShare(double share) { pictureShare_ = share; }
+  int spriteFeetRow() const { return spriteFeetRow_; }
+  double drawTime() const { return framePush_.misc[0]; }  // the models' and the sway's
+  std::array<double, 3> liftOrigin() const { return {framePush_.debug[1], framePush_.debug[2], framePush_.debug[3]}; }  // the lift mask's
+  WorldRigs& rigs() { return rigs_; }
   // The scene image to draw into, at its size.
   bool resize(VkExtent2D extent, VkImageView scene);
 
@@ -203,7 +222,7 @@ class TerrainPass {
   const World* world_ = nullptr;
   TerrainFrame frame_;
   VkFormat depthFormat_ = VK_FORMAT_UNDEFINED;
-  VkRenderPass renderPass_ = VK_NULL_HANDLE;
+  VkRenderPass renderPass_ = VK_NULL_HANDLE, codesPass_ = VK_NULL_HANDLE, codesLoadPass_ = VK_NULL_HANDLE;  // BXSS's; after the key pass
   VkPipeline opaquePipeline_ = VK_NULL_HANDLE;  // the opaque faces: terrain.slang fsOpaque, no discard
   VkPipeline pipeline_ = VK_NULL_HANDLE, blendPipeline_ = VK_NULL_HANDLE, spritePipeline_ = VK_NULL_HANDLE;
   VkPipeline glassDrawPipeline_ = VK_NULL_HANDLE;  // the translucent faces, writing depth (glassTraced_)
@@ -222,6 +241,7 @@ class TerrainPass {
   VkSampler artSampler_ = VK_NULL_HANDLE;  // trilinear, anisotropic, repeating: the art far off
   ImageArray sheetDist_;  // the sheets' silhouette distances (SpriteSet::dist), binding 23
   WorldRigs rigs_;  // the posed characters: skins, faces, their light
+  double pictureShare_ = 1;
   int spriteFeetRow_ = 32;
   float spriteHalfWidth_ = 16;  // pixels
   VkDescriptorSetLayout drawSetLayout_ = VK_NULL_HANDLE, walkSetLayout_ = VK_NULL_HANDLE;
@@ -271,6 +291,10 @@ class TerrainPass {
   VmaAllocation depthMemory_ = VK_NULL_HANDLE;
   VkImageView depthView_ = VK_NULL_HANDLE;
   VkFramebuffer framebuffer_ = VK_NULL_HANDLE;
+  bool codesOn_ = false;
+  VkImage codes_ = VK_NULL_HANDLE;
+  VmaAllocation codesMemory_ = VK_NULL_HANDLE;
+  VkImageView codesView_ = VK_NULL_HANDLE;
   WorldMesh mesh_;  // the terrain's mesh: groups, translucent faces
   SunMap sunMap_;   // Tier B's far sun shadow
   WorldSky sky_;    // its parameters, view and draw

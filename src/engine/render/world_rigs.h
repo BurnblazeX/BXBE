@@ -33,6 +33,10 @@ class WorldRigs {
   // The rigs' boxes after the sprites' shadow cards (shaders/rigshadow.slang): cards [0].zw and on.
   void appendShadows(std::span<const RigDraw> draws, std::vector<float>& cards);
   uint32_t faceCount() const { return faceCount_; }
+  // Last frame's faces kept for BXSS-T (shaders/bxss.slang rigFacesWas), and whether this frame's are the same, moved.
+  void setKeepLast(bool on) { keepLast_ = on; }
+  VkBuffer lastFaces() const { return last_; }
+  bool sameFaces() const { return same_; }
 
   // Its pipelines (TerrainPass::buildPipeline makes them): the draw, and rig.slang lightMain.
   VkPipeline pipeline = VK_NULL_HANDLE, lightPipeline = VK_NULL_HANDLE;
@@ -47,6 +51,9 @@ class WorldRigs {
   ImageArray skins_;                        // a layer a rig (binding 31)
   VkBuffer faces_ = VK_NULL_HANDLE;         // the posed faces (binding 30), then their texels' light
   VmaAllocation facesMemory_ = VK_NULL_HANDLE;
+  VkBuffer last_ = VK_NULL_HANDLE;
+  VmaAllocation lastMemory_ = VK_NULL_HANDLE;
+  bool keepLast_ = false, same_ = false;
   uint32_t faceCount_ = 0;
   uint32_t faceTexelsMost_ = 0;  // the lit faces' most texels (recordLight's groups along y)
   bool lit_ = false;             // this frame's faces have their texels' light

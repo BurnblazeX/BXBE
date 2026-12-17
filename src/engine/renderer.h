@@ -18,6 +18,7 @@
 #include <vector>
 
 #include "engine/framegraph.h"
+#include "engine/mat.h"
 #include "engine/render/field_pass.h"
 #include "engine/render/rt_pass.h"
 #include "engine/render/terrain.h"
@@ -47,6 +48,14 @@ class Renderer {
   // shown with nearest sampling: 0.5 is a scene pixel to 2 x 2 screen pixels.
   void setRenderScale(double scale);
   VkExtent2D sceneExtent() const { return graph_.extent(); }
+  // BXSS (shaders/bxss.slang): the scene drawn at `scale` (in place of the render scale) and rebuilt at the
+  // picture's size from the block faces its pixels saw. Tier C so far; Tiers B and A take the scale alone.
+  void setBxss(bool on, double scale);
+  void setBxssView(int view) { bxssView_ = view; }  // 1: each pixel coloured by how it was rebuilt
+  // Its smoothing: the texels' edges in pixels (0, 0.5, 1), and the faces' ends; BXSS-T (the jitter, the history).
+  void setBxssLook(double edges, bool smooth) { bxssEdges_ = edges, bxssSmooth_ = smooth; }
+  void setBxssTemporal(bool on) { bxssTemporal_ = on; }
+  double sceneScale() const { return bxss_ && bxssScale_ > 0 ? bxssScale_ : renderScale_; }
   // Parts of the terrain's shading left out, for profiling (terrain.slang's kSkip*).
   void setTerrainSkip(uint32_t mask) { terrain_.setSkip(mask); }
   void setGlassGlare(int glare) { terrain_.setGlassGlare(glare); }
@@ -168,6 +177,13 @@ class Renderer {
   bool buildPipelines();
   bool buildPattern();
   bool buildOutput();
+  bool wantsCodes() const;  // BXSS's resolve runs (its faces' codes are drawn)
+  void resizeScene();
+  bool prepareBxss(VkCommandBuffer cmd, uint32_t frame);  // its numbers, its set, its tiles sorted (offscreen)
+  bool makeTiles();
+  bool wantsHistory() const { return wantsCodes() && bxssTemporal_; }  // (at the full size: BXAA-T, bxss.slang bxaaT)
+  bool makeHistory();  // BXSS-T's two images at the picture's size (a pixel's without it)
+  void freeHistory();
   bool buildTerrain();
   bool buildField();
   bool createMeter();
@@ -213,6 +229,19 @@ class Renderer {
   size_t warmed_ = 0;
   int warmupDelayMs_ = 0;
   double renderScale_ = 1;
+  bool bxss_ = false;
+  double bxssScale_ = 0;  // 0: the render scale
+  int bxssView_ = 0;
+  double bxssEdges_ = 0;
+  bool bxssSmooth_ = true, bxssTemporal_ = false;
+  bool bxssReady_ = false;            // prepareBxss ran this frame
+  bool bxssHistory_ = false;          // BXSS-T is on (the pipeline's, the images')
+  uint32_t bxssFrame_ = 0;            // frames drawn with it: the jitter's place, which image is this one's
+  std::array<double, 2> bxssShift_{};  // this frame's jitter, in small pixels
+  bool bxssHasLast_ = false, bxssFresh_ = true;  // last frame's picture is there; the images' layouts aren't set yet
+  Mat4 bxssLast_;                     // last frame's view-projection
+  double bxssLastTime_ = 0;
+  Mat4 viewProjection_;  // the frame's (setScene)
   VkExtent2D targetExtent_{};
   int quarterTurns_ = 0;  // the swapchain's pre-rotation (RenderTarget::quarterTurns)
   VkExtent2D scaled(VkExtent2D target) const;

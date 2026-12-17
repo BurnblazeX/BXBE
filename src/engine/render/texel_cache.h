@@ -78,7 +78,9 @@ class TexelCache {
   void markBuilt() { built_ = wanted_; }  // the pipelines were made with it as it is
   bool built() const { return built_; }
   // Sized for the picture, on its depth; true when made again (what others write in the kernels' set is due).
-  bool fit(VkExtent2D scene, VkImageView depth);
+  bool fit(VkExtent2D scene, VkImageView depth, VkImageView codes);
+  // BXSS's words beside the keys (terrain.slang fsKeyCode): before the pipelines are built and it's fitted.
+  void setCodes(bool on) { codesOn_ = on; }
   void dropDepth();
   bool made() const { return table_ != VK_NULL_HANDLE; }
 
@@ -124,7 +126,7 @@ class TexelCache {
   std::string summary() const;
   std::string giSummary() const;  // GI's surface cache: entries, lit, asks that ran out, its time
 
-  VkRenderPass keyPass() const { return keyRenderPass_; }
+  VkRenderPass keyPass() const { return codesOn_ ? keyCodesRenderPass_ : keyRenderPass_; }
   VkRenderPass glassKeyPass() const { return glassKeyRenderPass_; }
   VkRenderPass shadePass() const { return shadeRenderPass_; }
   VkRenderPass mainPass() const { return loadRenderPass_; }  // the main pass, loading the key pass's depth
@@ -162,6 +164,9 @@ class TexelCache {
     std::array<uint8_t, 128> sunPush{};  // texel_cache.cpp SunPush
   } cf_;
   VkImageView depthView_ = VK_NULL_HANDLE;  // the scene's
+  bool codesOn_ = false;
+  VkImageView codesView_ = VK_NULL_HANDLE;  // BXSS's words, TerrainPass's
+  VkRenderPass keyCodesRenderPass_ = VK_NULL_HANDLE;
   GpuImage keyImage_;
   GpuImage glassKeyImage_;  // Tier B: the nearest glass's texel a pixel (the glass key pass)
   GpuImage farImage_;  // the key pass's far filtering (kFarFormat), binding 27

@@ -6,6 +6,14 @@
 testpattern  testpattern.slang  main    compute
 output.vert  output.slang       vsMain  vertex
 output.frag  output.slang       fsMain  fragment
+bxss.vert    bxss.slang         vsTile  vertex
+bxss.frag    bxss.slang         fsMain  fragment
+bxss.tiles   bxss.slang         tilesMain compute
+terrain.opaquecode terrain.slang fsOpaqueCode fragment a
+terrain.cutcode terrain.slang   fsCutCode fragment a
+terrain.keycode terrain.slang   fsKeyCode fragment
+terrain.keycutcode terrain.slang fsKeyCutCode fragment
+terrain.blendtracedcode terrain.slang fsBlendTracedCode fragment a
 terrain.vert terrain.slang      vsMain  vertex
 terrain.frag terrain.slang      fsMain  fragment a
 terrain.opaque terrain.slang    fsOpaque fragment a
@@ -13,6 +21,7 @@ terrain.blend terrain.slang     fsBlend fragment a
 terrain.blendtraced terrain.slang fsBlendTraced fragment a
 sprite.vert  sprite.slang       vsMain  vertex a
 sprite.frag  sprite.slang       fsMain  fragment a
+sprite.code  sprite.slang       fsCode  fragment a
 marker.vert  marker.slang       vsMain  vertex
 marker.frag  marker.slang       fsMain  fragment
 outline.vert outline.slang      vsMain  vertex
@@ -22,9 +31,11 @@ path.frag    path.slang         fsMain  fragment
 model.vert   model.slang        vsMain  vertex
 model.frag   model.slang        fsMain  fragment a
 model.blend  model.slang        fsBlend fragment a
+model.code   model.slang        fsCode  fragment a
 model.flame  model.slang        fsBlendFlame fragment a
 rig.vert     rig.slang          vsMain  vertex a
 rig.frag     rig.slang          fsMain  fragment a
+rig.code     rig.slang          fsCode  fragment a
 rig.light    rig.slang          lightMain compute a
 boxlight.sky boxlight.slang  skyMain compute
 boxlight.sun boxlight.slang  sunMain compute
@@ -45,6 +56,7 @@ smoke.vert   smoke.slang     vsMain  vertex
 smoke.frag   smoke.slang     fsMain  fragment
 leaves.vert  leaves.slang    vsMain  vertex a
 leaves.frag  leaves.slang    fsMain  fragment a
+leaves.code  leaves.slang    fsCode  fragment a
 leaves.light leaflight.slang lightMain compute a
 room.field fieldroom.slang roomMain compute a
 room.fieldease fieldroom.slang roomEase compute
@@ -52,6 +64,7 @@ sky.vert     sky.slang       vsMain  vertex
 sky.frag     sky.slang       fsMain  fragment
 field.view   field.slang     viewMain compute a
 model.key    model.slang     fsKey   fragment
+model.keycode model.slang    fsKeyCode fragment
 model.shade  model.slang     fsShade fragment a
 terrain.key  terrain.slang   fsKey   fragment
 terrain.keycut terrain.slang fsKeyCut fragment

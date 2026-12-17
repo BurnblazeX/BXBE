@@ -175,6 +175,10 @@ bool Gpu::createDevice(size_t index, Tier tier) {
 
   VkPhysicalDeviceFeatures2 features{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2};
   features.features.fragmentStoresAndAtomics = caps.fragmentStoresAndAtomics ? VK_TRUE : VK_FALSE;
+  VkPhysicalDeviceFeatures has{};
+  vkGetPhysicalDeviceFeatures(physical, &has);
+  independentBlend = has.independentBlend == VK_TRUE;
+  features.features.independentBlend = has.independentBlend;  // BXSS: the world's draws, a blended and a code target
   features.features.samplerAnisotropy = caps.samplerAnisotropy ? VK_TRUE : VK_FALSE;  // the art's far filtering
   VkPhysicalDeviceVulkan12Features v12{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES};
   VkPhysicalDeviceAccelerationStructureFeaturesKHR accel{

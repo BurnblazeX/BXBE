@@ -39,7 +39,7 @@ class Gpu;
 class ModuleRegistry;
 
 enum class Stage { Offscreen, Swapchain };
-enum class Access { ComputeWrite, ComputeRead, ComputeReadWrite, FragmentSample, TransferWrite, ColourWrite };
+enum class Access { ComputeWrite, ComputeRead, ComputeReadWrite, ComputeSample, FragmentSample, TransferWrite, ColourWrite };
 
 struct ImageHandle {
   uint32_t index = UINT32_MAX;

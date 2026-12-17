@@ -44,12 +44,24 @@ struct TerrainVertex {
   float pos[3];
   float ab[2];      // along the face's tangent axes, 0..1 across the block's face
   uint32_t packed;  // normal xyz as snorm8
-  uint32_t look;    // the texture layer (bits 0-11), the face d (bits 12-14), lifted (15, lift_mask.cpp), glass (16)
+  uint32_t look;    // the texture layer (bits 0-11), the face d (bits 12-14), lifted (15, lift_mask.cpp), glass (16), packRect (17-31)
   uint32_t ao[4];   // the face's Grid AO (FaceAO)
 };
 static_assert(sizeof(TerrainVertex) == 44);
 
 inline constexpr uint32_t kGlassLook = 1u << 16;  // a translucent material's face (terrain.slang kGlassLook)
+// A face that's a whole rectangle on its block (not a slope's plane or side), for BXSS (shaders/bxss.slang):
+// bit 29, its rectangle in Grid cells in bits 17-28 (a from, a to, b from, b to, three bits each). 0 for none.
+inline constexpr uint32_t kBoxedLook = 1u << 29;
+// ... and bits 30-31 what of it: 0 the rectangle; a slope's side, the triangle under its line, 1 rising along the
+// face's level axis, 2 falling; 3 a slope's plane (bits 17-19 its rise in Grid cells, 20-21 the Facing uphill).
+inline constexpr uint32_t kLookTriUp = 1u << 30, kLookTriDown = 2u << 30, kLookSlope = 3u << 30;
+inline uint32_t packRect(int a0, int a1, int b0, int b1) {  // in 36ths
+  const int c = gridCell36();
+  if (a0 % c || a1 % c || b0 % c || b1 % c) return 0;
+  return kBoxedLook | (static_cast<uint32_t>(a0 / c) << 17) | (static_cast<uint32_t>(a1 / c) << 20) |
+         (static_cast<uint32_t>(b0 / c) << 23) | (static_cast<uint32_t>(b1 / c) << 26);
+}
 inline uint32_t packLook(int layer, int d) { return static_cast<uint32_t>(layer & 0xFFF) | (static_cast<uint32_t>(d) << 12); }
 
 struct TerrainMesh {

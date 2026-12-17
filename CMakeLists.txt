@@ -325,6 +325,10 @@ if(Python3_FOUND)
   add_test(NAME shots COMMAND Python3::Interpreter "${CMAKE_SOURCE_DIR}/tools/shots.py" --exe $<TARGET_FILE:bxbe>
                               --out "${CMAKE_BINARY_DIR}/shots")
   set_tests_properties(shots PROPERTIES LABELS gpu TIMEOUT 1800)
+  # BXSS at half the size against native (tools/bxss_test.py).
+  add_test(NAME bxss COMMAND Python3::Interpreter "${CMAKE_SOURCE_DIR}/tools/bxss_test.py" --exe $<TARGET_FILE:bxbe>
+                             --out "${CMAKE_BINARY_DIR}/bxss")
+  set_tests_properties(bxss PROPERTIES LABELS gpu TIMEOUT 1800)
 endif()
 
 # --- Linux: a .deb (cpack -G DEB in the build folder; tools/linux/build_deb.sh) ---

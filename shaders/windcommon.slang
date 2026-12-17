@@ -1,3 +1,5 @@
+#pragma once
+
 // --- The wind, and the trees' leaf cubes (set 0, binding 13; render/terrain.h) ---
 //
 // One buffer: a head of kLeafHead float4, written every frame, then two

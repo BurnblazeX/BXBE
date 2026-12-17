@@ -160,6 +160,47 @@ void addRenderCvars(CvarRegistry& cvars, Renderer& renderer, bool windowed) {
                                    "it (smoother, but about 10% darker and dark on small faces such as a stair's risers)");
   giCascades.onChange([&](Cvar& c) { renderer.setGICascades(c.getBool()); });
   renderer.setGICascades(giCascades.getBool());
+  // BXSS's presets: the scene's scale a side (DLSS's and FSR's usual steps).
+  Cvar& bxss = cvars.addEnum("bxss", "off",
+                             {"off", "bxaa", "ultra_quality", "quality", "balanced", "performance", "ultra_performance", "custom"},
+                             "BXSS, Box Super Sampling: the scene drawn smaller and each pixel rebuilt from the faces seen and "
+                             "their texels, every tier: ultra_quality 0.75 a side, quality 0.67, balanced 0.58, performance "
+                             "0.5, ultra_performance 0.33, bxaa the full size (its smoothing alone), custom render_scale; off "
+                             "shows render_scale as it is");
+  auto bxssChanged = [&](Cvar& c) {
+    static constexpr std::pair<const char*, double> kScales[] = {
+        {"bxaa", 1}, {"ultra_quality", 0.75}, {"quality", 0.67}, {"balanced", 0.58}, {"performance", 0.5}, {"ultra_performance", 0.33}};
+    double scale = 0;
+    for (const auto& [name, s] : kScales) {
+      if (c.getString() == name) scale = s;
+    }
+    renderer.setBxss(c.getString() != "off", scale);
+  };
+  bxss.onChange(bxssChanged);
+  bxssChanged(bxss);
+  Cvar& bxssView = cvars.addBool("bxss_view", false,
+                                 "debug view: how BXSS rebuilt each pixel: green its own texel's colour, yellow its texel with a "
+                                 "neighbour's light, magenta its texel's from a frame before (bxss_temporal), red nothing hit, "
+                                 "blue not a face (shown as drawn)",
+                                 CvarSession);
+  bxssView.onChange([&](Cvar& c) { renderer.setBxssView(c.getBool() ? 1 : 0); });
+  Cvar& bxssEdges = cvars.addEnum("bxss_edges", "half", {"off", "half", "one"},
+                                  "BXSS: the edges between texels smoothed over half a pixel or one of the picture's, never "
+                                  "more (a look; off: each pixel one texel's colour)");
+  Cvar& bxssSmooth = cvars.addBool("bxss_smooth", true, "BXSS: the faces' ends (a block against what's behind it) smoothed over a pixel");
+  auto bxssLook = [&](Cvar&) {
+    const std::string& v = bxssEdges.getString();
+    renderer.setBxssLook(v == "one" ? 1.0 : v == "half" ? 0.5 : 0.0, bxssSmooth.getBool());
+  };
+  bxssEdges.onChange(bxssLook);
+  bxssSmooth.onChange(bxssLook);
+  bxssLook(bxssEdges);
+  Cvar& bxssTemporal = cvars.addBool("bxss_temporal", false,
+                                     "BXSS-T: the small draw's pixels at another place each frame, and a texel none of them saw "
+                                     "this frame shown as it was last seen, found by its identity (nothing is smeared)");
+  auto bxssTemporalChanged = [&](Cvar& c) { renderer.setBxssTemporal(c.getBool()); };
+  bxssTemporal.onChange(bxssTemporalChanged);
+  bxssTemporalChanged(bxssTemporal);
   Cvar& texelQuality = cvars.addEnum("texel_quality", "high", {"high", "medium", "low"},
                                      "Tier B's texel quality: the light (sun, sky, lights, GI, reflections, mirrors, "
                                      "glass) worked out a texel at a time (high), or for blocks of 2 x 2 (medium) or "

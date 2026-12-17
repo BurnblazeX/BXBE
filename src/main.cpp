@@ -960,7 +960,7 @@ int run(const Args& args, const Store& store) {
       if (perfGraphOn.getBool()) {
         perfInfo.width = renderer.sceneExtent().width;
         perfInfo.height = renderer.sceneExtent().height;
-        perfInfo.renderScale = static_cast<float>(renderScale.getFloat());
+        perfInfo.renderScale = static_cast<float>(renderer.sceneScale());
         perfInfo.displayScale = SDL_GetWindowDisplayScale(window);
         perfInfo.triangles = renderer.terrainTriangles();
         perfInfo.tier = tierName(*parseTier(tierCvar.getString()));

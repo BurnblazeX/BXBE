@@ -136,6 +136,10 @@ bool TexelCache::create(Gpu& gpu, WorldSets& sets, const Pieces& pieces, VkDescr
   {
     const VkAttachmentDescription k[2] = {a[0], a[2]};
     keyRenderPass_ = makeRenderPass(dev, k, 1, true, deps);
+    VkAttachmentDescription kc[3] = {a[0], a[0], a[2]};  // with BXSS's words, which the main pass goes on with
+    kc[1].format = VK_FORMAT_R32_UINT;
+    kc[1].finalLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+    keyCodesRenderPass_ = makeRenderPass(dev, kc, 2, true, deps);
   }
   // The glass key pass: the nearest glass's keys over the key pass's depth (loaded, tested).
   {
@@ -248,7 +252,7 @@ bool TexelCache::create(Gpu& gpu, WorldSets& sets, const Pieces& pieces, VkDescr
   da.descriptorPool = insertPool_;
   da.descriptorSetCount = 1;
   da.pSetLayouts = &insertSetLayout_;
-  if (!keyRenderPass_ || !glassKeyRenderPass_ || !shadeRenderPass_ || !loadRenderPass_ || vkAllocateDescriptorSets(dev, &da, &insertSet_) != VK_SUCCESS) {
+  if (!keyRenderPass_ || !keyCodesRenderPass_ || !glassKeyRenderPass_ || !shadeRenderPass_ || !loadRenderPass_ || vkAllocateDescriptorSets(dev, &da, &insertSet_) != VK_SUCCESS) {
     return false;
   }
   da.pSetLayouts = &sunSetLayout_;
@@ -469,10 +473,12 @@ bool TexelCache::makeKeyFramebuffer() {
       cacheExtent_.height != sceneExtent_.height) {
     return true;  // not for this picture yet
   }
-  const VkImageView views[2] = {keyImage_.view, depthView_};
+  const bool codes = codesOn_ && codesView_;
+  if (codesOn_ && !codes) return true;
+  const VkImageView views[3] = {keyImage_.view, codes ? codesView_ : depthView_, depthView_};
   VkFramebufferCreateInfo fb{VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO};
-  fb.renderPass = keyRenderPass_;
-  fb.attachmentCount = 2;
+  fb.renderPass = keyPass();
+  fb.attachmentCount = codes ? 3 : 2;
   fb.pAttachments = views;
   fb.width = cacheExtent_.width;
   fb.height = cacheExtent_.height;
@@ -532,7 +538,7 @@ void TexelCache::destroy() {
   if (stepQueries_) vkDestroyQueryPool(dev, stepQueries_, nullptr);
   stepQueries_ = VK_NULL_HANDLE;
   stepsWritten_ = 0;
-  for (VkRenderPass* r : {&keyRenderPass_, &glassKeyRenderPass_, &shadeRenderPass_, &loadRenderPass_}) {
+  for (VkRenderPass* r : {&keyRenderPass_, &keyCodesRenderPass_, &glassKeyRenderPass_, &shadeRenderPass_, &loadRenderPass_}) {
     if (*r) vkDestroyRenderPass(dev, *r, nullptr);
     *r = VK_NULL_HANDLE;
   }
@@ -562,9 +568,9 @@ void TexelCache::destroy() {
 }
 
 // The table sized for this picture (a texel's worth while off).
-bool TexelCache::fit(VkExtent2D scene, VkImageView depth) {
-  const bool newDepth = depth != depthView_;
-  sceneExtent_ = scene, depthView_ = depth;
+bool TexelCache::fit(VkExtent2D scene, VkImageView depth, VkImageView codes) {
+  const bool newDepth = depth != depthView_ || codes != codesView_;
+  sceneExtent_ = scene, depthView_ = depth, codesView_ = codes;
   const VkExtent2D want = wanted_ && scene.width ? scene : VkExtent2D{1, 1};
   const bool sized = !table_ || slotBytes_ == (texelBlockSetting() > 1 ? kBlockSlotBytes : kSlotBytes);
   if (want.width == cacheExtent_.width && want.height == cacheExtent_.height && sized) {
@@ -586,7 +592,7 @@ void TexelCache::dropDepth() {
     if (*f) vkDestroyFramebuffer(gpu_->device, *f, nullptr);
     *f = VK_NULL_HANDLE;
   }
-  depthView_ = VK_NULL_HANDLE;
+  depthView_ = codesView_ = VK_NULL_HANDLE;
 }
 
 void TexelCache::beginFrame(VkCommandBuffer cmd) {
@@ -702,13 +708,12 @@ void TexelCache::recordKeys(VkCommandBuffer cmd) {
   const VkExtent2D extent = in_.extent;
   // Timestamps a step (texelcache prints the last ones read; beginSteps): profiling.
   vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, stepQueries_, stepBase_ + 0);
-  VkClearValue clears[2]{};
-  clears[1].depthStencil = {0.0f, 0};  // reversed Z
+  VkClearValue clears[3]{};  // (reversed Z: 0 is far; no keys, no words)
   VkRenderPassBeginInfo rb{VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO};
-  rb.renderPass = keyRenderPass_;
+  rb.renderPass = keyPass();
   rb.framebuffer = keyFramebuffer_;
   rb.renderArea = {{0, 0}, extent};
-  rb.clearValueCount = 2;
+  rb.clearValueCount = codesOn_ ? 3 : 2;
   rb.pClearValues = clears;
   vkCmdBeginRenderPass(cmd, &rb, VK_SUBPASS_CONTENTS_INLINE);
   if ((in_.skip & 512u) == 0) drawFaces(cmd, keyPipeline, keyCutPipeline, keyModelPipeline);  // terrain_skip 512: no keys

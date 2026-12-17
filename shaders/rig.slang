@@ -240,3 +240,16 @@ float4 fsMain(VertexOut in) : SV_Target {
                                   : rigLight(at, f4.xyz, f5.xyz);
   return float4(skyAerial(albedo.rgb * light / kPi, at), 1.0);
 }
+
+// BXSS's word beside the colour (bxss.slang): which face the pixel shows, and the alpha that says it's still it.
+struct CodeOut {
+  float4 colour : SV_Target0;
+  uint code : SV_Target1;
+};
+[shader("fragment")]
+CodeOut fsCode(VertexOut in) {
+  CodeOut o;
+  o.colour = float4(fsMain(in).rgb, 2.0);
+  o.code = 0x50000000u | in.face;
+  return o;
+}
