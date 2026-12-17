@@ -1071,6 +1071,7 @@ void TerrainPass::recordFrame(VkCommandBuffer cmd, VkExtent2D extent) {
                     static_cast<float>(8 * (frame_.pbrView <= 3 ? std::max(frame_.pbrView, 0) : 0)) +  // the mirror view: the texel cache's only
                     static_cast<float>(32 * (frame_.glassView >= 1 && frame_.glassView <= 4 ? frame_.glassView : 0));
     push.light[2] += static_cast<float>(256 * std::clamp(static_cast<int>(std::lround(pictureShare_)), 1, 15));  // terrain.slang terrainKeyLevel
+    if (pictureArt_) push.light[2] += 4096.0f;  // terrain.slang artFarAt
     push.light[3] = static_cast<float>(interior_.dark);
     push.debug[0] = static_cast<float>(skip_);
     push.misc[0] = static_cast<float>(smoke_.now());
@@ -1285,9 +1286,9 @@ void TerrainPass::recordDraw(VkCommandBuffer cmd, VkExtent2D extent) {
       vkCmdDraw(cmd, 36, smoke_.count(), 0, 0);
     }
     // 4. The hover border, and a clicked walk's destination's.
-    // (With BXSS's codes, the resolve draws these three at the picture's size: bxss.slang overlayAt.)
+    // (With BXSS's codes, the resolve draws these three at the picture's size: bxss.slang overlayAt; not bxss_lite's.)
     for (const auto* marker : {&frame_.marker, &frame_.goal}) {
-      if (!markerPipeline_ || !*marker || codesOn_) continue;
+      if (!markerPipeline_ || !*marker || overlaysAside_) continue;
       const TileMarker& m = **marker;
       MarkerPush mp{};
       std::memcpy(mp.rows, push.rows, sizeof mp.rows);
@@ -1305,7 +1306,7 @@ void TerrainPass::recordDraw(VkCommandBuffer cmd, VkExtent2D extent) {
       vkCmdDraw(cmd, 48, 1, 0, 0);
     }
     // ... and its path, a draw a piece, each cut at its bends' mitres (path.slang), so they don't overlap.
-    if (pathPipeline_ && frame_.pathLine.size() >= 2 && !codesOn_) {
+    if (pathPipeline_ && frame_.pathLine.size() >= 2 && !overlaysAside_) {
       vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pathPipeline_);
       const Vec3& c = frame_.pathColour;
       const std::vector<Vec3>& line = frame_.pathLine;
@@ -1349,7 +1350,7 @@ void TerrainPass::recordDraw(VkCommandBuffer cmd, VkExtent2D extent) {
     }
     // 6. The outline round what's in reach to use, over everything (a lit
     // torch's flames too), a draw a box: only its rim (shaders/outline.slang).
-    if (outlinePipeline_ && frame_.outline && !codesOn_) {
+    if (outlinePipeline_ && frame_.outline && !overlaysAside_) {
       const ObjectOutline& o = *frame_.outline;
       vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, outlinePipeline_);
       for (const auto& [lo, hi] : o.boxes) {

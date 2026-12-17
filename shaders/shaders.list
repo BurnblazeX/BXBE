@@ -9,6 +9,7 @@ output.frag  output.slang       fsMain  fragment
 bxss.vert    bxss.slang         vsTile  vertex
 bxss.frag    bxss.slang         fsMain  fragment
 bxss.tiles   bxss.slang         tilesMain compute
+bxss.lite    bxsslite.slang     fsMain  fragment
 terrain.opaquecode terrain.slang fsOpaqueCode fragment a
 terrain.cutcode terrain.slang   fsCutCode fragment a
 terrain.keycode terrain.slang   fsKeyCode fragment

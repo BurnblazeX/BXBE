@@ -55,6 +55,7 @@ class Renderer {
   // Its smoothing: the texels' edges in pixels (0, 0.5, 1), and the faces' ends; BXSS-T (the jitter, the history).
   void setBxssLook(double edges, bool smooth) { bxssEdges_ = edges, bxssSmooth_ = smooth; }
   void setBxssTemporal(bool on) { bxssTemporal_ = on; }
+  void setBxssLite(bool on);  // shaders/bxsslite.slang in its place: the blocks' faces alone
   double sceneScale() const { return bxss_ && bxssScale_ > 0 ? bxssScale_ : renderScale_; }
   // Parts of the terrain's shading left out, for profiling (terrain.slang's kSkip*).
   void setTerrainSkip(uint32_t mask) { terrain_.setSkip(mask); }
@@ -181,7 +182,7 @@ class Renderer {
   void resizeScene();
   bool prepareBxss(VkCommandBuffer cmd, uint32_t frame);  // its numbers, its set, its tiles sorted (offscreen)
   bool makeTiles();
-  bool wantsHistory() const { return wantsCodes() && bxssTemporal_; }  // (at the full size: BXAA-T, bxss.slang bxaaT)
+  bool wantsHistory() const { return wantsCodes() && bxssTemporal_ && !bxssLite_; }  // (at the full size: BXAA-T, bxss.slang bxaaT)
   bool makeHistory();  // BXSS-T's two images at the picture's size (a pixel's without it)
   void freeHistory();
   bool buildTerrain();
@@ -234,6 +235,7 @@ class Renderer {
   int bxssView_ = 0;
   double bxssEdges_ = 0;
   bool bxssSmooth_ = true, bxssTemporal_ = false;
+  bool bxssLite_ = false;
   bool bxssReady_ = false;            // prepareBxss ran this frame
   bool bxssHistory_ = false;          // BXSS-T is on (the pipeline's, the images')
   uint32_t bxssFrame_ = 0;            // frames drawn with it: the jitter's place, which image is this one's

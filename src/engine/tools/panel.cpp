@@ -38,6 +38,7 @@ SidePanel::SidePanel(Host& host, Editor& editor, const Cvar& phone) : host_(host
     cvarControl(cvars, "tier");
     cvarControl(cvars, "texel_quality", "quality (tier b)");
     cvarControl(cvars, "bxss", "BXSS");
+    cvarControl(cvars, "bxss_lite", "BXSS light (blocks alone)");
     cvarControl(cvars, "bxss_temporal", "BXSS-T (over the frames)");
     cvarControl(cvars, "bxss_edges", "BXSS texel edges");
     cvarControl(cvars, "bxss_smooth", "BXSS outlines smoothed");

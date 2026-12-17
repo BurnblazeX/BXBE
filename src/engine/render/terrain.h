@@ -115,6 +115,7 @@ class TerrainPass {
     texels_.setCodes(on);
   }
   bool codes() const { return codesOn_; }
+  void setOverlaysAside(bool on) { overlaysAside_ = on; }  // the borders, path and outline drawn by BXSS's resolve
   VkImageView codesView() const { return codesView_; }
   VkImageView depthView() const { return depthView_; }
   // The draws' set this frame and its layout: the resolve reads the faces and their art from it.
@@ -122,7 +123,7 @@ class TerrainPass {
   VkDescriptorSet drawSet() { return sets_.bound(sets_.draw); }
   const TerrainFrame& frame() const { return frame_; }
   // BXSS: the picture's pixels a drawn one, which the texel keys' far blocks go by.
-  void setPictureShare(double share) { pictureShare_ = share; }
+  void setPictureShare(double share, bool art) { pictureShare_ = share, pictureArt_ = art; }  // art: filtered far off for the picture's pixels too
   int spriteFeetRow() const { return spriteFeetRow_; }
   double drawTime() const { return framePush_.misc[0]; }  // the models' and the sway's
   std::array<double, 3> liftOrigin() const { return {framePush_.debug[1], framePush_.debug[2], framePush_.debug[3]}; }  // the lift mask's
@@ -242,6 +243,8 @@ class TerrainPass {
   ImageArray sheetDist_;  // the sheets' silhouette distances (SpriteSet::dist), binding 23
   WorldRigs rigs_;  // the posed characters: skins, faces, their light
   double pictureShare_ = 1;
+  bool pictureArt_ = false;
+  bool overlaysAside_ = false;
   int spriteFeetRow_ = 32;
   float spriteHalfWidth_ = 16;  // pixels
   VkDescriptorSetLayout drawSetLayout_ = VK_NULL_HANDLE, walkSetLayout_ = VK_NULL_HANDLE;

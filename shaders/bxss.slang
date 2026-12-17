@@ -1187,10 +1187,20 @@ float4 overlayAt(float2 uv, float t) {
 
 static const float kBxaaMost = 12.0;  // frames kept at most: a frame's share never under 1 / 13
 
-uint4 keepWord(float3 c, uint frames, uint code, float t) {
-  return uint4(f32tof16(c.r) | (f32tof16(c.g) << 16), f32tof16(c.b) | (min(frames, 255u) << 16), code, asuint(t));
+// Half floats by hand (f32tof16 asks for the Float16 and Int16 capabilities, which the phones may lack): not below 0,
+// the smallest flushed to 0.
+uint toHalf(float f) {
+  const uint x = asuint(max(f, 0.0));
+  const int e = int((x >> 23) & 0xFFu) - 112;
+  if (e <= 0) return 0u;
+  if (e >= 31) return 0x7BFFu;
+  return min((uint(e) << 10) + (((x & 0x7FFFFFu) + 0x1000u) >> 13), 0x7BFFu);
 }
-float3 keptColour(uint4 h) { return float3(f16tof32(h.x & 0xFFFFu), f16tof32(h.x >> 16), f16tof32(h.y & 0xFFFFu)); }
+float fromHalf(uint h) { return (h & 0x7C00u) == 0u ? 0.0 : asfloat((((h >> 10) & 31u) + 112u) << 23 | (h & 0x3FFu) << 13); }
+uint4 keepWord(float3 c, uint frames, uint code, float t) {
+  return uint4(toHalf(c.r) | (toHalf(c.g) << 16), toHalf(c.b) | (min(frames, 255u) << 16), code, asuint(t));
+}
+float3 keptColour(uint4 h) { return float3(fromHalf(h.x & 0xFFFFu), fromHalf(h.x >> 16), fromHalf(h.y & 0xFFFFu)); }
 
 Sample bxaaT(float2 uv) {
   Sample s;

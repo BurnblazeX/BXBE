@@ -277,6 +277,13 @@ void artFarAt(float2 ab) {
   gAbDx = ddx(ab);
   gAbDy = ddy(ab);
   gArtFar = true;
+  // For bxsslite.slang (light.z's bit 12) filtered by the picture's pixels, not this draw's: it takes a texel's light as
+  // its colour over its own art.
+  if ((uint(params.light.z) & 4096u) != 0u) {
+    const float k = 1.0 / sqrt(float(max((uint(params.light.z) >> 8) & 15u, 1u)));
+    gAbDx *= k;
+    gAbDy *= k;
+  }
 }
 
 // Glass (Tier B, uncached): its lights are the same at every pixel of a

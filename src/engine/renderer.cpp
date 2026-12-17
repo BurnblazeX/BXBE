@@ -224,7 +224,7 @@ struct Renderer::Passes {
   VkDescriptorSetLayout bxssSetLayout = VK_NULL_HANDLE;
   VkPipelineLayout bxssLayout = VK_NULL_HANDLE;
   VkPipeline bxss[4] = {};  // the plain tiles', the rest's, the flat ones', the solid ones'
-  VkPipeline bxssTiles = VK_NULL_HANDLE;
+  VkPipeline bxssTiles = VK_NULL_HANDLE, bxssLite = VK_NULL_HANDLE;
   VkBuffer tiles = VK_NULL_HANDLE;
   VmaAllocation tilesMemory = VK_NULL_HANDLE;
   std::array<VkDescriptorSet, RenderTarget::kFramesInFlight> bxssSets{};
@@ -440,6 +440,11 @@ Renderer::Renderer(ModuleRegistry& modules, RecordFn uiPass)
       const VkDescriptorSet sets[2] = {terrain_.drawSet(), p_->bxssSets[ctx.frame]};
       vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, p_->bxssLayout, 0, 2, sets, 0, nullptr);
       vkCmdPushConstants(cmd, p_->bxssLayout, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof push, &push);
+      if (bxssLite_) {
+        vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, p_->bxssLite);
+        vkCmdDraw(cmd, 3, 1, 0, 0);
+        return;
+      }
       for (uint32_t i = 0; i < 4; ++i) {
         vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, p_->bxss[i]);
         vkCmdDrawIndirect(cmd, p_->tiles, 16 * i, 1, 16);
@@ -684,6 +689,19 @@ bool Renderer::buildOutput() {
   p_->output = output;
   // BXSS's, only where it's used: a phone compiles no more than it needs.
   if (!terrain_.codes()) return true;
+  if (bxssLite_) {
+    stages[1].module = shaders_.module("bxss.lite");
+    stages[0].pSpecializationInfo = stages[1].pSpecializationInfo = scaleSpecialization();
+    gp.layout = p_->bxssLayout;
+    VkPipeline lite = VK_NULL_HANDLE;
+    if (vkCreateGraphicsPipelines(dev, cache_.handle(), 1, &gp, nullptr, &lite) != VK_SUCCESS) {
+      log::error("BXSS's light pipeline didn't build");
+      return p_->bxssLite != VK_NULL_HANDLE;
+    }
+    if (p_->bxssLite) vkDestroyPipeline(dev, p_->bxssLite, nullptr);
+    p_->bxssLite = lite;
+    return true;
+  }
   stages[0].module = shaders_.module("bxss.vert");
   stages[1].module = shaders_.module("bxss.frag");
   gp.layout = p_->bxssLayout;
@@ -791,7 +809,7 @@ void Renderer::destroy() {
   cache_.save();
   if (p_->pattern) vkDestroyPipeline(dev, p_->pattern, nullptr);
   if (p_->output) vkDestroyPipeline(dev, p_->output, nullptr);
-  for (VkPipeline b : {p_->bxss[0], p_->bxss[1], p_->bxss[2], p_->bxss[3], p_->bxssTiles}) {
+  for (VkPipeline b : {p_->bxss[0], p_->bxss[1], p_->bxss[2], p_->bxss[3], p_->bxssTiles, p_->bxssLite}) {
     if (b) vkDestroyPipeline(dev, b, nullptr);
   }
   freeHistory();
@@ -833,6 +851,12 @@ void Renderer::setBxss(bool on, double scale) {
   bxss_ = on;
   bxssScale_ = scale > 0 ? std::clamp(scale, 0.25, 1.0) : 0;
   resizeScene();
+}
+
+void Renderer::setBxssLite(bool on) {
+  if (bxssLite_ == on) return;
+  bxssLite_ = on;
+  shaders_.touch();  // its own pipeline
 }
 
 // The faces' words, which the resolve finds each pixel's face by (the resolve may store BXSS-T's picture).
@@ -894,7 +918,8 @@ bool Renderer::makeHistory() {
 
 // The resolve for this frame: its numbers and set written (this slot's fence has passed), its tiles sorted.
 bool Renderer::prepareBxss(VkCommandBuffer cmd, uint32_t frame) {
-  if (!terrain_.codes() || !p_->bxss[0] || !p_->bxss[1] || !p_->bxss[2] || !p_->bxss[3] || !p_->bxssTiles || !p_->tiles || !terrain_.codesView() || !modules_.active("terrain") || !p_->history[1].view) return false;
+  const bool built = bxssLite_ ? p_->bxssLite != VK_NULL_HANDLE : p_->bxss[0] && p_->bxss[1] && p_->bxss[2] && p_->bxss[3] && p_->bxssTiles;
+  if (!terrain_.codes() || !built || !p_->tiles || !terrain_.codesView() || !modules_.active("terrain") || !p_->history[1].view) return false;
   const TerrainFrame& f = terrain_.frame();
   BxssFrame u{};
   double a = 0, b = 0;
@@ -1026,6 +1051,7 @@ bool Renderer::prepareBxss(VkCommandBuffer cmd, uint32_t frame) {
     else writes[i].pImageInfo = &images[i];
   }
   vkUpdateDescriptorSets(gpu_->device, kBxssCount, writes, 0, nullptr);
+  if (bxssLite_) return true;  // no tiles
   VkMemoryBarrier mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
   mb.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;  // last frame's draws read them
   vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT | VK_PIPELINE_STAGE_VERTEX_SHADER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
@@ -1128,7 +1154,8 @@ void Renderer::update(bool watchShaders) {
     buildOutput();
   }
   terrain_.rigs().setKeepLast(bxssHistory_);
-  terrain_.setPictureShare(wantsCodes() ? 1 / (sceneScale() * sceneScale()) : 1);
+  terrain_.setOverlaysAside(wantsCodes() && !bxssLite_);
+  terrain_.setPictureShare(wantsCodes() ? 1 / (sceneScale() * sceneScale()) : 1, wantsCodes() && bxssLite_);
   terrain_.setTexelCache(modules_.active("texelcache"));
   terrain_.setNoBoxLight(modules_.active("fieldsun"));
   terrain_.setFlood(modules_.active("flood"));

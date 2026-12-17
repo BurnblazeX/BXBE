@@ -195,6 +195,11 @@ void addRenderCvars(CvarRegistry& cvars, Renderer& renderer, bool windowed) {
   bxssEdges.onChange(bxssLook);
   bxssSmooth.onChange(bxssLook);
   bxssLook(bxssEdges);
+  Cvar& bxssLite = cvars.addBool("bxss_lite", false,
+                                 "BXSS: only the blocks' faces rebuilt, everything else as the small draw has it; no smoothing, no "
+                                 "BXSS-T (a phone's, where the whole of it costs too much)");
+  bxssLite.onChange([&](Cvar& c) { renderer.setBxssLite(c.getBool()); });
+  renderer.setBxssLite(bxssLite.getBool());
   Cvar& bxssTemporal = cvars.addBool("bxss_temporal", false,
                                      "BXSS-T: the small draw's pixels at another place each frame, and a texel none of them saw "
                                      "this frame shown as it was last seen, found by its identity (nothing is smeared)");
