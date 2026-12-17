@@ -80,6 +80,29 @@ uint mirrorTexelAt(MirrorRect m, float3 h) {
   return m.base + iv * m.nu + iu;
 }
 
+// What m sends along -D from round h (on its plane): its texels' cache words at word (0 the sun, 2 + 2j light
+// j's) times their lobes toward -D, over the patch the light's disc covers there (foot metres across: the
+// sun's or the flame's width seen from the receiver, at the mirror), so a receiver takes the mean of what
+// the texels there send, as the light's disc does: one texel each drew the mirror's bumps and art as grain
+// (WebBXB's single read), and at least a texel across, so up close it's still not each texel's own.
+// Off the rectangle, nothing.
+static const uint kMirrorTaps = 12u;
+float3 mirrorSent(MirrorRect m, float3 h, float3 D, float foot, uint word) {
+  float3 sum = float3(0.0, 0.0, 0.0);
+  foot = max(foot, kTexelMetres);
+  for (uint i = 0u; i < kMirrorTaps; ++i) {
+    const float rho = sqrt((float(i) + 0.5) / float(kMirrorTaps)) * foot;
+    const float phi = float(i) * 2.39996323;
+    float3 p = h;
+    p[m.ua] += rho * cos(phi);
+    p[m.va] += rho * sin(phi);
+    if (p[m.ua] < m.uv.x || p[m.ua] > m.uv.z || p[m.va] < m.uv.y || p[m.va] > m.uv.w) continue;
+    const uint at = mirrorTexelAt(m, p) * kMirrorWords + word;
+    sum += rgbValue(mirrorCache[at]) * mirrorLobe(mirrorCache[at + 1u], -D);
+  }
+  return sum / float(kMirrorTaps);
+}
+
 // Where a texel sends a light (reflect(-l, its bumped normal)) and the lobe's width (alpha, at least the light's size).
 uint mirrorLobeBits(float3 r, float width) {
   const int3 q = int3(round(clamp(r, -1.0, 1.0) * 127.0));
@@ -156,8 +179,7 @@ float3 mirrorLightAt(float3 c, float3 n, float3 nS, bool cardsOn, float3 L, floa
       const float facing = dot(nS, D);
       float t;
       if (facing > 0.0 && dot(n, D) > 0.0 && mirrorCross(m, c, D, t) && t < kMirrorReach) {
-        const uint at = mirrorTexelAt(m, c + D * t) * kMirrorWords;
-        float3 w = rgbValue(mirrorCache[at]) * mirrorLobe(mirrorCache[at + 1u], -D);
+        float3 w = mirrorSent(m, c + D * t, D, R * t, 0u);
         w += mirrorBackGlare(m, c + D * t, D, w);
         if (any(w > 1e-4)) {
           float3 vis = float3(1.0, 1.0, 1.0);
@@ -185,11 +207,10 @@ float3 mirrorLightAt(float3 c, float3 n, float3 nS, bool cardsOn, float3 L, floa
       const float facing = dot(nS, D);
       float t;
       if (facing <= 0.0 || dot(n, D) <= 0.0 || !mirrorCross(m, c, D, t) || t >= dist) continue;
-      const uint at = mirrorTexelAt(m, c + D * t) * kMirrorWords + 2u + 2u * j;
-      float3 w = rgbValue(mirrorCache[at]) * mirrorLobe(mirrorCache[at + 1u], -D);
+      const float slope = a.w / dist;
+      float3 w = mirrorSent(m, c + D * t, D, slope * t, 2u + 2u * j);
       w += mirrorBackGlare(m, c + D * t, D, w);
       if (!any(w > 1e-4)) continue;
-      const float slope = a.w / dist;
       float3 vis = float3(1.0, 1.0, 1.0);
       const float len = t / voxel - 2.0;
       if (len > 0.0) {

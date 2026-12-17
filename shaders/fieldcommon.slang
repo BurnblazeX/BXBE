@@ -617,8 +617,10 @@ bool fieldRtBlocked(float3 o, float3 d, float maxT, out float t) {
 
 // A cone (coneR its radius a voxel along) on the RT cores, which trace rays,
 // not cones: the centre ray (fieldRtQuery: false, the march as Tier B's),
-// then kRtConeRays across the cone's disc (a Vogel spiral turned by a hash of
-// o), solids only, as the cone sees only solids. vis as the cone's: 0 where
+// then kRtConeRays across the cone's disc (a Vogel spiral, the same at every
+// point: turned by a hash of o, neighbours' counts differed by a ray or two at
+// random and a penumbra drew as stipple; the same rays everywhere move as the
+// point does, so it grades in steps of a ray), solids only, as the cone sees only solids. vis as the cone's: 0 where
 // the centre is just clear (an edge halves the disc), 1 once the whole disc
 // is: 2 f - 1 of the disc's open share f, so the penumbra lies outside the
 // hard shadow, as the march's min (d - 1/2) / (R t) puts it (the disc's own
@@ -632,7 +634,7 @@ void fieldRtCone(float3 o, float3 d, float maxT, float coneR, bool glassStops, b
   if (h.hit) return;
   const float3 u = normalize(cross(d, abs(d.y) < 0.99 ? float3(0.0, 1.0, 0.0) : float3(1.0, 0.0, 0.0)));
   const float3 w = cross(d, u);
-  const float turn = frac(sin(dot(floor(o * 4.0), float3(12.9898, 78.233, 37.719))) * 43758.5453) * 6.2831853;
+  const float turn = 0.0;
   uint blocked = 0u;
   float tSum = 0.0;
   for (uint i = 0u; i < kRtConeRays; ++i) {

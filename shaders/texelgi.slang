@@ -99,10 +99,11 @@ uint rigHitLight(float3 p, uint box, uint face, out float3 L, out float3 albedo,
 #include "windcommon.slang"  // the leaf quads (sun set binding 13)
 
 #ifdef TIER_A
-// On the RT cores: twice the rays an update and a quarter of the updates kept (taken oftener too:
-// renderer.cpp kGiHzHardware), so a carried torch's bounce follows it, not trails it. Its means
-// never keep enough updates for the 4-ray ones (kGiLightAfter).
-static const uint kGiRays = 32;       // an 8 x 4 grid (updateMain)
+// On the RT cores: four times the rays an update and a quarter of the updates kept (taken oftener
+// too: renderer.cpp kGiHzHardware), so a carried torch's bounce follows it, not trails it, and the
+// bounce wanders less (32 rays: a third more in a second's drift, blotches on open floors). Its
+// means never keep enough updates for the 4-ray ones (kGiLightAfter).
+static const uint kGiRays = 64;       // a 16 x 4 grid (updateMain)
 static const uint kGiHistory = 8;     // updates the means are kept over
 #else
 static const uint kGiRays = 16;       // a 4 x 4 grid (updateMain)
@@ -1377,7 +1378,7 @@ float3 lobeWayValue(uint w) {
 }
 
 #ifdef TIER_A
-static const uint kLobeRays = 4u;  // a lobe's rays a frame
+static const uint kLobeRays = 4u;  // a lobe's rays a frame (8: a third less shimmer standing, the worst view 15% slower)
 #else
 static const uint kLobeRays = 1u;
 #endif
