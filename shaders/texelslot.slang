@@ -30,7 +30,7 @@
 // not in the block, at texelBlockAt: what texelread.slang makes a key's block's light a texel's own again
 // with (texelsun.slang blendMain writes them, 0 its mark: texelcache.slang texelFresh):
 //   0 the frame it was put together (9 bits), 512 that it was, from 10 how soft its shadow is (4 bits), from
-//     14 the way its ambient comes from (octByte), bit 31 that the rest are there
+//     14 the way its ambient comes from (octByte), bit 30 a debug view's colour (drawn as it is), 31 that the rest are there
 //   1 the sun's visibility at its corners, a byte each (-a -b, +a -b, -a +b, +a +b)
 //   2 the lights at its corners and its middle over their most (6 bits each), 3 that most (R11G11B10)
 //   4 the way the lights come from (octByte; texellamp.slang)

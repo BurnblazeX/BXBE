@@ -102,3 +102,10 @@ texel.glass texelgi.slang  glassMain compute a
 texel.mirror texelgi.slang  mirrorCacheMain compute a
 texel.mirrorsplat texelgi.slang  mirrorSplatMain compute a
 exposure.meter exposure.slang meterMain compute
+particles.args particles.slang argsMain compute
+particles.emit particles.slang emitMain compute
+particles.sim particles.slang simMain compute a
+particles.vert particledraw.slang vsMain vertex
+particles.frag particledraw.slang fsMain fragment a
+particles.matview.vert particledraw.slang vsMatView vertex
+particles.matview.frag particledraw.slang fsMatView fragment

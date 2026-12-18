@@ -635,15 +635,22 @@ void blendMain(uint3 id: SV_DispatchThreadID) {
   const uint pbrView = (params.flags >> 6) & 3u;
   const bool mirrorView = (params.flags & 256u) != 0u;
   const bool sunGlassView = ((params.flags >> 11) & 7u) == 5u;
-  if ((params.flags & 28u) != 0u || (params.giFlags & 6u) != 0u || pbrView == 1u || pbrView == 2u || mirrorView || sunGlassView) {
+  if ((params.flags & 28u) != 0u || (params.giFlags & 6u) != 0u || pbrView == 1u || pbrView == 2u || mirrorView || sunGlassView || traceView() != 0u) {
     // sky_view: V, the AO or the lit ground, grey; gi_view: the bounce on grey (albedo 0.5), the entries' light;
     // pbr_view: the bumped normal, the specular (F0's luminance, alpha, metal), the mirror light on grey
-    // (texellamp.slang lampMain left it in the highlights' word).
+    // (texellamp.slang lampMain left it in the highlights' word); trace_view: the texels, or what their rays hit.
     float3 g = float3(1.0, 1.0, 1.0) * (((params.flags & 4u) != 0u ? V : (params.flags & 8u) != 0u ? ao : groundLit) * 0.3);  // tone mapped mid grey at 1
     if (pbrView == 1u) g = (pb.n * 0.5 + 0.5) * 0.3;
     if (pbrView == 2u) g = float3(dot(pb.f0, float3(0.2126, 0.7152, 0.0722)), pbrAlpha(pb), pb.metal ? 1.0 : 0.0) * 0.3;
     if (mirrorView) g = rgbValue(table[texelRemap(params.lampAt + slot * 2u + 1u, TEXEL_SLOTS)]);
     if (sunGlassView) g = sunTint * (sunVis * 0.3);  // glass_view sun: the sun's visibility times the glass's tint and caustics
+    if (traceView() == 1u) g = traceTexelColour(table[texelRemap(slot * 4u, TEXEL_SLOTS)]);
+    if (traceHitView()) {  // texelgi.slang reflectMain leaves what its ray hit where a mirror's light goes
+      const uint ra = (params.mask + 1u) * 32u + slot * 4u;
+      const bool fired = pb.on && (params.flags & 131072u) != 0u && pbrRayShareFor(pb, (params.flags & 16384u) != 0u) > 0.0 &&
+                         ((table[texelRemap(ra + 3u, TEXEL_SLOTS)] >> 16) & 63u) != 0u;
+      g = fired ? lobeKeptValue(table[texelRemap(ra + 2u, TEXEL_SLOTS)]) : kTraceViewNone * (1.0 + 0.5 * n.y + 0.25 * n.x);
+    }
     if ((params.giFlags & 2u) != 0u) g = bounce * (params.giStrength * 0.5 / kGiPi);
     if ((params.giFlags & 4u) != 0u) {
       const float3 cb = c - n * (giCellMetres() * 0.25);
@@ -655,6 +662,7 @@ void blendMain(uint3 id: SV_DispatchThreadID) {
     table[texelRemap(d + 1u, TEXEL_SLOTS)] = halfBits(g.b);
     table[texelRemap(d + 3u, TEXEL_SLOTS)] = 0u;
     table[texelRemap(lightAt, TEXEL_SLOTS)] = rgbBits(g);
+    if (block) table[texelBlockAt(slot, TEXEL_SLOTS)] = (table[texelBlockAt(slot, TEXEL_SLOTS)] & 1023u) | 0x40000000u;  // as it is, not times the art (texelread.slang)
     return;  // (the sun's share stays: its visibility is 0)
   }
   const float3 part = rgbValue(table[texelRemap(at, TEXEL_SLOTS)]);

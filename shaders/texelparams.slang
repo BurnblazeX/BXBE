@@ -21,7 +21,8 @@ struct Params {
                  // bits 11-13 glass_view (1 path, 2 thickness, 3 through, 4 reflect: glassMain; 5 sun: blendMain);
                  // 16384 reflect_rough (texelgi.slang reflectMain / reflectResolveMain: the lobe's rays);
                  // 32768 the cards shadow the lights; 65536 the lights' words are kept up (texellamp.slang runs); 131072 the reflections' are;
-                 // 262144 a texel is blended once a job, not every frame (texelcache.slang texelFresh)
+                 // 262144 a texel is blended once a job, not every frame (texelcache.slang texelFresh);
+                 // bits 19-21 trace_view (traceView: 1 the texels, 2 the reflection rays' hits' colour, 3 their distance, 4 their faces)
   uint tintAt;   // where the slots' glass tints start (16 x slots)
   uint fieldEpoch;  // the epoch the field was last built in (the glass's tint: its disc rays again)
   uint boxCount;   // the edits this frame (render/texel_cache.cpp kSunEditBoxes at most)
@@ -44,6 +45,16 @@ struct Params {
 [[vk::binding(1, 0)]] RWStructuredBuffer<uint> list;
 [[vk::binding(2, 0)]] StructuredBuffer<uint> fieldTiles;
 [[vk::binding(3, 0)]] StructuredBuffer<uint> fieldBricks;
+
+// trace_view (WebBXB's texel lock and reflection hits): tone mapped mid grey at 0.3, as the other views.
+uint traceView() { return (params.flags >> 19) & 7u; }
+bool traceHitView() { return traceView() >= 2u; }
+static const float3 kTraceViewNone = float3(0.02, 0.02, 0.02);  // no ray goes from here: too rough
+// A texel's own colour, from its key's hash.
+float3 traceTexelColour(uint key) {
+  const uint h = key * 0x9E3779B1u;
+  return (float3(float((h >> 8) & 255u), float((h >> 16) & 255u), float(h >> 24)) / 255.0 * 0.7 + 0.3) * 0.3;
+}
 
 // After the glass's list (params.giPad): reflect_rough's camera of each of the last kLobeRing
 // frames (texelgi.slang reflectResolveMain), 4 words each; then the reflections' work list

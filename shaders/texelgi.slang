@@ -1249,6 +1249,13 @@ static bool gSeenMoves = false, gSeenGlass = false;
 static float3 gGlassAt = float3(0.0, 0.0, 0.0);
 static int3 gGlassVoxel = int3(0, 0, 0);
 static int gGlassAxis = 0;
+// trace_view: what a ray shows in place of its light, from the first thing it met: the texel's own
+// colour, unlit; how far off it is (white at 16 m); the way its face looks (metres < 0: the sky).
+float3 traceHitColour(float3 albedo, float metres, float3 n) {
+  const uint view = traceView();
+  if (metres < 0.0) return (view == 2u ? float3(0.3, 0.5, 1.0) : view == 3u ? float3(1.0, 0.0, 0.0) : float3(0.0, 0.0, 0.0)) * 0.3;
+  return (view == 2u ? albedo : view == 3u ? float3(1.0, 1.0, 1.0) * saturate(metres / 16.0) : n * 0.5 + 0.5) * 0.3;
+}
 bool traceSeen(float3 o0, float3 r0, out float3 L, bool inGlass = false) {
   const int3 tiles = fieldTileCount();
   const float3 D = float3(tiles * kFieldVoxels);
@@ -1283,6 +1290,10 @@ bool traceSeen(float3 o0, float3 r0, out float3 L, bool inGlass = false) {
         gSeenMoves = true;
         float3 Lr, ar, nr;
         const uint known = rigHitLight(at, rb, rf, Lr, ar, nr);
+        if (traceHitView()) {
+          L = traceHitColour(known == 0u ? ra : ar, tr, known == 0u ? -r : nr);
+          break;
+        }
         if (known == 1u) Lr = ar / kGiPi * reflectHitLight(at, nr, nr, 1.0);
         else if (known == 0u) Lr = ra * reflectFloor(-r);
         L += thr * Lr;
@@ -1297,6 +1308,10 @@ bool traceSeen(float3 o0, float3 r0, out float3 L, bool inGlass = false) {
       return true;
     }
     if (!h.hit) {
+      if (traceHitView()) {
+        L = traceHitColour(L, -1.0, r);
+        break;
+      }
       L += thr * skyRadiance(r, false) * fieldThroughOf(h);  // out of the field
       if (b == 0u) gSeenFar = kLobeFarSky;
       break;
@@ -1331,6 +1346,10 @@ bool traceSeen(float3 o0, float3 r0, out float3 L, bool inGlass = false) {
       }
     }
     const HitSurface s = hitSurface(hc, hn, h.voxel);
+    if (traceHitView()) {
+      L = traceHitColour(s.known ? s.albedo : fieldAlbedo(h.voxel, f), h.t * asfloat(fieldTiles[3]), hn);
+      break;
+    }
     if (!s.known) {
       float3 Lh;
       if (!giHitLight(ph, hn, f, giOn, Lh)) Lh = fieldAlbedo(h.voxel, f) * reflectFloor(hn);
@@ -1434,7 +1453,7 @@ void reflectMain(uint3 id: SV_DispatchThreadID) {
   const uint slot = list[e];
   const uint sa = (params.mask + 1u) * 28u + slot * 4u;
   const uint sw = table[texelRemap(sa + 1u, TEXEL_SLOTS)];
-  const bool lobe = (params.flags & 16384u) != 0u;
+  const bool lobe = (params.flags & 16384u) != 0u && !traceHitView();  // trace_view: the mirror's ray, one a texel
   const float3 c = float3(asfloat(list[e + 1u]), asfloat(list[e + 2u]), asfloat(list[e + 3u]));
   const uint w = list[e + 4u];
   const float3 n = normalize(float3(snormOf(w), snormOf(w >> 8), snormOf(w >> 16)));
@@ -1848,7 +1867,7 @@ void glassMain(uint3 id: SV_DispatchThreadID, uint3 lid: SV_GroupThreadID) {
       const float3 r = pbrReflect(p, n);
       // texel_quality medium and low: where F is small (a pane seen straight on: 4%) its
       // reflection is the ambient at R, not a march.
-      const float share = kTexelQuality > 1 && max(p.F.r, max(p.F.g, p.F.b)) < kGlassReflectTraceF ? 0.0 : pbrRayShare(p);
+      const float share = kTexelQuality > 1 && !traceHitView() && max(p.F.r, max(p.F.g, p.F.b)) < kGlassReflectTraceF ? 0.0 : pbrRayShare(p);
       float3 refl = float3(0.0, 0.0, 0.0);
       if (share > 0.0) {
         float3 L;
@@ -1856,6 +1875,8 @@ void glassMain(uint3 id: SV_DispatchThreadID, uint3 lid: SV_GroupThreadID) {
       }
       if (share < 1.0) refl += skyIrradiance(r) * ((1.0 - share) * lerp(skyFloor, 1.0, fieldSkySeen(c, n, 4u, kGiReach)) / kGiPi);
       value = p.F * refl;
+      if (traceHitView()) value = share > 0.0 ? refl / share : kTraceViewNone;
+      if (traceView() == 1u) value = traceTexelColour(table[texelRemap(slot * 4u, TEXEL_SLOTS)]);
     }
     if (throughLane) {
       // Through it: in at the index its F0 gives (1.5 at 0.04).

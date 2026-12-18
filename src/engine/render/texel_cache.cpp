@@ -947,13 +947,14 @@ void TexelCache::recordShade(VkCommandBuffer cmd) {
              (pbr && p_.frame->pbrView == 4 ? 256u : 0u) |  // pbr_view mirror (mirrorcommon.slang kMirrorViewFlag)
              (glassLayers_ > 1 ? 512u : 0u) | (glassDispersion_ ? 1024u : 0u) |  // texelgi.slang glassMain
              (static_cast<uint32_t>(std::clamp(p_.frame->glassView, 0, 5)) << 11) |  // glass_view
+             (static_cast<uint32_t>(std::clamp(p_.frame->traceView, 0, 4)) << 19) |  // trace_view
              (reflectLobe_ && texelReflectResolvePipeline_ ? 16384u : 0u);         // reflect_rough
   if (in_.lighting) skyChanges_ = in_.fieldChanges;
   cf_.pbr = pbr;
   cf_.gi = gi;
   cf_.mirrors = pbr && p_.mirrors->texels() > 0 && texelMirrorPipeline_;
   cf_.reflect = pbr && texelReflectPipeline_ && (in_.skip & 16384u) == 0;
-  cf_.lobe = (sp.flags & 16384u) != 0u;
+  cf_.lobe = (sp.flags & 16384u) != 0u && p_.frame->traceView < 2;  // trace_view's hits: a ray a texel, as it is
   cf_.lamps = (!p_.lights->list().empty() || cf_.mirrors || (sp.flags & 256u) != 0u) && texelLampPipeline_;
   if ((in_.skip & (1u | 16u)) == 0) sp.flags |= 32768u;  // the cards shadow the lights (terrain.slang kSkipSpriteShadow, kSkipLampCards)
   if (cf_.lamps) sp.flags |= 65536u;

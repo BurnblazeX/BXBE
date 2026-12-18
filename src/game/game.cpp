@@ -48,7 +48,7 @@ Game::Game(Host& host)
       player_(world_, art_, ticks_, host.console, pick_),
       sheets_(host.assetsDir, host.console),
       body_(world_, host.cvars),
-      effects_(host.assetsDir, host.console),
+      effects_(host.assetsDir, world_, host.renderer, host.cvars, host.console),
       models_(host.assetsDir, world_, torches_.lights, host.renderer, host.console, pick_),
       interactions_(world_, models_, host.cvars, host.console, pick_),
       npcs_(host.assetsDir, world_, sheets_, body_, interactions_, ticks_, host.cvars, host.console),
@@ -513,6 +513,7 @@ void Game::update(double frameSeconds) {
   if (player_.present) {
     body_.setHolding(torches_.holding && art_.torch());
     body_.update(player_.character, lastDt_, art_.rig());
+    effects_.update(player_.character, art_.rig() ? &body_.gait() : nullptr, lastDt_);
   }
   npcs_.end(ticks_.alpha(), lastDt_, art_);
   // Following, the pivot eases after the player as WebBXB's does; free cam, WASD flies it.
@@ -696,6 +697,7 @@ void Game::scene(double frameSeconds) {
   view.outline = interactions_.outline(dt);
   if (view.outline) view.outline->eye = rig_.eye();
   renderer.setLights(&torches_.lights);
+  effects_.scene();
   renderer.setScene(&world_, view);
 }
 

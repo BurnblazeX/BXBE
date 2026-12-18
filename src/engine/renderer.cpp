@@ -319,6 +319,8 @@ Renderer::Renderer(ModuleRegistry& modules, RecordFn uiPass)
   world("room", [this](VkCommandBuffer cmd, const PassContext&) { terrain_.recordRoomPass(cmd); });
   world("cards", [this](VkCommandBuffer cmd, const PassContext&) { terrain_.recordCards(cmd); });
   world("frame", [this](VkCommandBuffer cmd, const PassContext& ctx) { terrain_.recordFrame(cmd, ctx.extent); });
+  // The particles: emit, move, light, size their draw (its own barriers; the terrain pass draws them).
+  world("particles", [this](VkCommandBuffer cmd, const PassContext&) { terrain_.recordParticles(cmd); });
   world("rig light", [this](VkCommandBuffer cmd, const PassContext&) { terrain_.recordRigLightPass(cmd); },
         [this] { return terrain_.drawing() && !raysAside(); }, {{rigLight, sync::computeWrite}});
   const auto cached = [this] { return terrain_.texels().runs(); };
@@ -1177,7 +1179,8 @@ void Renderer::setScene(const World* world, const TerrainFrame& frame) {
   f.giCascades = giCascades_;
   f.pbr = modules_.active("pbr");
   f.pbrView = pbrView_;
-  f.glassView = glassDebugView_;
+  f.traceView = traceView_;
+  f.glassView = traceView_ ? 4 : glassDebugView_;  // trace_view: glass shows what its reflection's ray hit
   terrain_.setFrame(f);
   field_.setWorld(world);
   field_.setFrame(f.viewProjection, f.focus);

@@ -266,6 +266,17 @@ void addRenderCvars(CvarRegistry& cvars, Renderer& renderer, bool windowed) {
     static const std::vector<std::string> names{"off", "path", "thickness", "through", "reflect", "sun"};
     renderer.setGlassDebugView(static_cast<int>(std::find(names.begin(), names.end(), c.getString()) - names.begin()));
   });
+  Cvar& traceView = cvars.addEnum("trace_view", "off", {"off", "texels", "hits", "distance", "normals"},
+                                  "Tier B's traced texels (WebBXB's texel lock and reflection hits): texels (a colour "
+                                  "each: what the light is worked out for), or on each texel smooth enough to send a "
+                                  "reflection ray, and on glass, what that ray hit: hits (the hit texel's own colour, "
+                                  "unlit; flat blue the sky), distance (white at 16 m, red the sky), normals (the hit "
+                                  "face's way); near black: no ray from there",
+                                  CvarSession);
+  traceView.onChange([&](Cvar& c) {
+    static const std::vector<std::string> names{"off", "texels", "hits", "distance", "normals"};
+    renderer.setTraceView(static_cast<int>(std::find(names.begin(), names.end(), c.getString()) - names.begin()));
+  });
   pbrViewChanged(pbrView);
   fieldView.onChange([&](Cvar& c) {
     const std::string& v = c.getString();

@@ -98,6 +98,7 @@ struct TerrainFrame {
   // green, metal blue; 3 what the specular adds alone; 4 the mirror light alone, the texel cache's).
   bool pbr = false;
   int pbrView = 0;
+  int traceView = 0;  // trace_view: 1 the cached texels, 2-4 what the reflection rays hit: colour, distance, face (texelgi.slang)
   int glassView = 0;  // glass_view: 1 path, 2 thickness, 3 through, 4 reflect (texelgi.slang glassMain), 5 sun (blendMain)
   double dt = 0;          // the frame's seconds (headless: a tick)
   bool boxLight = true;   // off: the sun unshadowed, the sky open

@@ -77,6 +77,7 @@ add_library(bxbe_engine STATIC
   src/engine/renderdoc.cpp
   src/engine/stb.cpp
   src/engine/world/materials.cpp
+  src/engine/world/particles.cpp
   src/engine/world/block.cpp
   src/engine/world/scale.cpp
   src/engine/world/chunks.cpp
@@ -110,6 +111,7 @@ add_library(bxbe_engine STATIC
   src/engine/render/world_leaves.cpp
   src/engine/render/world_models.cpp
   src/engine/render/world_smoke.cpp
+  src/engine/render/world_particles.cpp
   src/engine/render/world_rigs.cpp
   src/engine/render/mirror_light.cpp
   src/engine/render/rigs.cpp
@@ -315,7 +317,7 @@ add_executable(bxbe_tests tests/main.cpp tests/tier_tests.cpp tests/store_tests.
                           tests/interior_tests.cpp tests/edit_tests.cpp tests/icon_tests.cpp
                           tests/tree_tests.cpp tests/field_tests.cpp tests/sky_tests.cpp tests/rig_tests.cpp tests/gait_tests.cpp tests/mirror_tests.cpp
                           tests/rt_tests.cpp tests/job_tests.cpp tests/flood_tests.cpp
-                          tests/rules_tests.cpp tests/material_tests.cpp src/game/rules.cpp)
+                          tests/rules_tests.cpp tests/material_tests.cpp tests/particle_tests.cpp src/game/rules.cpp)
 target_link_libraries(bxbe_tests PRIVATE bxbe_engine doctest::doctest)
 target_compile_definitions(bxbe_tests PRIVATE BXBE_SOURCE_DIR="${CMAKE_SOURCE_DIR}")
 add_test(NAME bxbe_tests COMMAND bxbe_tests)

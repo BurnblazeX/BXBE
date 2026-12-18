@@ -86,6 +86,7 @@
 #include "engine/render/world_sets.h"
 #include "engine/render/world_sky.h"
 #include "engine/render/world_smoke.h"
+#include "engine/render/world_particles.h"
 #include "engine/vec.h"
 #include "engine/world/lights.h"
 
@@ -141,6 +142,12 @@ class TerrainPass {
   void setRigSkins(std::vector<const Rig*> rigs, uint64_t generation) { rigs_.setSkins(std::move(rigs), generation); }
   // The clouds, and the smoke's clock now (seconds); null for none.
   void setSmoke(const SmokeClouds* smoke, double now) { smoke_.set(smoke, now); }
+  // The particles (world/particles.h; render/world_particles.h): the system, the pool, on, views.
+  void setParticles(ParticleSystem* system, uint32_t poolSize, bool enabled, int view, int materialView) {
+    particles_.set(system, poolSize, enabled, view, materialView);
+  }
+  std::string particleStats() const { return particles_.stats(); }
+  void askParticleStats() { particles_.askStats(); }
   void setInterior(const InteriorFrame& interior) { interior_ = interior; }
   void setLights(const Lights* lights) { lights_ = lights; }
   // The placed models and the library they come from (world/model.h); null for none.
@@ -188,6 +195,7 @@ class TerrainPass {
   void recordRoomPass(VkCommandBuffer cmd);
   void recordCards(VkCommandBuffer cmd);
   void recordFrame(VkCommandBuffer cmd, VkExtent2D extent);
+  void recordParticles(VkCommandBuffer cmd);  // emit, simulate, size the draw (after the frame's push constants)
   // The rays (and the rigs' light) as a job on the compute queue, and whether this frame starts one.
   // sparse: the texels' light put together only in those frames.
   void setRays(bool aside, bool lighting, bool sparse) { aside_ = aside, lighting_ = lighting, sparse_ = sparse; }
@@ -255,6 +263,7 @@ class TerrainPass {
   WorldModels models_;
   WorldLeaves leaves_;
   WorldSmoke smoke_;
+  WorldParticles particles_;
   LightVolume box_;  // Tier C's box light
   WorldFlood flood_;  // ... and its GI
   bool floodOn_ = false;

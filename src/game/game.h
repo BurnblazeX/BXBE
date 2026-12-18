@@ -149,7 +149,7 @@ class Game {
   Player player_;
   Sheets sheets_;  // the rules and the player's sheet (game/sheets.h)
   Body body_;  // the player's rig, posed (game/body.h)
-  Effects effects_;  // the material numbers (game/effects.h)
+  Effects effects_;  // the material numbers, the particles, running dust (game/effects.h)
   ModelSet models_;
   Interactions interactions_;
   Npcs npcs_;  // the zone's other characters (game/npcs.h)

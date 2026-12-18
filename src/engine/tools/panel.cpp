@@ -32,6 +32,7 @@ SidePanel::SidePanel(Host& host, Editor& editor, const Cvar& phone) : host_(host
     cvarControl(cvars, "gi_view", "GI (tier b)");
     cvarControl(cvars, "pbr_view", "PBR / mirror light (tier b)");
     cvarControl(cvars, "glass_view", "glass (tier b)");
+    cvarControl(cvars, "trace_view", "traced texels / ray hits (tier b)");
     cvarControl(cvars, "bxss_view", "BXSS");
   });
   addDebugSection("View", [&cvars] {

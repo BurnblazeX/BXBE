@@ -103,6 +103,7 @@ float4 fsMain(VertexOut in) : SV_Target {
   if (kTexelQuality > 1) {
     const uint x = texelBlockAt(slot, TEXEL_SLOTS), x0 = texelTable[x];
     if ((x0 >> 31) != 0u) light = blockLight(own, x0, x, base, sun, vis);
+    else if ((x0 >> 30) != 0u) light = base;  // a debug view (texelsun.slang blendMain)
   }
   const uint v = uint(params.misc.z) / 4u * 21u + slot * 2u;
   return float4(rgbValue(texelTable[texelRemap(v, TEXEL_SLOTS)]) * light + rgbValue(texelTable[texelRemap(v + 1u, TEXEL_SLOTS)]), 2.0);  // the alpha: BXSS's (terrain.slang kBxssFace)

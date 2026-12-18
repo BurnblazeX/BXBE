@@ -302,7 +302,8 @@ bool TerrainPass::create(Gpu& gpu) {
   pl.pPushConstantRanges = &leafPush;
   if (vkCreatePipelineLayout(dev, &pl, nullptr, &sets_.computeLayout) != VK_SUCCESS) return false;
   if (!box_.create(gpu, sets_) || !smoke_.create(gpu, sets_) || !lift_.create(gpu, sets_.draw) || !room_.create(gpu, sets_) ||
-      !leaves_.create(gpu, sets_) || !flood_.create(gpu, sets_, drawSetLayout_)) {
+      !leaves_.create(gpu, sets_) || !flood_.create(gpu, sets_, drawSetLayout_) ||
+      !particles_.create(gpu, sets_, drawSetLayout_, smokeSetLayout_)) {
     return false;
   }
   mesh_.create(gpu);
@@ -516,12 +517,13 @@ bool TerrainPass::buildPipeline(const ShaderLibrary& shaders, const PipelineCach
       {4, 0, VK_FORMAT_R32G32B32A32_UINT, offsetof(TerrainVertex, ao)}};
   enum class Kind { Solid, Blend, Sprite, Marker, Smoke, Model, ModelBlend, Leaves, Outline, Path,
                     Key, KeyModel, Shade, ShadeModel, Read, Sky, SunMap, SunMapModel, Rig, GlassKey, GlassShade,
-                    GlassDraw, GlassCode };  // GlassCode: GlassDraw with BXSS's word, not blended
+                    GlassDraw, GlassCode, Particle, MaterialView };  // Particle: the cards (alpha tested, depth written);
+                    // MaterialView: the terrain again, blended over itself, biased forward (particles.slang fsMatView)  // GlassCode: GlassDraw with BXSS's word, not blended
   //  // GlassDraw: Blend writing depth (the traced glass, drawn opaque)
   // One of the four: the terrain's solid and cut-out faces, its translucent
   // ones (blended, not writing depth), the sprites (no vertex buffer, both
   // sides), the hover border (no vertex buffer, both sides, blended).
-  auto build = [&](const char* vs, const char* fs, Kind kind, VkPipeline* slot) {
+  auto build = [&](const char* vs, const char* fs, Kind kind, VkPipeline* slot, VkPipelineLayout layout = VK_NULL_HANDLE) {
     VkPipelineShaderStageCreateInfo stages[2] = {{VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO},
                                                  {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO}};
     stages[0].stage = VK_SHADER_STAGE_VERTEX_BIT;
@@ -538,7 +540,7 @@ bool TerrainPass::buildPipeline(const ShaderLibrary& shaders, const PipelineCach
     const bool read = kind == Kind::Read;
     const bool skyDraw = kind == Kind::Sky;  // a full-screen triangle where the depth is still far
     const bool sunMap = kind == Kind::SunMap || kind == Kind::SunMapModel;  // sun_map.cpp
-    const bool terrain = kind == Kind::Solid || kind == Kind::Blend || kind == Kind::GlassDraw || kind == Kind::GlassCode || kind == Kind::Key || kind == Kind::Shade ||
+    const bool terrain = kind == Kind::Solid || kind == Kind::Blend || kind == Kind::MaterialView || kind == Kind::GlassDraw || kind == Kind::GlassCode || kind == Kind::Key || kind == Kind::Shade ||
                          kind == Kind::SunMap || glassKey || kind == Kind::GlassShade;
     if (terrain) {
       vertexInput.vertexBindingDescriptionCount = 1;
@@ -553,18 +555,23 @@ bool TerrainPass::buildPipeline(const ShaderLibrary& shaders, const PipelineCach
     viewport.scissorCount = 1;
     VkPipelineRasterizationStateCreateInfo raster{VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO};
     raster.polygonMode = VK_POLYGON_MODE_FILL;
-    raster.cullMode = kind == Kind::Sprite || kind == Kind::Marker || kind == Kind::Leaves || kind == Kind::Path || read || skyDraw || sunMap ? VK_CULL_MODE_NONE
+    raster.cullMode = kind == Kind::Sprite || kind == Kind::Particle || kind == Kind::Marker || kind == Kind::Leaves || kind == Kind::Path || read || skyDraw || sunMap ? VK_CULL_MODE_NONE
                                                                                          : VK_CULL_MODE_BACK_BIT;
     // Counter-clockwise outside in world space; the projection's flipped y keeps it so on screen.
     raster.frontFace = VK_FRONT_FACE_COUNTER_CLOCKWISE;
     raster.lineWidth = 1.0f;
+    if (kind == Kind::MaterialView) {  // over the terrain's own depth (reversed: forward is up)
+      raster.depthBiasEnable = VK_TRUE;
+      raster.depthBiasConstantFactor = 8.0f;
+      raster.depthBiasSlopeFactor = 2.0f;
+    }
     VkPipelineMultisampleStateCreateInfo multisample{VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO};
     multisample.rasterizationSamples = VK_SAMPLE_COUNT_1_BIT;
     VkPipelineDepthStencilStateCreateInfo depth{VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO};
     depth.depthTestEnable = !read;  // the shade pass: against the key pass's depth, not writing
     const bool blended =
         kind == Kind::Blend || kind == Kind::GlassDraw || kind == Kind::Marker || kind == Kind::ModelBlend || kind == Kind::Outline ||
-        kind == Kind::Path;
+        kind == Kind::Path || kind == Kind::MaterialView;
     depth.depthWriteEnable =
         shade || read || skyDraw || glassKey ? VK_FALSE : (blended && kind != Kind::GlassDraw ? VK_FALSE : VK_TRUE);
     // Reversed Z.
@@ -612,7 +619,7 @@ bool TerrainPass::buildPipeline(const ShaderLibrary& shaders, const PipelineCach
     gp.pDepthStencilState = &depth;
     gp.pColorBlendState = &blend;
     gp.pDynamicState = &dynamic;
-    gp.layout = sets_.drawLayout;
+    gp.layout = layout ? layout : sets_.drawLayout;
     gp.renderPass = key ? texels_.keyPass() : glassKey ? texels_.glassKeyPass() : shade ? texels_.shadePass() : read ? (codesOn_ ? codesLoadPass_ : texels_.mainPass()) : sunMap ? sunMap_.renderPass() : codesOn_ ? codesPass_ : renderPass_;
     VkPipeline built = VK_NULL_HANDLE;
     if (vkCreateGraphicsPipelines(dev, cache.handle(), 1, &gp, nullptr, &built) != VK_SUCCESS) {
@@ -639,6 +646,28 @@ bool TerrainPass::buildPipeline(const ShaderLibrary& shaders, const PipelineCach
   ok = build("model.vert", "model.flame", Kind::ModelBlend, &models_.flamePipeline) && ok;
   ok = build("rig.vert", codesOn_ ? "rig.code" : "rig.frag", Kind::Rig, &rigs_.pipeline) && ok;
   ok = build("sky.vert", "sky.frag", Kind::Sky, &sky_.pipeline) && ok;
+  ok = build("particles.vert", "particles.frag", Kind::Particle, &particles_.drawPipeline, particles_.layout()) && ok;
+  ok = build("particles.matview.vert", "particles.matview.frag", Kind::MaterialView, &particles_.materialPipeline,
+             particles_.layout()) && ok;
+  // The particles' kernels (particles.slang): the sim lights them through the field on Tier B.
+  for (auto [name, slot] : {std::pair{"particles.args", &particles_.argsPipeline}, std::pair{"particles.emit", &particles_.emitPipeline},
+                            std::pair{"particles.sim", &particles_.simPipeline}}) {
+    VkComputePipelineCreateInfo cp{VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO};
+    cp.stage = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO};
+    cp.stage.stage = VK_SHADER_STAGE_COMPUTE_BIT;
+    cp.stage.module = shaders.module(name);
+    cp.stage.pName = "main";
+    cp.stage.pSpecializationInfo = scaleSpecialization(fieldSun_);
+    cp.layout = particles_.computeLayout();
+    VkPipeline made = VK_NULL_HANDLE;
+    if (vkCreateComputePipelines(dev, cache.handle(), 1, &cp, nullptr, &made) != VK_SUCCESS) {
+      log::error("the {} pipeline didn't build", name);
+      ok = ok && *slot != VK_NULL_HANDLE;
+      continue;
+    }
+    if (*slot) vkDestroyPipeline(dev, *slot, nullptr);
+    *slot = made;
+  }
   if (texels_.on()) {
     ok = build("terrain.vert", codesOn_ ? "terrain.keycode" : "terrain.key", Kind::Key, &texels_.keyPipeline) && ok;
     ok = build("terrain.vert", codesOn_ ? "terrain.keycutcode" : "terrain.keycut", Kind::Key, &texels_.keyCutPipeline) && ok;
@@ -858,6 +887,10 @@ void TerrainPass::update() {
     uploadSprites();
   }
   rigs_.update();
+  particles_.update(world_, art_, artGeneration_, frame_,
+                    gpu_->rayQuery && fieldSun_ ? WorldParticles::kTierA
+                    : fieldSun_                 ? (kPhoneTierB ? WorldParticles::kTierBPhone : WorldParticles::kTierB)
+                                                : WorldParticles::kTierC);
   const uint64_t atlasOf = models_.libraryGeneration();
   const bool modelsChanged = models_.update(frame_.forward);
   if (modelsChanged) {
@@ -1095,6 +1128,11 @@ void TerrainPass::recordFrame(VkCommandBuffer cmd, VkExtent2D extent) {
   framePush_ = push;
 }
 
+void TerrainPass::recordParticles(VkCommandBuffer cmd) {
+  if (!drawing_) return;
+  particles_.recordSim(cmd, framePush_, frame_);
+}
+
 // The frame's rays as a job on the compute queue. What the frames after it
 // write over (the casters, the lights, the mirrors) is copied for it first, in
 // this frame's commands.
@@ -1256,6 +1294,18 @@ void TerrainPass::recordDraw(VkCommandBuffer cmd, VkExtent2D extent) {
       vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, rigs_.pipeline);
       vkCmdPushConstants(cmd, sets_.drawLayout, kStages, 0, sizeof(push), &push);
       vkCmdDraw(cmd, 6 * rigs_.faceCount(), 1, 0, 0);
+    }
+    // ... and the particles: cards, alpha tested, writing depth (render/world_particles.h).
+    particles_.recordDraw(cmd, push);
+    // The material view (material_view): the terrain tinted by a property of each face's material.
+    if (mesh_.indexCount() && particles_.beginMaterialView(cmd, push)) {
+      for (const auto& [key, g] : mesh_.groups()) {
+        if (!g.indexCount) continue;
+        vkCmdBindVertexBuffers(cmd, 0, 1, &g.vertices, &offset);
+        vkCmdBindIndexBuffer(cmd, g.indices, 0, VK_INDEX_TYPE_UINT32);
+        vkCmdDrawIndexed(cmd, g.indexCount, 1, 0, 0, 0);
+      }
+      vkCmdBindVertexBuffers(cmd, 0, 1, &bound0, &offset);
     }
     // ... and the sky, where nothing opaque is (the translucent go over it).
     {
@@ -1427,6 +1477,7 @@ void TerrainPass::destroy() {
   }
   fieldLights_.destroy();
   smoke_.destroy();
+  particles_.destroy();
   room_.destroy();
   lift_.destroy();
   vkDeviceWaitIdle(gpu_->device);

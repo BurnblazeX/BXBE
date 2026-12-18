@@ -75,6 +75,11 @@ class Renderer {
   void setSprites(const SpriteSet* set, uint64_t generation) { terrain_.setSprites(set, generation); }
   void setRigSkins(std::vector<const Rig*> rigs, uint64_t generation) { terrain_.setRigSkins(std::move(rigs), generation); }
   void setSmoke(const SmokeClouds* smoke, double now) { terrain_.setSmoke(smoke, now); }
+  void setParticles(ParticleSystem* system, uint32_t poolSize, bool enabled, int view, int materialView) {
+    terrain_.setParticles(system, poolSize, enabled, view, materialView);
+  }
+  std::string particleStats() const { return terrain_.particleStats(); }
+  void askParticleStats() { terrain_.askParticleStats(); }
   void setLights(const Lights* lights) { terrain_.setLights(lights); }
   void setModels(const ModelPlacements* placed, const ModelLibrary* library) {
     terrain_.setModels(placed, library);
@@ -116,6 +121,7 @@ class Renderer {
   // Tier B's PBR (the `pbr` module): its debug view (0 off, 1 the normals, 2 the specular, 3 what it adds alone).
   void setPbrView(int view) { pbrView_ = view; }
   void setGlassDebugView(int view) { glassDebugView_ = view; }
+  void setTraceView(int view) { traceView_ = view; }
   std::string sunMapSummary() const { return terrain_.sunMapSummary(); }
   // Tone mapping (Tier B and up, the `tonemap` module): AgX's look; the
   // exposure, fixed or (the `autoexposure` module) metered and eased.
@@ -220,6 +226,7 @@ class Renderer {
   static constexpr double kGiBudgetHardware = 512, kGiBudgetSoftware = 0;  // gi_budget -1: the tier's own (thousands of rays)
   static constexpr double kGiHzSoftware = 30, kGiHzHardware = 120;  // gi_hz -1: the tier's own
   int pbrView_ = 0;
+  int traceView_ = 0;
   int glassDebugView_ = 0;
   Exposure exposure_;
   double exposureEV_ = 0, exposureTarget_ = 0, meteredLog2_ = 0;
