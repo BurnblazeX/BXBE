@@ -107,8 +107,15 @@ struct Frame {
 [[vk::binding(4, 1)]] SamplerState near4;  // for the gathers: the edge clamped
 // BXSS-T's: x the colour (RGB9E5), y the texel's identity (bits 8-31) and how many frames since it was seen (0-7),
 // z its face's word, w its distance along the view.
-[[vk::binding(5, 1)]] Texture2D<uint4> was;
-[[vk::binding(6, 1)]] [[vk::image_format("rgba32ui")]] RWTexture2D<uint4> keep;
+// BXSS-T's and BXAA-T's kept pictures, last frame's (was) and this frame's (keep), in three: the colour and what it
+// is (keepWord's x and y), the face's word (z) and its distance (w, BXSS-T's alone; BXAA-T doesn't keep it). 12 bytes a
+// pixel written for BXAA-T, 16 for BXSS-T (16 for both in one image before), and each read takes only what it needs.
+[[vk::binding(5, 1)]] Texture2D<uint2> was;
+[[vk::binding(6, 1)]] [[vk::image_format("rg32ui")]] RWTexture2D<uint2> keep;
+[[vk::binding(9, 1)]] Texture2D<uint> wasFace;
+[[vk::binding(10, 1)]] [[vk::image_format("r32ui")]] RWTexture2D<uint> keepFace;
+[[vk::binding(11, 1)]] Texture2D<uint> wasFar;
+[[vk::binding(12, 1)]] [[vk::image_format("r32ui")]] RWTexture2D<uint> keepFar;
 [[vk::binding(7, 1)]] StructuredBuffer<float4> rigFacesWas;
 // The tiles: four indirect draws (4 words each: the plain ones', the rest's, the flat ones', the solid ones'), then from kTileList
 // each one's tiles (x | y << 16), each with room for all of them.
@@ -502,7 +509,7 @@ uint keptTexel(float2 uv, uint id, out float3 colour) {
   const int2 first = int2(f.x >= 0.5 ? 1 : 0, f.y >= 0.5 ? 1 : 0);  // the nearest of the four first
   uint best = 255u;
   for (int k = 0; k < 4; ++k) {
-    const uint4 h = was.Load(int3(clamp(base + (first ^ int2(k & 1, k >> 1)), int2(0, 0), last), 0));
+    const uint2 h = was.Load(int3(clamp(base + (first ^ int2(k & 1, k >> 1)), int2(0, 0), last), 0));
     if ((h.y >> 8) != id || (h.y & 255u) >= best) continue;
     best = h.y & 255u;
     colour = unpackE5(h.x);
@@ -714,13 +721,13 @@ Sample sampleAt(float2 uv) {
     const float2 uvWas = wasAt(eye + r * (bestT < kFar ? bestT : 1.0 / max(view[near], 1e-6)));
     if (uvWas.x >= 0.0) {
       const int2 q = int2(uvWas * u.size.xy);
-      const uint4 h = was.Load(int3(q, 0));
+      const uint4 h = uint4(was.Load(int3(q, 0)), wasFace.Load(int3(q, 0)), 0u);
       const uint kind = kindOf(h.z);
       bool known = h.z == 0u || h.z == bestCode || (h.y & 255u) >= uint(u.look.w) || !hasWas(h.z) || (kPlain && !plain(h.z)) || (kSolid && !solid(h.z));
       if (kind >= 4u) known = known || any(word == uint4(h.z, h.z, h.z, h.z));
       if (!known) {
         const float2 n = (float2(q) + 0.5) / u.size.xy * 2.0 - 1.0;
-        const float3 from = u.eyeWas.xyz + (u.d0Was.xyz + u.dxWas.xyz * n.x + u.dyWas.xyz * n.y) * asfloat(h.w);
+        const float3 from = u.eyeWas.xyz + (u.d0Was.xyz + u.dxWas.xyz * n.x + u.dyWas.xyz * n.y) * asfloat(wasFar.Load(int3(q, 0)));
         const Meet m = meet(h.z, from, eye, r);
         if (m.hit && m.t < bestT * 0.999 && (!holed(h.z) || artAt(h.z, m.at, m.rest).a >= 0.5)) {
           // It's still there unless one of the four looks through where it should be.
@@ -779,8 +786,9 @@ Sample sampleAt(float2 uv) {
       // (eased, it would smear).
       const float2 uvWas = wasAt(eye + r * s.t);
       if (uvWas.x >= 0.0) {
-        const uint4 h = was.Load(int3(int2(uvWas * u.size.xy), 0));
-        if (h.z == 0u && h.y != 0u) s.colour = lerp(clamp(unpackE5(h.x), lo, hi), s.colour, lerp(0.15, 1.0, saturate(4.0 * length((uvWas - uv) * u.size.xy))));
+        const int2 q = int2(uvWas * u.size.xy);
+        const uint2 h = was.Load(int3(q, 0));
+        if (wasFace.Load(int3(q, 0)) == 0u && h.y != 0u) s.colour = lerp(clamp(unpackE5(h.x), lo, hi), s.colour, lerp(0.15, 1.0, saturate(4.0 * length((uvWas - uv) * u.size.xy))));
       }
     }
     return s;
@@ -1183,7 +1191,7 @@ float4 overlayAt(float2 uv, float t) {
 // keep the bxss_edges rule: the texel a sample shows is chosen as if the draw had moved only that share of the way,
 // the next texel's art in this one's light (off: the texel at the pixel's middle; one: all the way, a supersampled
 // picture's). The kept word (keepWord): x red and green, y blue (half floats) and the frames kept (bits 16-23), z the
-// face's word (the tiles' flat test reads it), w its distance.
+// face's word (the tiles' flat test reads it; keepFace). Its distance (w) isn't kept: only BXSS-T reads one.
 
 static const float kBxaaMost = 12.0;  // frames kept at most: a frame's share never under 1 / 13
 
@@ -1200,7 +1208,7 @@ float fromHalf(uint h) { return (h & 0x7C00u) == 0u ? 0.0 : asfloat((((h >> 10) 
 uint4 keepWord(float3 c, uint frames, uint code, float t) {
   return uint4(toHalf(c.r) | (toHalf(c.g) << 16), toHalf(c.b) | (min(frames, 255u) << 16), code, asuint(t));
 }
-float3 keptColour(uint4 h) { return float3(fromHalf(h.x & 0xFFFFu), fromHalf(h.x >> 16), fromHalf(h.y & 0xFFFFu)); }
+float3 keptColour(uint2 h) { return float3(fromHalf(h.x & 0xFFFFu), fromHalf(h.x >> 16), fromHalf(h.y & 0xFFFFu)); }
 
 Sample bxaaT(float2 uv) {
   Sample s;
@@ -1268,7 +1276,7 @@ Sample bxaaT(float2 uv) {
       float total = 0.0;
       uint least = 255u;
       if (all(abs(f) < 1e-3) || all(abs(f - 1.0) < 1e-3)) {
-        const uint4 h = was.Load(int3(clamp(int2(round(at)), int2(0, 0), last), 0));
+        const uint2 h = was.Load(int3(clamp(int2(round(at)), int2(0, 0), last), 0));
         sum = keptColour(h);
         total = 1.0;
         least = h.y >> 16;
@@ -1279,7 +1287,7 @@ Sample bxaaT(float2 uv) {
           [unroll] for (int x = 0; x < 4; ++x) {
             const int2 q = clamp(b + int2(x - 1, y - 1), int2(0, 0), last);
             const float w = (x == 0 ? w0.x : x == 1 ? w1.x : x == 2 ? w2.x : w3.x) * (y == 0 ? w0.y : y == 1 ? w1.y : y == 2 ? w2.y : w3.y);
-            const uint4 h = was.Load(int3(q, 0));
+            const uint2 h = was.Load(int3(q, 0));
             sum += keptColour(h) * w;
             total += w;
             if ((x == 1 || x == 2) && (y == 1 || y == 2)) least = min(least, h.y >> 16);
@@ -1305,15 +1313,20 @@ Sample bxaaT(float2 uv) {
   }
   s.colour = lerp(kept, c, share);
   if (frames > 0u) s.how = kKept;
-  keep[px] = keepWord(s.colour, frames + 1u, code, t);
+  const uint4 k = keepWord(s.colour, frames + 1u, code, t);
+  keep[px] = k.xy;
+  keepFace[px] = k.z;  // (the tiles' flat test reads it; the distance isn't kept)
   return s;
 }
 
-// Each tile by what the small pixels it may read saw.
+// Each tile by what the small pixels it may read saw: a group a tile, its reads shared out among its threads (one
+// thread a tile, BXSS-T's look at last frame's picture over the tile, up to a thousand reads in a row, was 0.23 ms at
+// 1440p). Every test is an and or an or over the reads, so the order they're taken in changes nothing.
+groupshared uint gTileRest, gTileMore, gTileFlat;
 [shader("compute")]
-[numthreads(8, 8, 1)]
-void tilesMain(uint3 id : SV_DispatchThreadID) {
-  const int2 count = tileCount(), tile = int2(id.xy);
+[numthreads(64, 1, 1)]
+void tilesMain(uint3 group : SV_GroupID, uint lane : SV_GroupIndex) {
+  const int2 count = tileCount(), tile = int2(group.xy);
   if (any(tile >= count)) return;
   const float2 scale = u.size.zw / u.size.xy;
   const int2 last = int2(u.size.zw) - 1;
@@ -1324,27 +1337,40 @@ void tilesMain(uint3 id : SV_DispatchThreadID) {
   const float3 eye = u.eye.xyz;
   float2 n = (float2(lo) + 0.5 + shift) / u.size.zw * 2.0 - 1.0;
   const float high = planeOf(d, n, u.eye.w * depth.Load(int3(lo, 0)) + u.d0.w) - along(eye, d);
-  bool rest = false, more = false, flat = whole(w);  // more: not plain
+  if (lane == 0u) {
+    gTileRest = 0u;
+    gTileMore = 0u;
+    gTileFlat = whole(w) ? 1u : 0u;
+  }
+  GroupMemoryBarrierWithGroupSync();
+  bool rest = false, more = false, flat = true;  // more: not plain
   // Four small pixels a read: those at (0,0) (1,0) (0,1) (1,1) from each, past the last one it again.
   const float2 inv = 1.0 / u.size.zw;
   const float3 rx = u.dx.xyz, ry = u.dy.xyz;
-  for (int y = lo.y; y <= hi.y && !rest; y += 2) {
-    for (int x = lo.x; x <= hi.x && !rest; x += 2) {
-      const float2 mid = (float2(x, y) + 1.0) * inv;
-      const uint4 v = codes.Gather(near4, mid).wzxy;
-      [unroll] for (int k = 0; k < 4; ++k) {
-        more = more || !plain(v[k]);
-        rest = rest || !solid(v[k]);
-      }
-      flat = flat && all(v == w);
-      if (!flat) continue;
-      const int2 a = min(int2(x, y), last), b = min(a + 1, last);
-      const float4 nx = (float4(a.x, b.x, a.x, b.x) + 0.5 + shift.x) * inv.x * 2.0 - 1.0, ny = (float4(a.y, a.y, b.y, b.y) + 0.5 + shift.y) * inv.y * 2.0 - 1.0;
-      const float4 t = high / (along(u.d0.xyz, d) + along(rx, d) * nx + along(ry, d) * ny);
-      flat = all(abs(t * (u.eye.w * depth.Gather(near4, mid).wzxy + u.d0.w) - 1.0) < 2e-4) && all(scene.GatherAlpha(mid) >= kFace);
+  const int across = (hi.x - lo.x) / 2 + 1, reads = across * ((hi.y - lo.y) / 2 + 1);
+  for (int i = int(lane); i < reads && !rest; i += 64) {
+    const int x = lo.x + 2 * (i % across), y = lo.y + 2 * (i / across);
+    const float2 mid = (float2(x, y) + 1.0) * inv;
+    const uint4 v = codes.Gather(near4, mid).wzxy;
+    [unroll] for (int k = 0; k < 4; ++k) {
+      more = more || !plain(v[k]);
+      rest = rest || !solid(v[k]);
     }
+    flat = flat && all(v == w);
+    if (!flat) continue;
+    const int2 a = min(int2(x, y), last), b = min(a + 1, last);
+    const float4 nx = (float4(a.x, b.x, a.x, b.x) + 0.5 + shift.x) * inv.x * 2.0 - 1.0, ny = (float4(a.y, a.y, b.y, b.y) + 0.5 + shift.y) * inv.y * 2.0 - 1.0;
+    const float4 t = high / (along(u.d0.xyz, d) + along(rx, d) * nx + along(ry, d) * ny);
+    flat = all(abs(t * (u.eye.w * depth.Gather(near4, mid).wzxy + u.d0.w) - 1.0) < 2e-4) && all(scene.GatherAlpha(mid) >= kFace);
   }
-  if (flat && kTemporal && u.eyeWas.w > 0.5) {
+  if (rest) InterlockedOr(gTileRest, 1u);
+  if (more) InterlockedOr(gTileMore, 1u);
+  if (!flat) InterlockedAnd(gTileFlat, 0u);
+  GroupMemoryBarrierWithGroupSync();
+  rest = gTileRest != 0u;
+  more = gTileMore != 0u;
+  flat = gTileFlat != 0u;
+  if (flat && !rest && kTemporal && u.eyeWas.w > 0.5) {
     // BXSS-T: a face last frame's picture showed there may still be here, too thin for this frame's.
     float2 a = float2(1.0, 1.0), b = float2(0.0, 0.0);
     for (int k = 0; k < 4; ++k) {
@@ -1357,10 +1383,17 @@ void tilesMain(uint3 id : SV_DispatchThreadID) {
     }
     const int2 from = int2(floor(a * u.size.xy)) - 1, to = int2(ceil(b * u.size.xy)) + 1, end = int2(u.size.xy) - 1;
     flat = flat && all(to - from < 2 * kTile);
-    for (int y = from.y; y <= to.y && flat; ++y) {
-      for (int x = from.x; x <= to.x && flat; ++x) flat = was.Load(int3(clamp(int2(x, y), int2(0, 0), end), 0)).z == w;
+    if (flat) {  // the same in every thread of the group: the barriers below are met by all or none
+      const int wide = to.x - from.x + 1, box = wide * (to.y - from.y + 1);
+      for (int i = int(lane); i < box && flat; i += 64)
+        flat = wasFace.Load(int3(clamp(from + int2(i % wide, i / wide), int2(0, 0), end), 0)) == w;
+      GroupMemoryBarrierWithGroupSync();  // every thread has read gTileFlat above
+      if (!flat) InterlockedAnd(gTileFlat, 0u);
+      GroupMemoryBarrierWithGroupSync();
+      flat = gTileFlat != 0u;
     }
   }
+  if (lane != 0u) return;
   const uint kind = rest ? 1u : flat ? 2u : more ? 3u : 0u;
   uint at;
   InterlockedAdd(tilesOut[4u * kind], 6u, at);
@@ -1412,8 +1445,10 @@ float4 fsMain(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target 
   if (first.next2W > 0.0) colour += (shown(first.next2) - own) * first.next2W;
   if (kTemporal && !fullT) {
     // y: the identity; for what has none, a 255 that says the pixel is there.
-    keep[int2(uv * u.size.xy)] = uint4(packE5(first.colour), first.code != 0u ? (first.id << 8) | min(first.age, 255u) : 255u,
-                                       first.code, asuint(first.t));
+    const int2 px = int2(uv * u.size.xy);
+    keep[px] = uint2(packE5(first.colour), first.code != 0u ? (first.id << 8) | min(first.age, 255u) : 255u);
+    keepFace[px] = first.code;
+    keepFar[px] = asuint(first.t);
   }
   if (u.look.z > 0.5) {
     static const float3 kHow[5] = {float3(0.1, 0.8, 0.2), float3(1.0, 0.8, 0.1), float3(1.0, 0.1, 0.1), float3(0.2, 0.4, 1.0),

@@ -10,6 +10,7 @@
 
 #include <chrono>
 #include <format>
+#include <span>
 
 #include "engine/gpu.h"
 #include "engine/gpu_zone.h"
@@ -170,12 +171,15 @@ struct BxssFrame {
 };
 static_assert(sizeof(BxssFrame) <= kBxssStride);
 // ... and its own set (1; 0 is the draws'): that, the scene, the codes, the depth, the gathers' sampler, last
-// frame's picture, this one's, the rigs' last faces, the tiles.
-constexpr uint32_t kBxssCount = 9;
+// frame's picture, this one's, the rigs' last faces, the tiles, last frame's face words, this one's, last frame's
+// distances, this one's (BXSS-T's kept picture in three: bxss.slang's was and keep).
+constexpr uint32_t kBxssCount = 13;
 constexpr VkDescriptorType kBxssBindings[kBxssCount] = {
     VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,
     VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,  VK_DESCRIPTOR_TYPE_SAMPLER,                VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,
-    VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,  VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,         VK_DESCRIPTOR_TYPE_STORAGE_BUFFER};
+    VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,  VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,         VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+    VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,  VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,          VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,
+    VK_DESCRIPTOR_TYPE_STORAGE_IMAGE};
 constexpr uint32_t kBxssTile = 16, kBxssTileList = 16;  // shaders/bxss.slang's
 // The frames a texel's colour is kept unseen: the jitter's places round and half again.
 int bxssPhases(double scale) { return scale > 0.999 ? 16 : std::clamp(static_cast<int>(std::ceil(4 / (scale * scale))), 8, 32); }
@@ -231,7 +235,7 @@ struct Renderer::Passes {
   VkBuffer bxssFrames = VK_NULL_HANDLE;
   VmaAllocation bxssFramesMemory = VK_NULL_HANDLE;
   uint8_t* bxssWords = nullptr;
-  GpuImage history[2];
+  GpuImage history[2][3];  // BXSS-T's kept pictures, this frame's and last: the colour words, the face's, the distance
 
   // Auto exposure's meter: the scene (storage image) and a host-visible sum per frame slot.
   VkDescriptorSetLayout meterSetLayout = VK_NULL_HANDLE;
@@ -398,23 +402,23 @@ Renderer::Renderer(ModuleRegistry& modules, RecordFn uiPass)
   history.name = "bxss tiles";
   history.stage = Stage::Offscreen;
   history.uses = {{scene_, Access::ComputeSample}};
-  history.when = [this] { return terrain_.codes() && p_->history[0].image; };
+  history.when = [this] { return terrain_.codes() && p_->history[0][0].image; };
   history.record = [this](VkCommandBuffer cmd, const PassContext& ctx) {
-    VkImageMemoryBarrier b[2];
-    for (int i = 0; i < 2; ++i) {
+    VkImageMemoryBarrier b[6];
+    for (int i = 0; i < 6; ++i) {
       b[i] = {VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
       b[i].srcAccessMask = bxssFresh_ ? 0 : VK_ACCESS_SHADER_WRITE_BIT;
       b[i].dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
       b[i].oldLayout = bxssFresh_ ? VK_IMAGE_LAYOUT_UNDEFINED : VK_IMAGE_LAYOUT_GENERAL;
       b[i].newLayout = VK_IMAGE_LAYOUT_GENERAL;
       b[i].srcQueueFamilyIndex = b[i].dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-      b[i].image = p_->history[i].image;
+      b[i].image = p_->history[i / 3][i % 3].image;
       b[i].subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
     }
     if (bxssFresh_) bxssHasLast_ = false;
     bxssFresh_ = false;
     vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
-                         VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 0, nullptr, 0, nullptr, 2, b);
+                         VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 0, nullptr, 0, nullptr, 6, b);
     bxssReady_ = prepareBxss(cmd, ctx.frame);
   };
   graph_.addPass(std::move(history));
@@ -519,7 +523,7 @@ bool Renderer::create(Gpu& gpu, const RenderTarget& swapchain, const ShaderLibra
 
   VkDescriptorSetLayoutBinding reads[kBxssCount];
   for (uint32_t i = 0; i < kBxssCount; ++i) {
-    const bool tile = i <= 5 || i == 8;  // the tiles' sort and their vertices read these too
+    const bool tile = i <= 5 || i == 8 || i == 9;  // the tiles' sort and their vertices read these too
     reads[i] = {i, kBxssBindings[i], 1,
                 VK_SHADER_STAGE_FRAGMENT_BIT | (tile ? VK_SHADER_STAGE_COMPUTE_BIT | VK_SHADER_STAGE_VERTEX_BIT : VkShaderStageFlags{0}), nullptr};
   }
@@ -550,9 +554,9 @@ bool Renderer::create(Gpu& gpu, const RenderTarget& swapchain, const ShaderLibra
   if (vkCreateSampler(dev, &si, nullptr, &p_->nearest) != VK_SUCCESS) return false;
 
   constexpr uint32_t kFrames = RenderTarget::kFramesInFlight;
-  const VkDescriptorPoolSize sizes[] = {{VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1 + kFrames},
+  const VkDescriptorPoolSize sizes[] = {{VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1 + 3 * kFrames},
                                         {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1 + kFrames},
-                                        {VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 3 * kFrames},
+                                        {VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 5 * kFrames},
                                         {VK_DESCRIPTOR_TYPE_SAMPLER, kFrames},
                                         {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, kFrames},
                                         {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 2 * kFrames}};
@@ -865,7 +869,7 @@ bool Renderer::wantsCodes() const {
 }
 
 void Renderer::freeHistory() {
-  for (GpuImage& h : p_->history) {
+  for (GpuImage& h : std::span(&p_->history[0][0], 6)) {
     if (h.view) vkDestroyImageView(gpu_->device, h.view, nullptr);
     if (h.image) vmaDestroyImage(gpu_->allocator, h.image, h.memory);
     h = GpuImage{};
@@ -891,10 +895,11 @@ bool Renderer::makeHistory() {
   bxssHasLast_ = false;
   if (!terrain_.codes()) return true;
   if (!makeTiles()) return false;
-  for (GpuImage& h : p_->history) {
+  for (int i = 0; i < 6; ++i) {
+    GpuImage& h = p_->history[i / 3][i % 3];
     VkImageCreateInfo ci{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
     ci.imageType = VK_IMAGE_TYPE_2D;
-    ci.format = VK_FORMAT_R32G32B32A32_UINT;
+    ci.format = i % 3 == 0 ? VK_FORMAT_R32G32_UINT : VK_FORMAT_R32_UINT;  // (both storage formats every device has)
     ci.extent = bxssHistory_ ? VkExtent3D{targetExtent_.width, targetExtent_.height, 1} : VkExtent3D{1, 1, 1};
     ci.mipLevels = ci.arrayLayers = 1;
     ci.samples = VK_SAMPLE_COUNT_1_BIT;
@@ -919,7 +924,7 @@ bool Renderer::makeHistory() {
 // The resolve for this frame: its numbers and set written (this slot's fence has passed), its tiles sorted.
 bool Renderer::prepareBxss(VkCommandBuffer cmd, uint32_t frame) {
   const bool built = bxssLite_ ? p_->bxssLite != VK_NULL_HANDLE : p_->bxss[0] && p_->bxss[1] && p_->bxss[2] && p_->bxss[3] && p_->bxssTiles;
-  if (!terrain_.codes() || !built || !p_->tiles || !terrain_.codesView() || !modules_.active("terrain") || !p_->history[1].view) return false;
+  if (!terrain_.codes() || !built || !p_->tiles || !terrain_.codesView() || !modules_.active("terrain") || !p_->history[1][2].view) return false;
   const TerrainFrame& f = terrain_.frame();
   BxssFrame u{};
   double a = 0, b = 0;
@@ -1036,10 +1041,14 @@ bool Renderer::prepareBxss(VkCommandBuffer cmd, uint32_t frame) {
       {VK_NULL_HANDLE, terrain_.codesView(), VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL},
       {VK_NULL_HANDLE, terrain_.depthView(), VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL},
       {p_->nearest, VK_NULL_HANDLE, VK_IMAGE_LAYOUT_UNDEFINED},
-      {VK_NULL_HANDLE, p_->history[mine ^ 1u].view, VK_IMAGE_LAYOUT_GENERAL},
-      {VK_NULL_HANDLE, p_->history[mine].view, VK_IMAGE_LAYOUT_GENERAL},
+      {VK_NULL_HANDLE, p_->history[mine ^ 1u][0].view, VK_IMAGE_LAYOUT_GENERAL},
+      {VK_NULL_HANDLE, p_->history[mine][0].view, VK_IMAGE_LAYOUT_GENERAL},
       {},
-      {}};
+      {},
+      {VK_NULL_HANDLE, p_->history[mine ^ 1u][1].view, VK_IMAGE_LAYOUT_GENERAL},
+      {VK_NULL_HANDLE, p_->history[mine][1].view, VK_IMAGE_LAYOUT_GENERAL},
+      {VK_NULL_HANDLE, p_->history[mine ^ 1u][2].view, VK_IMAGE_LAYOUT_GENERAL},
+      {VK_NULL_HANDLE, p_->history[mine][2].view, VK_IMAGE_LAYOUT_GENERAL}};
   VkWriteDescriptorSet writes[kBxssCount];
   for (uint32_t i = 0; i < kBxssCount; ++i) {
     writes[i] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
@@ -1047,7 +1056,7 @@ bool Renderer::prepareBxss(VkCommandBuffer cmd, uint32_t frame) {
     writes[i].dstBinding = i;
     writes[i].descriptorCount = 1;
     writes[i].descriptorType = kBxssBindings[i];
-    if (i == 0 || i >= 7) writes[i].pBufferInfo = i == 0 ? &frames : i == 7 ? &last : &tiles;
+    if (i == 0 || i == 7 || i == 8) writes[i].pBufferInfo = i == 0 ? &frames : i == 7 ? &last : &tiles;
     else writes[i].pImageInfo = &images[i];
   }
   vkUpdateDescriptorSets(gpu_->device, kBxssCount, writes, 0, nullptr);
@@ -1063,7 +1072,7 @@ bool Renderer::prepareBxss(VkCommandBuffer cmd, uint32_t frame) {
   vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &mb, 0, nullptr, 0, nullptr);
   vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, p_->bxssTiles);
   vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, p_->bxssLayout, 1, 1, &set, 0, nullptr);
-  vkCmdDispatch(cmd, (targetExtent_.width + 8 * kBxssTile - 1) / (8 * kBxssTile), (targetExtent_.height + 8 * kBxssTile - 1) / (8 * kBxssTile), 1);
+  vkCmdDispatch(cmd, (targetExtent_.width + kBxssTile - 1) / kBxssTile, (targetExtent_.height + kBxssTile - 1) / kBxssTile, 1);  // a group a tile
   mb.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
   mb.dstAccessMask = VK_ACCESS_INDIRECT_COMMAND_READ_BIT | VK_ACCESS_SHADER_READ_BIT;
   vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT | VK_PIPELINE_STAGE_VERTEX_SHADER_BIT,
