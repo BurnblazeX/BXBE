@@ -1231,6 +1231,13 @@ std::string TexelCache::summary() const {
                      cacheExtent_.height, lastMisses_);
 }
 
+bool TexelCache::giCounts(uint32_t& entries, uint32_t& full, uint32_t& light) const {
+  if (!wanted_ || !gi_ || !p_.frame->gi || !giRan_ || !giReadMapped_) return false;
+  vmaInvalidateAllocation(gpu_->allocator, giReadMemory_, 0, 4 * 32);
+  entries = giReadMapped_[8], full = giReadMapped_[0], light = giReadMapped_[28];
+  return true;
+}
+
 std::string TexelCache::giSummary() const {
   if (!wanted_ || !gi_) return "gi: off (Tier B and A: the `gi` module, with the texel cache and the field's sun)";
   if (!p_.frame->gi) return "gi: off (`gi 0` or a module it needs is off)";

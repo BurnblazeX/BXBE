@@ -140,6 +140,15 @@ void addRenderCvars(CvarRegistry& cvars, Renderer& renderer, bool windowed) {
   giHz.onChange(giChanged);
   giView.onChange(giChanged);
   giChanged(giView);
+  Cvar& giBudget = cvars.addFloat("gi_budget", -1, -1, 100000,
+                                  "Tier B's GI: the rays a frame its entries' updates may fire, in thousands; a view with more "
+                                  "entries lights them over more frames (0 no budget, -1 the tier's own)");
+  Cvar& giBudgetHz = cvars.addFloat("gi_budget_hz", 20, 1, 1000,
+                                    "Tier B's GI: gi_budget spreads an entry's updates out to at most this few a second");
+  auto giBudgetChanged = [&](Cvar&) { renderer.setGIBudget(giBudget.getFloat(), giBudgetHz.getFloat()); };
+  giBudget.onChange(giBudgetChanged);
+  giBudgetHz.onChange(giBudgetChanged);
+  giBudgetChanged(giBudget);
   Cvar& floodStrength = cvars.addFloat("flood_strength", 1, 0, 8, "Tier C's GI (flood): a gain on the bounce you see");
   Cvar& floodHz = cvars.addFloat("flood_hz", 30, 1, 240, "Tier C's GI (flood): how often a second its light moves on a step");
   Cvar& floodCells = cvars.addEnum("flood_cells", "metre", {"metre", "half"},

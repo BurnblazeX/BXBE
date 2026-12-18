@@ -416,6 +416,13 @@ void texelSteps(uint code, float3 from, float3 p, float3 r, float t, out float2 
   }
   const float3 n = normalOf(code);
   const float rn = dot(r, n);
+  if (kindOf(code) == 6u) {
+    // A leaf's: its texels are its place at rest (leafUv, linear), so the steps are the moves themselves; the sway is
+    // smooth, the same over a pixel (texelsAt three times took it at each of three points a pixel apart).
+    gx = leafUv((px - r * (dot(px, n) / rn)) * (t / kTexelMetres), n);
+    gy = leafUv((py - r * (dot(py, n) / rn)) * (t / kTexelMetres), n);
+    return;
+  }
   const float4 k = liftOf(code, from);
   const float2 at = texelsAt(code, p, k);
   gx = texelsAt(code, p + (px - r * (dot(px, n) / rn)) * t, k) - at;
@@ -669,6 +676,8 @@ Sample sampleAt(float2 uv) {
   [loop] for (int i = 0; i < 4 && !one; ++i) {
     if (!isFace[i]) continue;
     const uint code = word[i];
+    // The same model, rig, leaf or sprite face again: centred, there's nothing to learn from it (below).
+    if (centred && code == bestCode && kindOf(code) >= 4u) continue;
     const float2 cn = c0 + step * float2(besideOf(i, centred));
     const float3 from = eye + (u.d0.xyz + u.dx.xyz * cn.x + u.dy.xyz * cn.y) / view[i];
     const float2 texel = texelsAt(code, from);
@@ -686,6 +695,7 @@ Sample sampleAt(float2 uv) {
     }
     const Meet m = meet(code, from, eye, r);
     if (!(m.t > 0.0) || m.t > bestT * 1.00001) continue;
+    if (centred && (!smooths || m.t > bestT * 0.999)) continue;  // (centred, only a nearer face's end counts: below)
     const bool open = m.hit && holed(code) && any(floor(m.at) != floor(texel)) && artAt(code, m.at, m.rest).a < 0.5;
     if (!m.hit || open) {
       // Nearer than what's here, and not here: does it end inside this pixel?
@@ -868,7 +878,9 @@ Sample sampleAt(float2 uv) {
     bool x;
     const float2 side = toSide(bestM.at, gx, gy, x), mv = moveFor(side, gx, gy);
     const float edgeAt = length(mv), most = max(u.look.x, u.look.y);
-    const float3 light = u.look.x > 0.0 ? s.colour / (artSeen(bestCode, bestM.at, bestM.rest, gx, gy) + kArtEps) : float3(0.0, 0.0, 0.0);
+    // This texel's light (its colour over its art), worked out only where a texel edge is near enough to need it.
+    float3 light = float3(0.0, 0.0, 0.0);
+    bool lit = false;
     const float line = x ? round(bestM.at.x) : round(bestM.at.y);
     bool inside = x ? line > bestM.lo.x + 0.5 && line < bestM.hi.x - 0.5 : line > bestM.lo.y + 0.5 && line < bestM.hi.y - 0.5;
     if (missOf >= 0 && missPx < 0.5 * most && (missPx < edgeAt || inside)) {  // a nearer face's end before this one's texels'
@@ -878,7 +890,11 @@ Sample sampleAt(float2 uv) {
       const float2 beyond = floor(bestM.at) + 0.5 + float2(side.x != 0.0 ? sign(side.x) : 0.0, side.y != 0.0 ? sign(side.y) : 0.0);
       const float3 restThere = kindOf(bestCode) == 6u ? leafAlong(bestM.rest, kLeafNormals[uint(floor(leafQuadA(bestCode & kIndex).w)) / 4u], beyond - floor(bestM.at) - 0.5)
                                                       : bestM.rest;
-      if (inside && holed(bestCode)) inside = artAt(bestCode, beyond, restThere).a >= 0.5;  // a hole across it is the face's end
+      float4 artBeyond = float4(-1.0, -1.0, -1.0, -1.0);  // (a model's, rig's, leaf's or sprite's: artSeen is its art)
+      if (inside && holed(bestCode)) {
+        artBeyond = artAt(bestCode, beyond, restThere);
+        inside = artBeyond.a >= 0.5;  // a hole across it is the face's end
+      }
       bool onPlane = true;  // an edge between texels: this plane goes on, as far as the four say
       if (!inside) {
         // The face's end: the small pixel nearest to just across it that's on something else.
@@ -911,7 +927,11 @@ Sample sampleAt(float2 uv) {
         inside = to < 0;
       }
       if (inside && onPlane && edgeAt < 0.5 * u.look.x) {
-        s.next = light * (artSeen(bestCode, beyond, restThere, gx, gy) + kArtEps);
+        if (!lit) {
+          light = s.colour / (artSeen(bestCode, bestM.at, bestM.rest, gx, gy) + kArtEps);
+          lit = true;
+        }
+        s.next = light * ((kindOf(bestCode) >= 4u && artBeyond.a >= 0.0 ? artBeyond.rgb : artSeen(bestCode, beyond, restThere, gx, gy)) + kArtEps);
         s.nextW = 0.5 - edgeAt / u.look.x;
       }
     }
@@ -919,6 +939,10 @@ Sample sampleAt(float2 uv) {
       const float2 o = otherSide(bestM.at, x), on = round(bestM.at + o);
       const float at2 = length(moveFor(o, gx, gy));
       if (at2 < 0.5 * u.look.x && (x ? on.y > bestM.lo.y + 0.5 && on.y < bestM.hi.y - 0.5 : on.x > bestM.lo.x + 0.5 && on.x < bestM.hi.x - 0.5)) {
+        if (!lit) {
+          light = s.colour / (artSeen(bestCode, bestM.at, bestM.rest, gx, gy) + kArtEps);
+          lit = true;
+        }
         s.next2 = light * (artSeen(bestCode, floor(bestM.at) + 0.5 + sign(o), bestM.rest, gx, gy) + kArtEps);
         s.next2W = 0.5 - at2 / u.look.x;
       }

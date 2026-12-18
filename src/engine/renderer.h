@@ -96,6 +96,11 @@ class Renderer {
   void setGI(double strength, double floor, int slices, int view, double hz) {
     giStrength_ = strength, giFloor_ = floor, giSlices_ = slices, giView_ = view, giHz_ = hz;
   }
+  // GI's ray budget (cvar gi_budget): the rays its entries' updates may fire a frame, in thousands (0: no
+  // budget, -1 the tier's own); a view with more entries than that spreads them over more frames, as long as
+  // each is still lit at least `leastHz` times a second (cvar gi_budget_hz).
+  void setGIBudget(double kRays, double leastHz) { giBudget_ = kRays, giBudgetHz_ = leastHz; }
+  std::string giBudgetSummary() const;
   // GI's distance levels (gicommon.slang giLevelAt): an entry kept to about this many pixels high on
   // screen, coarser farther off; 0 keeps every entry a Grid face.
   void setGILevelPixels(double px) { giLevelPx_ = px; }
@@ -107,7 +112,7 @@ class Renderer {
   // The last frame's length (the frame loop's), for the work spread by rate (GI's slices).
   void noteFrameMs(double ms);
   int giSlicesNow() const { return giSlicesNow_; }
-  std::string giSummary() const { return terrain_.texels().giSummary(); }
+  std::string giSummary() const { return terrain_.texels().giSummary() + "\n" + giBudgetSummary(); }
   // Tier B's PBR (the `pbr` module): its debug view (0 off, 1 the normals, 2 the specular, 3 what it adds alone).
   void setPbrView(int view) { pbrView_ = view; }
   void setGlassDebugView(int view) { glassDebugView_ = view; }
@@ -207,6 +212,12 @@ class Renderer {
   double giHz_ = 0, frameMsEased_ = 0, giLevelPx_ = 16;
   bool giCascades_ = false;
   static constexpr int kGiMaxSlices = 8;
+  // The budget (noteFrameMs): the slices it asks for, its rays a round of every entry (eased), frames until it
+  // may change again (the counters come back a few frames late).
+  double giBudget_ = -1, giBudgetHz_ = 20, giRoundRays_ = 0;
+  int giBudgetSlices_ = 1, giBudgetHold_ = 0;
+  static constexpr int kGiBudgetMaxSlices = 16, kGiBudgetHold = 12;
+  static constexpr double kGiBudgetHardware = 512, kGiBudgetSoftware = 0;  // gi_budget -1: the tier's own (thousands of rays)
   static constexpr double kGiHzSoftware = 30, kGiHzHardware = 120;  // gi_hz -1: the tier's own
   int pbrView_ = 0;
   int glassDebugView_ = 0;

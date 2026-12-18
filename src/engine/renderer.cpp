@@ -1115,7 +1115,44 @@ void Renderer::noteFrameMs(double ms) {
     if (ideal >= s + 1.0 || ideal < s - 0.25) s = static_cast<int>(ideal);
     s = std::clamp(s, giSlices_, std::max(giSlices_, kGiMaxSlices));
   }
+  // The ray budget: a view with so many entries that lighting each at that rate would fire more rays a frame than
+  // the budget lights them over more frames instead, down to giBudgetHz_ updates a second (a torch's bounce comes
+  // in over about the same number of updates, so in that much longer).
+  const double budget = (giBudget_ < 0 ? (raysHardware() ? kGiBudgetHardware : kGiBudgetSoftware) : giBudget_) * 1000.0;
+  uint32_t entries = 0, full = 0, light = 0;
+  if (budget > 0 && terrain_.texels().giCounts(entries, full, light)) {
+    const double rays = raysHardware() ? 64.0 : 16.0;
+    // The rays a round of every entry takes: this frame's (on the slices that were asked for then: held while they
+    // change) times the slices.
+    if (giBudgetHold_ > 0) {
+      --giBudgetHold_;
+    } else {
+      const double round = (full * rays + light * 4.0) * std::max(giSlicesNow_, 1);
+      giRoundRays_ = giRoundRays_ <= 0 ? round : giRoundRays_ + (round - giRoundRays_) * 0.1;
+      const double ideal = giRoundRays_ / budget;  // the slices that keep it to the budget
+      int b = giBudgetSlices_;
+      if (ideal > b) b = static_cast<int>(std::ceil(ideal));                       // over: at once
+      else if (std::ceil(ideal * 1.25) < b) b = static_cast<int>(std::ceil(ideal * 1.25));  // well under: down, with room
+      const double hz = giBudgetHz_ > 0 ? giBudgetHz_ : 1;
+      const int most = std::clamp(static_cast<int>(1000.0 / (std::max(frameMsEased_, 0.1) * hz)), 1, kGiBudgetMaxSlices);
+      b = std::clamp(b, 1, most);
+      if (b != giBudgetSlices_) giBudgetHold_ = kGiBudgetHold;
+      giBudgetSlices_ = b;
+    }
+    if (giBudgetSlices_ > s) s = giBudgetSlices_;
+  } else if (budget <= 0) {
+    giBudgetSlices_ = 1, giRoundRays_ = 0, giBudgetHold_ = 0;
+  }
+  if (s != giSlicesNow_) giBudgetHold_ = std::max(giBudgetHold_, kGiBudgetHold);
   giSlicesNow_ = s;
+}
+
+std::string Renderer::giBudgetSummary() const {
+  const double budget = giBudget_ < 0 ? (raysHardware() ? kGiBudgetHardware : kGiBudgetSoftware) : giBudget_;
+  if (budget <= 0) return std::format("gi budget: off; gi_slices now {}", giSlicesNow_);
+  return std::format("gi budget: {:.0f}k rays a frame, at least {:.0f} updates a second; a round of every entry {:.0f}k rays, "
+                     "the budget asks for {} slices; gi_slices now {}",
+                     budget, giBudgetHz_, giRoundRays_ / 1000.0, giBudgetSlices_, giSlicesNow_);
 }
 
 void Renderer::setScene(const World* world, const TerrainFrame& frame) {

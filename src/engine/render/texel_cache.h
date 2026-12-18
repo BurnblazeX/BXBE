@@ -124,6 +124,9 @@ class TexelCache {
   float dataWord() const { return static_cast<float>(4 * slots_); }
 
   std::string summary() const;
+  // GI's counters as last copied back (a frame or few late): the entries kept, those lit a frame on all of
+  // their rays and on 4. False while GI hasn't run.
+  bool giCounts(uint32_t& entries, uint32_t& full, uint32_t& light) const;
   std::string giSummary() const;  // GI's surface cache: entries, lit, asks that ran out, its time
 
   VkRenderPass keyPass() const { return codesOn_ ? keyCodesRenderPass_ : keyRenderPass_; }
