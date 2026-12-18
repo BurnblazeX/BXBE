@@ -17,7 +17,7 @@ struct SkyParams {
   float4 ms;          // xyz multiple scattering per unit scattering
   float4 lightDir;    // xyz toward the slot
   float4 sunDisc;     // xyz radiance at the centre, w cos of the discs' radius
-  float4 sunDir;      // xyz toward the sun
+  float4 sunDir;      // xyz toward the sun, w its highlights' spread (pbr.slang pbrSpec)
   float4 moonDisc;    // xyz radiance at the centre
   float4 moonDir;     // xyz toward the moon
   float4 night;       // xyz the night sky's floor (radiance), w the art's gain on the view

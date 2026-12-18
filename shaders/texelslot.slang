@@ -44,6 +44,12 @@ static const uint kTexelBlock = 32u;
 
 uint texelLobeHitAt(uint slot, uint slots) { return 36u * slots + slot; }
 uint texelBlockAt(uint slot, uint slots) { return 37u * slots + slot * 10u; }
+// Tier A's traced mirror light (texelgi.slang mirrorSplatMain, texellamp.slang lampMain): five words a
+// slot after all the rest (after the block's ten at texel_quality medium and low: block): what the rays
+// left since it was last read (three, fixed point, added atomically), its mean eased (R11G11B10) and the
+// frame it was last read (0: a new slot).
+uint texelMirrorAt(uint slot, uint slots, bool block) { return (block ? 47u : 37u) * slots + slot * 5u; }
+static const float kMirrorSplatScale = 1024.0;  // the added words' fixed point
 
 // A texel of a key's block (2 x 2 on medium, 3 x 3 on low): which of them u (0-1 across it, -a -b first) is in.
 uint blockCell(float2 u, uint side) {

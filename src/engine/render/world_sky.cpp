@@ -137,7 +137,7 @@ void WorldSky::recordUploads(VkCommandBuffer cmd, const SkyFrame& f, const Vec3&
   put(p.ms, f.aerialMs);
   put(p.lightDir, f.lightDir);
   put(p.sunDisc, f.sunDisc, std::cos(f.discRadius));
-  put(p.sunDir, f.sunDir);
+  put(p.sunDir, f.sunDir, f.highlightSpread);
   put(p.moonDisc, f.moonDisc);
   put(p.moonDir, f.moonDir);
   put(p.night, f.nightSky, f.skyGain);

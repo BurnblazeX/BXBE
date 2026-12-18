@@ -100,4 +100,5 @@ texel.reflect texelgi.slang  reflectMain compute a
 texel.reflectresolve texelgi.slang  reflectResolveMain compute a
 texel.glass texelgi.slang  glassMain compute a
 texel.mirror texelgi.slang  mirrorCacheMain compute a
+texel.mirrorsplat texelgi.slang  mirrorSplatMain compute a
 exposure.meter exposure.slang meterMain compute

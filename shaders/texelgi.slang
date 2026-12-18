@@ -1978,3 +1978,115 @@ void mirrorCacheMain(uint3 id: SV_DispatchThreadID) {
   }
   for (uint k = 0u; k < kMirrorWords; ++k) mirrorCache[id.x * kMirrorWords + k] = words[k];
 }
+
+// --- Tier A: the sun off the mirrors, traced (texellamp.slang lampMain reads it) ---
+//
+// Where the gather (mirrorcommon.slang mirrorLightAt) asks, from each receiver, which mirror the sun
+// is seen in, this sends the light the other way: kMirrorSplatRays rays a mirror texel a frame, each
+// along the sun reflected off that texel's own bumped normal (its cache words: Fresnel x smoothness x
+// its shadow, and its lobe), spread over the lobe (its roughness, at least the sun's disc), on the RT
+// cores to the first face (glass tints it, leaves let some by; a rig in the way stops it), whose
+// texel cache slot it adds its light to (texelslot.slang texelMirrorAt). So a bump that turns the
+// light sends it elsewhere and the light gathers where bumps focus it, as the gather can't. The
+// light a ray carries: the sun's on the mirror texel's area (its cosine) over the ray count, spread
+// on the receiving texel's (or key block's) area. The lights' mirror light stays gathered.
+#ifdef TIER_A
+static const uint kMirrorSplatRays = 4u;
+uint mirrorSplatHash(uint x) {
+  x ^= x >> 16; x *= 0x7feb352du; x ^= x >> 15; x *= 0x846ca68bu; x ^= x >> 16;
+  return x;
+}
+#endif
+[shader("compute")]
+[numthreads(64, 1, 1)]
+void mirrorSplatMain(uint3 id: SV_DispatchThreadID) {
+#ifdef TIER_A
+  const uint texel = id.x / kMirrorSplatRays, k = id.x % kMirrorSplatRays;
+  if (texel >= uint(mirrors[0].y) || params.sunLight <= 0.0 || fieldTiles[17] == 0u) return;
+  const uint count = uint(mirrors[0].x);
+  uint r = 0u;
+  for (uint q = 1u; q < count; ++q) {
+    if (uint(mirrors[kMirrorHeader + 4u * q + 2u].w) <= texel) r = q;
+  }
+  const MirrorRect m = mirrorRect(r);
+  if ((m.mask & kMirrorSunBit) == 0u) return;
+  const float3 send = rgbValue(mirrorCache[texel * kMirrorWords]);
+  if (!any(send > 1e-4)) return;
+  const uint lobe = mirrorCache[texel * kMirrorWords + 1u];
+  const float3 L = params.sun.xyz;
+  const float cosM = dot(L, m.n);
+  if (cosM <= 0.0) return;
+  // Its rays over the frames: a low-discrepancy run (Roberts' R4), the same at every mirror texel, so a
+  // flat mirror's rays land on an even lattice each frame and every receiver takes about as many
+  // (a run of its own each, or random spots, left each receiver a count that flickered).
+  const float4 shift = float4(0.5, 0.5, 0.5, 0.5);
+  const float i = float((params.frame * kMirrorSplatRays + k) & 0xFFFFFu);
+  const float4 u = frac(shift + i * float4(0.85667488, 0.73389185, 0.62870672, 0.53859725)) * 0.998 + 0.001;
+  // From a spot in the texel, along its way (its bumped normal's reflection) spread over the sun's disc:
+  // its roughness dims what it sends (the cache's smoothness share), as the gather's does, but doesn't
+  // spread it (a lobe as wide as these faces' roughness smeared the window's frames off them).
+  const uint local = texel - m.base;
+  const uint iv = local / m.nu, iu = local - iv * m.nu;
+  float3 h;
+  h[m.axis] = m.plane;
+  h[m.ua] = m.uv.x + (float(iu) + u.x) * kTexelMetres;
+  h[m.va] = m.uv.y + (float(iv) + u.y) * kTexelMetres;
+  const float3 way = mirrorLobeWay(lobe);
+  const float3 t1 = normalize(cross(way, abs(way.y) < 0.99 ? float3(0.0, 1.0, 0.0) : float3(1.0, 0.0, 0.0)));
+  const float3 t2 = cross(way, t1);
+  const float rho = asfloat(fieldTiles[9]) * sqrt(u.z), phi = u.w * 6.2831853;
+  const float3 d = normalize(way + (t1 * cos(phi) + t2 * sin(phi)) * rho);
+  if (dot(d, m.n) <= 0.02) return;
+  const int3 tiles = fieldTileCount();
+  const float voxel = asfloat(fieldTiles[3]);
+  const float3 o = fieldSunOrigin(h, m.n);
+  const FieldHit fh = fieldMarch(o, d, kMirrorReach / voxel, (tiles.x + tiles.y + tiles.z) * kFieldVoxels, tiles, 0.0, false, false, true);
+  if (!fh.hit || fh.axis < 0) return;
+  const float3 ph = fieldWorld(o + d * fh.t);
+  if (cards[0].z > 0.5) {
+    float tr;
+    float3 ra;
+    uint rr, rb, rf;
+    if (rigHit(fieldWorld(o), d, fh.t * voxel, tr, ra, rr, rb, rf)) return;  // Bob in the way
+  }
+  float3 hn = float3(0.0, 0.0, 0.0);
+  hn[fh.axis] = d[fh.axis] > 0.0 ? -1.0 : 1.0;
+  const uint f = faceCode(hn);
+  // Shared with the four texels (or the key blocks, medium and low) round where it landed, bilinear,
+  // each as hitTexel finds it; what lands on none goes to those that hold it (one slot each, the
+  // count of rays a receiver took flickered from frame to frame).
+  const uint least = keyLevelMin();
+  const float side = float(keySide(least)), s = kTexelMetres * side;
+  const uint ua = fh.axis == 0 ? 1u : 0u, va = fh.axis == 2 ? 1u : 2u;
+  const float3 inside = ph - hn * (kTexelMetres * 0.01);
+  const float2 g = float2(inside[ua], inside[va]) / s - 0.5;
+  const float2 g0 = floor(g), fr = g - g0;
+  uint slots4[4];
+  float w4[4], wsum = 0.0;
+  [unroll] for (uint q = 0u; q < 4u; ++q) {
+    const float2 cell = g0 + float2(float(q & 1u), float(q >> 1));
+    float3 c = ph;
+    c[ua] = (cell.x + 0.5) * s;
+    c[va] = (cell.y + 0.5) * s;
+    c[fh.axis] = round(ph[fh.axis] / kTexelMetres) * kTexelMetres;
+    uint t = least > 0u ? giFindTexel(texelKey(c, f | (least << 5))) : kGiNone;
+    if (t == kGiNone && least == 0u) {
+      t = giFindTexel(texelKey(c, f));
+      if (t == kGiNone) t = giFindTexel(texelKey(c, f + 8u));
+    }
+    slots4[q] = t;
+    w4[q] = t == kGiNone ? 0.0 : ((q & 1u) != 0u ? fr.x : 1.0 - fr.x) * ((q >> 1) != 0u ? fr.y : 1.0 - fr.y);
+    wsum += w4[q];
+  }
+  if (!(wsum > 1e-4)) return;
+  const float3 e = skyLight(params.sunLight) * send * (cosM / (float(kMirrorSplatRays) * side * side * wsum)) * fh.tint * fh.pass * saturate(fh.vis);
+  [unroll] for (uint q = 0u; q < 4u; ++q) {
+    if (w4[q] <= 0.0) continue;
+    const uint a = texelMirrorAt(slots4[q], params.mask + 1u, kTexelQuality > 1);
+    [unroll] for (uint c = 0u; c < 3u; ++c) {
+      const uint add = uint(min(e[c] * w4[q] * kMirrorSplatScale, 1.0e6) + 0.5);
+      if (add > 0u) InterlockedAdd(table[a + c], add);
+    }
+  }
+#endif
+}

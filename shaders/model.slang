@@ -182,7 +182,7 @@ float4 shadeModel(VertexOut in) {
       if (any(v > 0.0) && anyCasters() && (uint(params.debug.x) & 1u) == 0) v *= sunCards(at, asfloat(fieldTiles[9]), asfloat(fieldTiles[11]) * asfloat(fieldTiles[3]));
       sun = v * skyLight(params.sun.w * (pb.on ? max(dot(pb.n, params.sun.xyz), 0.0) : nl));
       if (pb.on) {
-        const float3 hl = skyLight(params.sun.w) * pbrSpec(pb, params.sun.xyz);
+        const float3 hl = skyLight(params.sun.w) * pbrSpec(pb, params.sun.xyz, sky.sunDir.w);
         if (gDeferSun) gSunSpec = hl * contact;
         else spec += hl * v;
       }

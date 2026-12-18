@@ -108,6 +108,11 @@ uint mirrorLobeBits(float3 r, float width) {
   const int3 q = int3(round(clamp(r, -1.0, 1.0) * 127.0));
   return uint(q.x & 255) | (uint(q.y & 255) << 8) | (uint(q.z & 255) << 16) | (uint(round(saturate(width) * 255.0)) << 24);
 }
+// Where it sends it, and how wide (mirrorLobeBits back).
+float3 mirrorLobeWay(uint bits) {
+  return normalize(float3(float(int(bits << 24) >> 24), float(int(bits << 16) >> 24), float(int(bits << 8) >> 24)) + 1e-6);
+}
+float mirrorLobeWidth(uint bits) { return max(float(bits >> 24) / 255.0, 1.0 / 255.0); }
 // How much of it goes toward back (WebBXB's: exp((r . back - 1) / width^2), 1 dead on).
 float mirrorLobe(uint bits, float3 back) {
   const float3 r = normalize(float3(float(int(bits << 24) >> 24), float(int(bits << 16) >> 24), float(int(bits << 8) >> 24)) + 1e-6);
@@ -162,6 +167,7 @@ float3 mirrorBackGlare(MirrorRect m, float3 H1, float3 D, float3 w) {
 // L, sunLight: toward the sun and its light (skyLight's), from the caller's params.
 // Needs fieldcommon, fieldlamp, lightcards (or cardshadow), skycommon and
 // texelkey before it: texellamp.slang, rig.slang lightMain (render/mirrors.h).
+static bool gMirrorSunGathered = true;  // false: Tier A's traced sun (texelgi.slang mirrorSplatMain) stands in for it
 float3 mirrorLightAt(float3 c, float3 n, float3 nS, bool cardsOn, float3 L, float sunLight) {
   const uint count = uint(mirrors[0].x);
   float3 sum = float3(0.0, 0.0, 0.0), lamps = float3(0.0, 0.0, 0.0);
@@ -174,7 +180,7 @@ float3 mirrorLightAt(float3 c, float3 n, float3 nS, bool cardsOn, float3 L, floa
   for (uint r = 0u; r < count; ++r) {
     const MirrorRect m = mirrorRect(r);
     if ((c[m.axis] - m.plane) * m.n[m.axis] <= 1e-3) continue;  // behind it, or on it
-    if ((m.mask & kMirrorSunBit) != 0u && sunLight > 0.0 && all(c >= m.lo) && all(c <= m.hi)) {
+    if (gMirrorSunGathered && (m.mask & kMirrorSunBit) != 0u && sunLight > 0.0 && all(c >= m.lo) && all(c <= m.hi)) {
       const float3 D = L - m.n * (2.0 * dot(L, m.n));
       const float facing = dot(nS, D);
       float t;

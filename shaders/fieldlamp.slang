@@ -251,7 +251,7 @@ float3 fieldLampsAt(float3 p, float3 n, bool cardsOn, float wrap = 0.0) {
       restOf += g;
     }
 #ifdef FIELD_LAMP_PBR
-    if (gLampPbr.on && any(s > 0.0)) gLampSpec += b.rgb * s * (through * pbrSpec(gLampPbr, toL));
+    if (gLampPbr.on && any(s > 0.0)) gLampSpec += b.rgb * s * (through * pbrSpec(gLampPbr, toL, 0.5 * a.w / max(d, a.w)));
 #endif
   }
 #ifdef FIELD_LAMP_CACHE

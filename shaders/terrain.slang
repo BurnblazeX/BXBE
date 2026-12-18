@@ -317,7 +317,7 @@ float3 glassTracedHighlights(VertexOut in) {
     float3 v = gGlassSun;
     if (anyCasters() && (uint(params.debug.x) & kSkipSpriteShadow) == 0)
       v *= sunCards(c, asfloat(fieldTiles[9]), asfloat(fieldTiles[11]) * asfloat(fieldTiles[3]));
-    hl += skyLight(params.sun.w) * pbrSpec(pb, params.sun.xyz) * v;
+    hl += skyLight(params.sun.w) * pbrSpec(pb, params.sun.xyz, sky.sunDir.w) * v;
   }
   return hl * contact;
 }
@@ -403,7 +403,7 @@ float4 shade(VertexOut in) {
       // PBR: the bumped normal's N.L, and the highlight (the texel cache's apart, unshadowed: the blend shadows it).
       sun = v * skyLight(params.sun.w * (flat ? 1.0 : pb.on ? max(dot(pb.n, params.sun.xyz), 0.0) : nl));
       if (pb.on) {
-        const float3 hl = skyLight(params.sun.w) * pbrSpec(pb, params.sun.xyz);
+        const float3 hl = skyLight(params.sun.w) * pbrSpec(pb, params.sun.xyz, sky.sunDir.w);
         if (gDeferSun) gSunSpec = hl * contact;
         else spec += hl * v;
       }
@@ -566,7 +566,7 @@ uint3 texelOwn(VertexOut in, float3 c, uint code, out float3 kd) {
     kd = p.kd;
     // (its bump turned back toward the face far off: there the two ways are one)
     const float turn = k >= 1.0 ? 1.0 : clamp(skyIrradianceGreen(pbrReflect(p, n)) / max(skyIrradianceGreen(pbrReflect(pbrTurned(p, n), n)), 1e-5), 0.25, 3.0);
-    surface = uint2(rgbBits(p.F * turn), params.sun.y > 0.0 && dot(n, params.sun.xyz) > 0.0 ? rgbBits(pbrSpec(p, params.sun.xyz)) : 0u);
+    surface = uint2(rgbBits(p.F * turn), params.sun.y > 0.0 && dot(n, params.sun.xyz) > 0.0 ? rgbBits(pbrSpec(p, params.sun.xyz, sky.sunDir.w)) : 0u);
   }
   const uint f = code & 7u;
   uint2 at = uint2(8u, 8u);

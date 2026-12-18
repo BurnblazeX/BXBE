@@ -59,8 +59,9 @@ constexpr VkDeviceSize kGiCards = 8;   // the sprites' cards' light after the sl
 // the smoke (texelsun.slang blendMain), the texel's light (what GI's rays
 // read), 2 of the view's parts, GI's bounce eased, then 4 more of the lights'
 // shadows (lanes 4-7: 32 bits a lane, its colour through glass), 4 of PBR's
-// surface (pbr.slang), 4 of reflect_rough's lobe (texelgi.slang) (texelslot.slang)
-constexpr VkDeviceSize kSlotBytes = 148;
+// surface (pbr.slang), 4 of reflect_rough's lobe (texelgi.slang), what its lobe's rays hit, and
+// Tier A's traced mirror light's five (texelslot.slang texelMirrorAt; after the block's ten below)
+constexpr VkDeviceSize kSlotBytes = 148 + 20;
 // ... and with texel_quality medium and low, the ten a key's block is drawn at its texels' scale with.
 constexpr VkDeviceSize kBlockSlotBytes = kSlotBytes + 40;
 constexpr uint32_t kKeepFrames = 600;    // a slot unseen this long is emptied (its rays forgotten); 30 until 2026-12-08
@@ -292,6 +293,7 @@ bool TexelCache::buildKernels(const ShaderLibrary& shaders, const PipelineCache&
                             std::pair{"texel.reflectresolve", &texelReflectResolvePipeline_},
                             std::pair{"texel.glass", &texelGlassPipeline_},
                             std::pair{"texel.mirror", &texelMirrorPipeline_},
+                            std::pair{"texel.mirrorsplat", &texelMirrorSplatPipeline_},
                             std::pair{"texel.caspick", &casPickPipeline_}, std::pair{"texel.cas1", &cas1Pipeline_},
                             std::pair{"texel.cas2", &cas2Pipeline_}, std::pair{"texel.gilight", &giLightPipeline_},
                             std::pair{"texel.gi", &giPipeline_}}) {
@@ -545,7 +547,7 @@ void TexelCache::destroy() {
   if (insertPipeline_) vkDestroyPipeline(dev, insertPipeline_, nullptr);
   for (VkPipeline* p : {&evictPipeline_, &argsPipeline_, &texelPickPipeline_, &workArgsPipeline_, &texelSunPipeline_,
                         &texelBlendPipeline_, &texelSkyPipeline_, &texelLampPipeline_, &texelGlassLampPipeline_, &giPickPipeline_, &giArgsPipeline_,
-                        &giPipeline_, &giLeafPipeline_, &casPickPipeline_, &cas1Pipeline_, &cas2Pipeline_, &giLightPipeline_, &texelReflectPipeline_, &texelReflectResolvePipeline_, &texelGlassPipeline_, &texelMirrorPipeline_}) {
+                        &giPipeline_, &giLeafPipeline_, &casPickPipeline_, &cas1Pipeline_, &cas2Pipeline_, &giLightPipeline_, &texelReflectPipeline_, &texelReflectResolvePipeline_, &texelGlassPipeline_, &texelMirrorPipeline_, &texelMirrorSplatPipeline_}) {
     if (*p) vkDestroyPipeline(dev, *p, nullptr);
     *p = VK_NULL_HANDLE;
   }
@@ -1011,6 +1013,12 @@ void TexelCache::recordWork(VkCommandBuffer cmd) {
 void TexelCache::recordSun(VkCommandBuffer cmd) {
   if (!cached_ || !cf_.field) return;
   const VkDescriptorSet sunSets[2] = {sets_->bound(sets_->kernel), sets_->bound(sets_->smoke)};
+  // Tier A: the sun off the mirrors, traced into the slots it lands on (texelgi.slang mirrorSplatMain;
+  // nothing on Tier B, whose lamp pass gathers it). Atomics only: the lamp pass takes what's there.
+  if (cf_.mirrors && texelMirrorSplatPipeline_) {
+    bindSun(cmd, sunLayout_, sunSets, cf_.sunPush.data(), texelMirrorSplatPipeline_);
+    vkCmdDispatch(cmd, (p_.mirrors->texels() * 4 + 63) / 64, 1, 1);  // texelgi.slang kMirrorSplatRays
+  }
   bindSun(cmd, sunLayout_, sunSets, cf_.sunPush.data(), texelSunPipeline_);
   vkCmdDispatchIndirect(cmd, list(), (VkDeviceSize{workAt()} + 4) * 4);
 }

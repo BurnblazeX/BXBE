@@ -106,6 +106,7 @@ SidePanel::SidePanel(Host& host, Editor& editor, const Cvar& phone) : host_(host
     cvarControl(cvars, "aerial_density", "aerial density", true);
     cvarControl(cvars, "moon_light", "moon's light", true);
     cvarControl(cvars, "moon_blue", "moon's blue", true);
+    cvarControl(cvars, "highlight_sun_size", "sun's size in highlights", true);
     cvarControl(cvars, "night_sky", "night sky floor", true);
   });
 }

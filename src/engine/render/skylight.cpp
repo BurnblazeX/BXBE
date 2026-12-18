@@ -43,6 +43,9 @@ SkyLight::SkyLight(CvarRegistry& cvars, Console& console)
       aerialDensity_(cvars.addFloat("aerial_density", 1, 0, 1000, "the aerial perspective's haze, as Earth's air")),
       moonLight_(cvars.addFloat("moon_light", 0.06, 0, 1, "the moon's light, as the sun's (art: a real moon is 0.0000025)")),
       moonBlue_(cvars.addFloat("moon_blue", 0.35, 0, 1, "how blue the moon's light is")),
+      highlightSize_(cvars.addFloat("highlight_sun_size", 0.02, 0, 0.5,
+                                    "the sun's disc in its highlights (angular diameter, radians; the real sun 0.0093): "
+                                    "smaller, a smooth face's glint smaller and brighter")),
       nightSky_(cvars.addFloat("night_sky", 0.003, 0, 0.1, "the night sky's floor (radiance), and its share of the ambient")) {
   console.addCommand("sky", "sky [rebuild]",
                      "the sky's light: the slot (sun or moon), its colour, the ambient, the last build; rebuild builds it again",
@@ -172,6 +175,7 @@ const SkyFrame& SkyLight::update(const Vec3& sunDirIn, const Vec3& camera, doubl
 
   // The discs: E / (π r²) at the centre, before limb darkening.
   const double solid = kPi * frame_.discRadius * frame_.discRadius;
+  frame_.highlightSpread = highlightSize_.getFloat() * 0.25;
   frame_.sunDisc = atm.atGround(lights.sunDir, {1, 1, 1}) * (1 / solid);
   // The moon's albedo is in moon_light already; its disc is its light over its size.
   frame_.moonDisc = atm.atGround(lights.moonDir, lights.moon) * (1 / solid);

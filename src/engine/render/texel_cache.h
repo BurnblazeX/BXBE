@@ -256,6 +256,7 @@ class TexelCache {
   bool reflectLobe_ = true;  // reflect_rough
   VkPipeline texelGlassPipeline_ = VK_NULL_HANDLE;    // glass's view, traced (texelgi.slang glassMain)
   VkPipeline texelMirrorPipeline_ = VK_NULL_HANDLE;   // the mirror texels' terms (texelgi.slang mirrorCacheMain)
+  VkPipeline texelMirrorSplatPipeline_ = VK_NULL_HANDLE;  // Tier A: the sun off them, traced (mirrorSplatMain)
   int glassLayers_ = 2;           // glass_layers: panes a view ray refracts through (texelgi.slang glassMain)
   bool glassDispersion_ = false;  // glass_dispersion
   VkQueryPool stepQueries_ = VK_NULL_HANDLE;  // profiling: the cache's steps

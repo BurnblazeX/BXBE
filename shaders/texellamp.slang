@@ -27,6 +27,7 @@
 #include "mirrorcommon.slang"
 
 
+static const float kMirrorSplatEase = 0.06;  // Tier A's traced mirror light: eased a sixteenth a frame (about 30 frames' rays)
 [shader("compute")]
 [numthreads(64, 1, 1)]
 void lampMain(uint3 id: SV_DispatchThreadID) {
@@ -47,9 +48,30 @@ void lampMain(uint3 id: SV_DispatchThreadID) {
   // Every listed texel, lit or not: a lane out of its light's reach is emptied (fieldlamp.slang).
   float3 lamp = fieldLampList[0].x > 0.5 ? fieldLampsAt(c, n, lampCards) : float3(0.0, 0.0, 0.0);
   // The mirror light (mirrorcommon.slang); pbr_view mirror shows it alone, as the light on albedo 0.5 grey (texelsun.slang blendMain).
-  const float3 mirrored = any(part > 0.0) || (params.flags & kMirrorViewFlag) != 0u
+  float3 traced = float3(0.0, 0.0, 0.0);
+#ifdef TIER_A
+  // Tier A: the sun's, traced from the mirrors (texelgi.slang mirrorSplatMain) to this texel or the
+  // key's block it's in (a farther block, which the rays don't find, keeps the gather): what they
+  // left since it was last read, a frame's worth, eased into its mean.
+  const uint level = ((w >> 24) >> 5) & 3u;
+  if (level == 0u || level == keyLevelMin()) {
+    gMirrorSunGathered = false;
+    const uint ma = texelMirrorAt(slot, TEXEL_SLOTS, kTexelQuality > 1);
+    uint3 got;
+    InterlockedExchange(table[ma], 0u, got.x);
+    InterlockedExchange(table[ma + 1u], 0u, got.y);
+    InterlockedExchange(table[ma + 2u], 0u, got.z);
+    const uint last = table[ma + 4u];
+    const float frames = last == 0u ? 1.0 : clamp(float(params.frame - last), 1.0, 64.0);
+    const float3 now = float3(got) / (kMirrorSplatScale * frames);
+    traced = last == 0u ? now : lerp(rgbValue(table[ma + 3u]), now, kMirrorSplatEase);
+    table[ma + 3u] = rgbBits(traced);
+    table[ma + 4u] = max(params.frame, 1u);
+  }
+#endif
+  const float3 mirrored = traced + (any(part > 0.0) || (params.flags & kMirrorViewFlag) != 0u
                               ? mirrorLightAt(c, n, gLampPbr.on && !block ? gLampPbr.n : n, lampCards, params.sun.xyz, params.sunLight)
-                              : float3(0.0, 0.0, 0.0);
+                              : float3(0.0, 0.0, 0.0));
   if ((params.flags & kMirrorViewFlag) != 0u) {
     table[texelRemap(pa + 1u, TEXEL_SLOTS)] = rgbBits(mirrored * (0.5 / kPbrPi));
     return;

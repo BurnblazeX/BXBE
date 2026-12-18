@@ -17,7 +17,8 @@
 //   diffuse     x (1 - F)(1 - metal), F roughness-aware Schlick at N.V
 //   highlights  GGX, height-correlated Smith, Schlick at V.H, x N.L, the
 //               sun's and each light's, taking the diffuse's visibility;
-//               at least kPbrMinAlpha (the sun is a disc), at most kPbrMaxSpec
+//               widened by the light's disc (alpha' = sqrt(alpha^2 + spread^2),
+//               spread the disc's half-vector radius: the energy kept, no cap)
 //   reflection  F x what's seen along R: Tier B's texel cache marches a ray
 //               for a texel smoother than kReflectRoughEnd (texelgi.slang
 //               reflectMain); over the rough band, and past it, the ambient
@@ -31,7 +32,7 @@
 
 static const float kPbrPi = 3.14159265;
 static const float kPbrMinAlpha = 0.03;
-static const float kPbrMaxSpec = 4.0 / kPbrPi;  // a highlight's BRDF x N.L: 4 x a white Lambert face's head on
+static const float kPbrLeastAlpha = 0.002;     // a highlight's narrowest lobe (a perfect mirror and a point light)
 static const float kReflectRoughStart = 0.2;    // alpha: from here the ray gives way to the ambient ...
 static const float kReflectRoughEnd = 0.45;     // ... all of it here (no ray past it)
 // reflect_rough: the lobe's rays, whole below kLobeRoughStart, none past kLobeRoughEnd (the
@@ -128,11 +129,13 @@ Pbr pbrTurned(Pbr p, float3 n) {
   return p;
 }
 
-// A highlight from a light toward l: GGX x height-correlated Smith x Schlick, times N.L (capped).
-float3 pbrSpec(Pbr p, float3 l) {
+// A highlight from a light toward l: GGX x height-correlated Smith x Schlick, times N.L. spread: the light's
+// disc as a half-vector radius (radians, half its angular radius), which widens the lobe (Karis's sphere light,
+// as alpha^2 adds): a smooth face shows the sun's disc as bright as it is, not a capped smudge.
+float3 pbrSpec(Pbr p, float3 l, float spread) {
   const float nl = dot(p.n, l);
   if (!p.on || nl <= 0.0) return float3(0.0, 0.0, 0.0);
-  const float a = max(pbrAlpha(p), kPbrMinAlpha), a2 = a * a;
+  const float a0 = pbrAlpha(p), a = max(sqrt(a0 * a0 + spread * spread), kPbrLeastAlpha), a2 = a * a;
   const float nv = max(dot(p.n, p.v), 1e-4);
   const float3 h = normalize(l + p.v);
   const float nh = max(dot(p.n, h), 0.0), vh = max(dot(p.v, h), 0.0);
@@ -140,7 +143,7 @@ float3 pbrSpec(Pbr p, float3 l) {
   const float D = a2 / (kPbrPi * dd * dd);
   const float vis = 0.5 / max(nl * sqrt(nv * nv * (1.0 - a2) + a2) + nv * sqrt(nl * nl * (1.0 - a2) + a2), 1e-5);
   const float3 F = p.f0 + (float3(1.0, 1.0, 1.0) - p.f0) * pow(1.0 - vh, 5.0);
-  return F * min(D * vis * nl, kPbrMaxSpec);
+  return F * (D * vis * nl);
 }
 
 // --- The lobe (reflect_rough) ---
