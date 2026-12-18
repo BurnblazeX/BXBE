@@ -4,6 +4,9 @@
 #include <stb_image_write.h>
 
 #include <algorithm>
+#include <array>
+#include <cmath>
+#include <optional>
 #include <cstring>
 #include <format>
 #include <fstream>
@@ -223,9 +226,41 @@ TerrainArt loadTerrainArt(const std::filesystem::path& dir) {
 
 void applyLooks(const TerrainArt& art) {
   clearMaterialLooks();
+  static const std::array<double, 256> linear = [] {
+    std::array<double, 256> l{};
+    for (size_t i = 0; i < 256; ++i) {
+      const double c = static_cast<double>(i) / 255.0;
+      l[i] = c <= 0.04045 ? c / 12.92 : std::pow((c + 0.055) / 1.055, 2.4);
+    }
+    return l;
+  }();
+  const size_t texels = static_cast<size_t>(kTextureTexels) * kTextureTexels;
+  // A layer's (or several's) solid texels' mean, linear RGB8 (red the low byte); nullopt with none.
+  const auto mean = [&](std::initializer_list<uint16_t> layers) -> std::optional<uint32_t> {
+    double sum[3] = {};
+    size_t n = 0;
+    for (const uint16_t layer : layers) {
+      const size_t at = layer * texels * 4;
+      if (at + texels * 4 > art.rgba.size()) continue;
+      for (size_t i = 0; i < texels; ++i) {
+        const uint8_t* t = &art.rgba[at + 4 * i];
+        if (t[3] < kSolidAlpha) continue;
+        for (int c = 0; c < 3; ++c) sum[c] += linear[t[c]];
+        ++n;
+      }
+    }
+    if (!n) return std::nullopt;
+    uint32_t out = 0;
+    for (int c = 0; c < 3; ++c) out |= static_cast<uint32_t>(std::lround(std::clamp(sum[c] / n, 0.0, 1.0) * 255)) << (8 * c);
+    return out;
+  };
   for (size_t id = 0; id < art.materials.size(); ++id) {
-    const Look l = art.materials[id].look;
+    const MaterialArt& m = art.materials[id];
+    const Look l = m.look;
     if (l != Look::Opaque) setMaterialSeeThrough(static_cast<MaterialId>(id), true, l == Look::Translucent);
+    if (!m.side) continue;  // no art: the default grey
+    const std::optional<uint32_t> side = mean({m.side}), top = mean({m.top});
+    if (side || top) setMaterialColours(static_cast<MaterialId>(id), top.value_or(*side), side.value_or(*top));
   }
 }
 

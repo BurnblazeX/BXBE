@@ -168,6 +168,7 @@ set(BXBE_GAME_SOURCES
   src/game/game.cpp
   src/game/art.cpp
   src/game/body.cpp
+  src/game/effects.cpp
   src/game/npcs.cpp
   src/game/player.cpp
   src/game/rules.cpp
@@ -314,7 +315,7 @@ add_executable(bxbe_tests tests/main.cpp tests/tier_tests.cpp tests/store_tests.
                           tests/interior_tests.cpp tests/edit_tests.cpp tests/icon_tests.cpp
                           tests/tree_tests.cpp tests/field_tests.cpp tests/sky_tests.cpp tests/rig_tests.cpp tests/gait_tests.cpp tests/mirror_tests.cpp
                           tests/rt_tests.cpp tests/job_tests.cpp tests/flood_tests.cpp
-                          tests/rules_tests.cpp src/game/rules.cpp)
+                          tests/rules_tests.cpp tests/material_tests.cpp src/game/rules.cpp)
 target_link_libraries(bxbe_tests PRIVATE bxbe_engine doctest::doctest)
 target_compile_definitions(bxbe_tests PRIVATE BXBE_SOURCE_DIR="${CMAKE_SOURCE_DIR}")
 add_test(NAME bxbe_tests COMMAND bxbe_tests)

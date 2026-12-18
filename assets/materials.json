@@ -1,0 +1,19 @@
+{
+  "_about": "Each material's physical numbers (engine/world/materials.h). 0-7 scales: flammability (how easily it catches), porosity, friction, hardness, fuel (how long it burns once caught), moisture (its own wetness; rain and water go on top). conductive, reflective: true or false. burnsTo: the material it becomes burnt, null for gone. dust: 0-7, or null for (porosity + 7 - hardness) / 2. A row sets what it names; defaults the rest. First values, to tune.",
+  "defaults": {"flammability": 0, "porosity": 2, "friction": 4, "hardness": 4, "fuel": 0, "moisture": 0, "conductive": false, "reflective": false, "dust": null, "burnsTo": null},
+  "grass": {"flammability": 3, "porosity": 5, "friction": 5, "hardness": 1, "fuel": 1, "moisture": 3, "dust": 3, "burnsTo": "ash"},
+  "leaves": {"flammability": 3, "porosity": 6, "friction": 3, "hardness": 0, "fuel": 1, "moisture": 4, "dust": 1, "burnsTo": null},
+  "woodPlanks": {"flammability": 4, "porosity": 2, "friction": 4, "hardness": 3, "fuel": 5, "moisture": 1, "dust": 1, "burnsTo": "charredWood"},
+  "oakBark": {"flammability": 3, "porosity": 3, "friction": 5, "hardness": 3, "fuel": 6, "moisture": 2, "dust": 1, "burnsTo": "charredWood"},
+  "charredWood": {"flammability": 2, "porosity": 4, "friction": 3, "hardness": 1, "fuel": 2, "dust": 4, "burnsTo": "ash"},
+  "ash": {"porosity": 7, "friction": 2, "hardness": 0, "dust": 7},
+  "stoneBricks": {"porosity": 1, "friction": 5, "hardness": 6, "dust": 0},
+  "stonePillar": {"porosity": 1, "friction": 4, "hardness": 6, "dust": 0},
+  "marble": {"porosity": 1, "friction": 2, "hardness": 6, "reflective": true, "dust": 0},
+  "ironPlate": {"porosity": 0, "friction": 3, "hardness": 7, "conductive": true, "reflective": true, "dust": 0},
+  "glass": {"porosity": 0, "friction": 1, "hardness": 5, "reflective": true, "dust": 0},
+  "stainedGlass": {"porosity": 0, "friction": 1, "hardness": 5, "reflective": true, "dust": 0},
+  "frostedGlass": {"porosity": 0, "friction": 2, "hardness": 5, "dust": 0},
+  "checkerboard": {"dust": 0},
+  "smoke": {"porosity": 7, "friction": 0, "hardness": 0, "dust": 0}
+}

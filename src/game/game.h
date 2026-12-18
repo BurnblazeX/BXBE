@@ -36,6 +36,7 @@
 #include "engine/world/world.h"
 #include "game/art.h"
 #include "game/body.h"
+#include "game/effects.h"
 #include "engine/common.h"
 #include "engine/tools/editor.h"
 #include "engine/tools/light_tool.h"
@@ -148,6 +149,7 @@ class Game {
   Player player_;
   Sheets sheets_;  // the rules and the player's sheet (game/sheets.h)
   Body body_;  // the player's rig, posed (game/body.h)
+  Effects effects_;  // the material numbers (game/effects.h)
   ModelSet models_;
   Interactions interactions_;
   Npcs npcs_;  // the zone's other characters (game/npcs.h)

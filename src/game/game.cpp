@@ -48,6 +48,7 @@ Game::Game(Host& host)
       player_(world_, art_, ticks_, host.console, pick_),
       sheets_(host.assetsDir, host.console),
       body_(world_, host.cvars),
+      effects_(host.assetsDir, host.console),
       models_(host.assetsDir, world_, torches_.lights, host.renderer, host.console, pick_),
       interactions_(world_, models_, host.cvars, host.console, pick_),
       npcs_(host.assetsDir, world_, sheets_, body_, interactions_, ticks_, host.cvars, host.console),
@@ -453,6 +454,7 @@ void Game::reload(long long frame) {
     if (models_.filesChanged()) models_.load();
     if (art_.spritesChanged()) art_.loadSprites();
     icons_.checkFiles();
+    effects_.checkFiles();
   }
   if (frame % 30 == 0 && art_.rigChanged()) art_.loadRig();  // player_rig set, or its file saved
   if (world_.loads() != rigLoads_) {
